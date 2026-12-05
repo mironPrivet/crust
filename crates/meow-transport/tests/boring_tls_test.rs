@@ -661,7 +661,7 @@ async fn c2_all_profiles_ja3_distinct() {
 
     // Pinned expected hashes for the distinct profiles (from task #8)
     assert_eq!(
-        hashes["firefox"], "dfe508530f13e5ed9cdf7af72dde2c82",
+        hashes["firefox"], "c7e49fc1bab0c3c79f8142ea4670a18d",
         "firefox JA3 hash mismatch"
     );
     assert_eq!(

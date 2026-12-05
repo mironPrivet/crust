@@ -449,6 +449,14 @@ impl Transport for TlsLayer {
         }
     }
 
+    fn fingerprint_fallback(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "reality")]
+            TlsBackend::Reality(r) => r.fingerprint_fallback(),
+            TlsBackend::Boring(lazy) => lazy.fingerprint_fallback(),
+        }
+    }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
