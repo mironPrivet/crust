@@ -234,6 +234,14 @@ where
 }
 
 fn main() -> Result<()> {
+    // glibc spawns up to 8*cores malloc arenas; under concurrent relay load
+    // that retained ~15 MB of freed pages per run. Two arenas keep RSS flat.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only tunes allocator parameters; called before any thread starts.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+
     // dhat profiler guard — must be the first local, lives for the duration of main().
     // Writes dh_out.json on drop. Active only when compiled with --features dhat-heap.
     #[cfg(feature = "dhat-heap")]

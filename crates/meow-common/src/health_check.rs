@@ -9,4 +9,6 @@ pub struct HealthCheckSpec {
     pub url: String,
     pub interval_secs: u64,
     pub lazy: bool,
+    /// Per-probe timeout in milliseconds (group `timeout:`, default 5000).
+    pub timeout_ms: u64,
 }

@@ -4932,6 +4932,9 @@ fn parse_proxy_group_inner(
             if let Some(store) = selector_store {
                 group = group.with_store(store.clone());
             }
+            if let Some(name) = config.default_selected.as_deref() {
+                group = group.with_default_selected(name);
+            }
             Ok(Arc::new(group))
         }
         "url-test" => {

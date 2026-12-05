@@ -136,7 +136,7 @@ impl SnifferRuntime {
     /// sniffer is off, the flow already has a domain (`parse-pure-ip`), or
     /// its port is not listed.
     fn wanted_proto(&self, metadata: &Metadata) -> Option<&Proto> {
-        if !self.cfg.enable || !self.is_sniff_eligible(metadata) {
+        if !self.cfg.enable || !self.is_sniff_eligible(metadata) || self.addr_skipped(metadata) {
             return None;
         }
         self.port_map.get(&metadata.dst_port)
@@ -147,6 +147,16 @@ impl SnifferRuntime {
         self.cfg.enable
             && self.cfg.quic_ports.contains(&metadata.dst_port)
             && self.is_sniff_eligible(metadata)
+            && !self.addr_skipped(metadata)
+    }
+
+    /// `skip-dst-address` / `skip-src-address` gate.
+    fn addr_skipped(&self, metadata: &Metadata) -> bool {
+        let canon = |ip: Option<std::net::IpAddr>| ip.map(|i| i.to_canonical());
+        let dst = canon(metadata.dst_ip);
+        let src = canon(metadata.src_ip);
+        dst.is_some_and(|ip| self.cfg.skip_dst_address.iter().any(|n| n.contains(&ip)))
+            || src.is_some_and(|ip| self.cfg.skip_src_address.iter().any(|n| n.contains(&ip)))
     }
 
     /// `parse-pure-ip` gate, shared by the TCP and QUIC paths so they can

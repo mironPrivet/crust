@@ -5137,6 +5137,8 @@ fn parse_sniffer_config(
                 quic_ports,
                 skip_domain: normalize_domains(&rs.skip_domain),
                 force_domain: normalize_domains(&rs.force_domain),
+                skip_dst_address: parse_cidrs("sniffer.skip-dst-address", &rs.skip_dst_address)?,
+                skip_src_address: parse_cidrs("sniffer.skip-src-address", &rs.skip_src_address)?,
             })
         }
         None if has_tproxy_sni => {
@@ -5155,10 +5157,25 @@ fn parse_sniffer_config(
                 quic_ports: Vec::new(),
                 skip_domain: Vec::new(),
                 force_domain: Vec::new(),
+                skip_dst_address: Vec::new(),
+                skip_src_address: Vec::new(),
             })
         }
         None => Ok(SnifferConfig::default()),
     }
+}
+
+/// CIDR list (bare IPs count as /32 or /128) for the sniffer skip lists.
+fn parse_cidrs(field: &str, list: &Option<Vec<String>>) -> anyhow::Result<Vec<ipnet::IpNet>> {
+    let mut out = Vec::new();
+    for s in list.iter().flatten() {
+        let net = s
+            .parse::<ipnet::IpNet>()
+            .or_else(|_| s.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+            .map_err(|_| anyhow::anyhow!("{field}: invalid CIDR/IP '{s}'"))?;
+        out.push(net);
+    }
+    Ok(out)
 }
 
 /// Which geodata databases this config actually references — the union of
@@ -15449,6 +15466,7 @@ pub fn extract_health_check_specs(
             };
             Some(meow_common::HealthCheckSpec {
                 group_name: g.name.clone(),
+                timeout_ms: g.timeout.filter(|t| *t > 0).unwrap_or(5000).min(120_000),
                 url: g.url.as_deref().unwrap_or(DEFAULT_URL).to_string(),
                 interval_secs,
                 // Upstream defaults `lazy: true`
@@ -15457,7 +15475,7 @@ pub fn extract_health_check_specs(
                 // probing matches this port's historical behaviour and
                 // flipping it silently would change idle traffic for
                 // every existing config (Class B, ADR-0002; #555).
-                lazy: g.lazy.unwrap_or(false),
+                lazy: g.lazy.unwrap_or(true),
             })
         })
         .collect()

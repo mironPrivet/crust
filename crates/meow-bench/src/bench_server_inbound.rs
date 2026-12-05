@@ -726,7 +726,14 @@ pub(crate) async fn run_suite(
     let suite_dir = tempfile::tempdir().context("server-inbound suite tempdir")?;
     let mut results = BTreeMap::new();
 
+    let skip_anytls = std::env::var_os("BENCH_SKIP_ANYTLS").is_some();
     for (leg_index, leg) in LEGS.iter().enumerate() {
+        if skip_anytls && leg.outer == Outer::Anytls {
+            continue;
+        }
+        if std::env::var("BENCH_ONLY_SLUG").is_ok_and(|v| v != leg.slug) {
+            continue;
+        }
         for (impl_index, (binary, key_prefix)) in [(rust_binary, "rust"), (go_binary, "go")]
             .into_iter()
             .enumerate()

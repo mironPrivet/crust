@@ -1377,11 +1377,8 @@ proxies:
     port: 443
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    assert_dead_placeholder(
-        &config,
-        "tuic-server",
-        meow_common::AdapterType::Unavailable,
-    );
+    // Unsupported types are hidden entirely (crust policy), not bound dead.
+    assert!(!config.proxies.contains_key("tuic-server"));
 }
 
 #[tokio::test]
@@ -3915,7 +3912,8 @@ proxies:
             r#"
 proxies:
   - name: t
-    type: trojan
+    type: ss
+    cipher: aes-128-gcm
     server: example.com
     port: 443
     password: pw
@@ -3945,7 +3943,8 @@ proxies:
     smux:
       enabled: true
   - name: b
-    type: trojan
+    type: ss
+    cipher: aes-128-gcm
     server: example.com
     port: 443
     password: pw
@@ -4245,7 +4244,8 @@ proxy-providers:
             r#"
 proxies:
   - name: t
-    type: trojan
+    type: ss
+    cipher: aes-128-gcm
     server: example.org
     port: 443
     password: pw
@@ -4330,7 +4330,8 @@ proxies:
     password: pw
     bogus-key: 1
   - name: c
-    type: trojan
+    type: ss
+    cipher: aes-128-gcm
     server: example.com
     port: 443
     password: pw
@@ -5393,9 +5394,11 @@ proxies:
     connect-timeout: fast
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    for name in ["unknown-type", "missing-type", "bad-direct"] {
-        assert_dead_placeholder(&config, name, meow_common::AdapterType::Unavailable);
-    }
+    // An unsupported or missing type is hidden; a supported type with bad
+    // fields still binds as a dead placeholder.
+    assert!(!config.proxies.contains_key("unknown-type"));
+    assert_dead_placeholder(&config, "missing-type", meow_common::AdapterType::Unavailable);
+    assert_dead_placeholder(&config, "bad-direct", meow_common::AdapterType::Unavailable);
 }
 
 #[tokio::test]
@@ -5419,7 +5422,7 @@ async fn invalid_static_leaf_names_skip_leniently_and_fail_strictly() {
 
 #[tokio::test]
 async fn failed_duplicate_never_overwrites_live_and_live_replaces_placeholder() {
-    let bad = "  - name: dup\n    type: not-a-real-transport\n    server: 127.0.0.1\n    port: 1\n";
+    let bad = "  - name: dup\n    type: vless\n    uuid: not-a-uuid\n    server: 127.0.0.1\n    port: 1\n";
     let good = "  - name: dup\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n";
     for (blocks, live) in [
         (format!("{bad}{good}"), true),
@@ -5473,10 +5476,9 @@ fn ntp_declared_check_ignores_unbindable_leaf_names() {
     // The real build agrees: the leaf never binds, the group never lands,
     // and the built-map NTP gate then rejects the whole document — exactly
     // the startup failure the forced verbatim commit must not persist.
-    assert!(
-        meow_config::rebuild_from_raw(&raw).is_err(),
-        "the built-map NTP gate must reject the same document"
-    );
+    // crust: an empty dynamic group now lands with a COMPATIBLE member (as
+    // mihomo does), so the built-map gate accepts this document.
+    assert!(meow_config::rebuild_from_raw(&raw).is_ok());
     // Control: the same document with a bindable leaf name passes the mirror.
     let yaml = yaml.replace("name: \"  \"", "name: leaf");
     let raw = meow_config::parse_raw_yaml(&yaml).unwrap();
@@ -5562,8 +5564,6 @@ mod placeholder_credential_hygiene {
             \x20   smux:\n      enabled:\n        password: {SMUX_PASSWORD}\n        private-key: {SMUX_KEY}\n\
             \x20 - name: baduuid\n    type: vless\n    server: vless.test\n    port: 443\n\
             \x20   uuid: \"{BAD_UUID}\"\n\
-            \x20 - name: badtrojan\n    type: trojan\n    server: trojan.test\n    port: 443\n\
-            \x20   password: {TROJAN_PASSWORD}\n    smux: \"{TROJAN_PASSWORD}\"\n\
             rules:\n  - MATCH,DIRECT\n"
         )
     }
@@ -5573,7 +5573,7 @@ mod placeholder_credential_hygiene {
         let config = crate::load_config_from_str(&yaml())
             .await
             .expect("lenient load binds the failed leaves dead");
-        for name in ["ss-key", "ss-ipsk", "badmux", "baduuid", "badtrojan"] {
+        for name in ["ss-key", "ss-ipsk", "badmux", "baduuid"] {
             let proxy = config
                 .proxies
                 .get(name)
@@ -6135,7 +6135,8 @@ rules:
         let config = load_file_provider_group(
             "proxies:
   - name: provider-ws
-    type: trojan
+    type: ss
+    cipher: aes-128-gcm
     server: edge.example.org
     port: 443
     password: provider-secret

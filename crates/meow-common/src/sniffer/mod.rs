@@ -5,6 +5,7 @@ pub use http::sniff_http;
 pub use tls::sniff_tls;
 
 use smol_str::SmolStr;
+use ipnet::IpNet;
 use std::time::Duration;
 
 /// Processed sniffer configuration, built by `meow-config` from the
@@ -26,6 +27,10 @@ pub struct SnifferConfig {
     pub skip_domain: Vec<SmolStr>,
     /// Glob-style domain patterns; hosts matching these bypass `parse_pure_ip`.
     pub force_domain: Vec<SmolStr>,
+    /// Flows whose destination IP lies in one of these CIDRs are never sniffed.
+    pub skip_dst_address: Vec<IpNet>,
+    /// Flows whose source IP lies in one of these CIDRs are never sniffed.
+    pub skip_src_address: Vec<IpNet>,
 }
 
 impl Default for SnifferConfig {
@@ -40,6 +45,8 @@ impl Default for SnifferConfig {
             quic_ports: Vec::new(),
             skip_domain: Vec::new(),
             force_domain: Vec::new(),
+            skip_dst_address: Vec::new(),
+            skip_src_address: Vec::new(),
         }
     }
 }

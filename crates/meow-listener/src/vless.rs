@@ -474,6 +474,9 @@ impl VlessListener {
                             continue;
                         }
                     };
+                    // Disable Nagle on the accepted socket: with delayed ACKs it
+                    // adds ~15 ms per small-record round trip on the inbound.
+                    let _ = stream.set_nodelay(true);
                     let permit = if let Some(sem) = &self.conn_slots {
                         let sem = Arc::clone(sem);
                         if sem.available_permits() == 0 && !warned_saturated {

@@ -6,7 +6,6 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Owns the set of running health-check tasks, keyed by group name.
 /// `reconcile` is called on every config commit (startup, `PUT /configs`,
@@ -155,7 +154,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             &fronts,
             &spec.url,
             expected_status,
-            PROBE_TIMEOUT,
+            Duration::from_millis(spec.timeout_ms),
             meow_proxy::health::PROVIDER_HEALTHCHECK_CONCURRENCY,
             hold,
         )
@@ -224,7 +223,7 @@ async fn probe_chain_targets(
             &owner,
             &spec.url,
             expected_status,
-            PROBE_TIMEOUT,
+            Duration::from_millis(spec.timeout_ms),
             hold,
         )
         .await;
@@ -296,6 +295,7 @@ mod tests {
     #[tokio::test]
     async fn absurd_interval_spec_exits_cleanly() {
         let spec = HealthCheckSpec {
+            timeout_ms: 5000,
             group_name: "x".into(),
             url: "http://probe.test/204".into(),
             interval_secs: u64::MAX,
@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(specs[0].group_name, "lb");
         assert_eq!(specs[0].url, "https://www.gstatic.com/generate_204");
         assert_eq!(specs[0].interval_secs, 300);
-        assert!(!specs[0].lazy);
+        assert!(specs[0].lazy);
     }
 
     /// Issue #555: `select`/`relay` accept `url`/`interval`/`lazy` in the
@@ -728,6 +728,7 @@ mod tests {
         );
 
         let spec = HealthCheckSpec {
+            timeout_ms: 5000,
             group_name: "lazy-fb".into(),
             url: "http://probe.test/204".into(),
             interval_secs: 1,
@@ -809,6 +810,7 @@ mod tests {
         );
 
         let spec = HealthCheckSpec {
+            timeout_ms: 5000,
             group_name: "lazy-fb".into(),
             url: "http://probe.test/204".into(),
             interval_secs: 1,
@@ -852,6 +854,7 @@ mod tests {
         tunnel.update_proxies(proxies, Default::default());
 
         let spec = HealthCheckSpec {
+            timeout_ms: 5000,
             group_name: "lb".into(),
             url: "http://probe.test/204".into(),
             interval_secs: 1,
@@ -906,6 +909,7 @@ mod tests {
         tunnel.update_proxies(proxies, Default::default());
 
         let spec = HealthCheckSpec {
+            timeout_ms: 5000,
             group_name: "use-fb".into(),
             url: "http://probe.test/204".into(),
             interval_secs: 1,

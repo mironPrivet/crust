@@ -564,14 +564,20 @@ fn rebuild_from_raw_binds_invalid_proxy_dead() {
     bad_proxy.insert("name".to_string(), serde_json::Value::String("bad".into()));
     bad_proxy.insert(
         "type".to_string(),
-        serde_json::Value::String("unknown_protocol".into()),
+        serde_json::Value::String("vless".into()),
     );
+    bad_proxy.insert(
+        "uuid".to_string(),
+        serde_json::Value::String("not-a-uuid".into()),
+    );
+    bad_proxy.insert("server".to_string(), serde_json::Value::String("1.2.3.4".into()));
+    bad_proxy.insert("port".to_string(), serde_json::Value::from(1));
     raw.proxies = Some(vec![bad_proxy]);
     let proxies = rebuild_from_raw(&raw).unwrap().proxies;
     let bad = proxies
         .get("bad")
         .expect("the failed static leaf must stay bound");
-    assert_eq!(bad.adapter_type(), meow_common::AdapterType::Unavailable);
+    assert_eq!(bad.adapter_type(), meow_common::AdapterType::Vless);
     assert!(!bad.alive());
     assert!(bad.support_udp());
 }

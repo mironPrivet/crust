@@ -1577,6 +1577,8 @@ pub struct RawDns {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nftset: Option<RawNftset>,
     pub listen: Option<String>,
+    /// `dns.ipv6`: AAAA resolution switch; overrides the top-level `ipv6` for DNS.
+    pub ipv6: Option<bool>,
     pub enhanced_mode: Option<String>,
     pub fake_ip_range: Option<String>,
     /// Optional additional IPv6 fake-IP pool (mihomo `fake-ip-range6`).
@@ -1766,6 +1768,12 @@ pub struct RawProxyGroup {
     pub expected_status: Option<String>,
     pub strategy: Option<String>,
     pub lazy: Option<bool>,
+    /// Per-probe timeout in ms for the group's health check (default 5000).
+    pub timeout: Option<u64>,
+    /// Accepted for mihomo compatibility (probe-failure escalation is not modeled).
+    pub max_failed_times: Option<u32>,
+    /// Proxy a `select` group starts on when no stored selection exists.
+    pub default_selected: Option<String>,
     #[serde(rename = "use")]
     pub use_providers: Option<Vec<String>>,
     pub filter: Option<String>,
@@ -1971,6 +1979,8 @@ pub struct RawSniffer {
     pub sniff: Option<HashMap<String, RawSniffProtocol>>,
     pub force_domain: Option<Vec<String>>,
     pub skip_domain: Option<Vec<String>>,
+    pub skip_dst_address: Option<Vec<String>>,
+    pub skip_src_address: Option<Vec<String>>,
     /// Unmodelled keys — warned on by `validation` (issue #974).
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,

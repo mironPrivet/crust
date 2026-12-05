@@ -86,6 +86,15 @@ impl SelectorGroup {
         false
     }
 
+    /// Start on `name` (mihomo `default-selected`) unless a stored choice
+    /// already exists; the pick is not persisted.
+    pub fn with_default_selected(self, name: &str) -> Self {
+        if self.effective_selection().is_none() && self.contains_name(name) {
+            *self.selected.write() = Some(SmolStr::from(name));
+        }
+        self
+    }
+
     /// Select the proxy with the given name. Returns `true` if found.
     /// Selection survives provider refreshes because it is stored by name.
     pub fn select(&self, name: &str) -> bool {

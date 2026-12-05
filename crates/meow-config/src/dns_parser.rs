@@ -55,7 +55,7 @@ pub async fn parse_dns(
                 DnsMode::Normal,
                 hosts,
                 use_hosts,
-                crate::effective_ipv6(raw.ipv6),
+                crate::effective_ipv6(raw.dns.as_ref().and_then(|d| d.ipv6).or(raw.ipv6)),
             );
             let resolver = Arc::new(resolver);
             return Ok(DnsConfig {
@@ -419,7 +419,7 @@ pub async fn parse_dns(
                 DnsMode::Normal,
                 proxy_hosts,
                 use_hosts,
-                crate::effective_ipv6(raw.ipv6),
+                crate::effective_ipv6(raw.dns.as_ref().and_then(|d| d.ipv6).or(raw.ipv6)),
                 proxy_policy,
                 None,
                 proxy_registry,
@@ -549,7 +549,7 @@ pub async fn parse_dns(
                 DnsMode::Normal,
                 direct_hosts,
                 use_hosts,
-                crate::effective_ipv6(raw.ipv6),
+                crate::effective_ipv6(raw.dns.as_ref().and_then(|d| d.ipv6).or(raw.ipv6)),
                 direct_policy,
                 None,
                 proxy_registry,
@@ -582,7 +582,7 @@ pub async fn parse_dns(
         mode,
         hosts,
         use_hosts,
-        crate::effective_ipv6(raw.ipv6),
+        crate::effective_ipv6(raw.dns.as_ref().and_then(|d| d.ipv6).or(raw.ipv6)),
         policy,
         fallback_filter,
         proxy_registry,
@@ -605,7 +605,7 @@ pub async fn parse_dns(
             let prefix: ipnet::Ipv6Net = range.parse().map_err(|e| {
                 anyhow::anyhow!("dns.fake-ip-range6 '{range}' is not a valid IPv6 CIDR: {e}")
             })?;
-            if !crate::effective_ipv6(raw.ipv6) {
+            if !crate::effective_ipv6(raw.dns.as_ref().and_then(|d| d.ipv6).or(raw.ipv6)) {
                 warn!(
                     "dns.fake-ip-range6 is set but 'ipv6' is disabled — the \
                      pool installs yet AAAA queries never consult it"

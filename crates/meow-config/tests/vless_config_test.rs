@@ -1746,7 +1746,7 @@ proxies:
     tls: true
     network: xhttp
     xhttp-opts:
-      mode: stream-up
+      mode: bogus-mode
 "#;
     let config = load_config_from_str(yaml)
         .await

@@ -229,6 +229,7 @@ const VLESS_NODE_KEYS: &[&str] = &[
     "client-fingerprint",
     "reality-opts",
     "encryption",
+    "packet-encoding",
     "flow",
     "ech-opts",
     "ws-opts",
@@ -260,7 +261,7 @@ const SOCKS5_NODE_KEYS: &[&str] = &[
     "udp",
 ];
 
-const DIRECT_NODE_KEYS: &[&str] = &["connect-timeout", "dns"];
+const DIRECT_NODE_KEYS: &[&str] = &["connect-timeout", "dns", "udp"];
 
 /// `type: rematch` (issue #974) — a control outbound: no `server`/`port`,
 /// no `udp` (the transition preempts the capability check, so `udp: false`
