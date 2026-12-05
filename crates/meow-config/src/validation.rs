@@ -215,18 +215,6 @@ const SS_NODE_KEYS: &[&str] = &[
     "mux",
 ];
 
-const TROJAN_NODE_KEYS: &[&str] = &[
-    "server",
-    "port",
-    "password",
-    "sni",
-    "skip-cert-verify",
-    "network",
-    "ws-opts",
-    "udp",
-    "smux",
-    "mux",
-];
 
 const VLESS_NODE_KEYS: &[&str] = &[
     "server",
@@ -410,23 +398,6 @@ const SNELL_NODE_KEYS: &[&str] = &[
     "mode",
 ];
 
-const VMESS_NODE_KEYS: &[&str] = &[
-    "server",
-    "port",
-    "uuid",
-    "alterId",
-    "cipher",
-    "udp",
-    "tls",
-    "skip-cert-verify",
-    "servername",
-    "alpn",
-    "network",
-    "client-fingerprint",
-    "ws-opts",
-    "smux",
-    "mux",
-];
 
 /// The known-key inventory for a `proxies:` entry's `type`, or `None`
 /// when the type is unrecognized (the leaf parse reports that separately;
@@ -434,7 +405,6 @@ const VMESS_NODE_KEYS: &[&str] = &[
 fn known_node_keys(proxy_type: &str) -> Option<&'static [&'static str]> {
     let per_type: &[&str] = match proxy_type {
         "ss" => SS_NODE_KEYS,
-        "trojan" => TROJAN_NODE_KEYS,
         "vless" => VLESS_NODE_KEYS,
         "http" => HTTP_NODE_KEYS,
         "socks5" => SOCKS5_NODE_KEYS,
@@ -444,7 +414,6 @@ fn known_node_keys(proxy_type: &str) -> Option<&'static [&'static str]> {
         "trusttunnel" => TRUSTTUNNEL_NODE_KEYS,
         "anytls" => ANYTLS_NODE_KEYS,
         "hysteria2" => HYSTERIA2_NODE_KEYS,
-        "vmess" => VMESS_NODE_KEYS,
         "snell" => SNELL_NODE_KEYS,
         "wireguard" | "WireGuard" => WIREGUARD_NODE_KEYS,
         _ => return None,

@@ -5,7 +5,7 @@
 //! Fallback, LoadBalance, and Relay groups.
 
 /// BoringSSL record-layer AEAD shared by Snell, VMess and VLESS encryption.
-#[cfg(any(feature = "snell", feature = "vmess", feature = "vless-encryption"))]
+#[cfg(any(feature = "snell", feature = "vless-encryption"))]
 mod aead;
 #[cfg(any(
     feature = "gost-plugin",
@@ -28,7 +28,7 @@ pub mod reject;
 pub mod rematch;
 pub mod socks5_adapter;
 pub mod stream_conn;
-#[cfg(any(feature = "vmess", feature = "vless-encryption"))]
+#[cfg(feature = "vless-encryption")]
 pub(crate) mod tasked_duplex;
 pub mod transport_chain;
 #[cfg(feature = "trusttunnel")]
@@ -71,8 +71,6 @@ pub mod v2ray_plugin;
 #[cfg(any(feature = "anytls", feature = "kcptun"))]
 mod uot;
 
-#[cfg(feature = "trojan")]
-pub mod trojan;
 
 #[cfg(feature = "snell")]
 pub mod snell;
@@ -106,8 +104,6 @@ pub(crate) mod vless;
 #[cfg(feature = "vless")]
 pub mod vless_adapter;
 
-#[cfg(feature = "vmess")]
-pub mod vmess;
 
 pub use direct::DirectAdapter;
 pub use dns_adapter::DnsAdapter;
@@ -126,8 +122,6 @@ pub use shadowsocks_adapter::ShadowsocksAdapter;
 pub use socks5_adapter::Socks5Adapter;
 pub use stream_conn::StreamConn;
 pub use transport_chain::TransportChain;
-#[cfg(feature = "trojan")]
-pub use trojan::{TrojanAdapter, TrojanTransportMode};
 pub use unavailable::{UnavailableAdapter, UnavailableCause};
 
 #[cfg(feature = "vless")]
@@ -144,8 +138,6 @@ pub use vless::inbound as vless_inbound;
 
 #[cfg(feature = "vless-encryption")]
 pub use vless::encryption::{parse_client_encryption, ClientInstance as VlessEncryptionClient};
-#[cfg(feature = "vmess")]
-pub use vmess::VmessAdapter;
 
 // ─── Stream-desync poison ────────────────────────────────────────────────────
 
@@ -158,12 +150,10 @@ pub use vmess::VmessAdapter;
 /// is to fail fast and let the tunnel tear the session down and re-dial
 /// (issue #514).
 #[cfg(any(
-    feature = "trojan",
     feature = "vless",
     feature = "anytls",
     feature = "kcptun",
     feature = "snell",
-    feature = "vmess"
 ))]
 pub(crate) struct PoisonOnIncomplete<'a> {
     flag: &'a std::sync::atomic::AtomicBool,
@@ -171,12 +161,10 @@ pub(crate) struct PoisonOnIncomplete<'a> {
 }
 
 #[cfg(any(
-    feature = "trojan",
     feature = "vless",
     feature = "anytls",
     feature = "kcptun",
     feature = "snell",
-    feature = "vmess"
 ))]
 impl<'a> PoisonOnIncomplete<'a> {
     pub(crate) fn new(flag: &'a std::sync::atomic::AtomicBool) -> Self {
@@ -188,12 +176,10 @@ impl<'a> PoisonOnIncomplete<'a> {
 }
 
 #[cfg(any(
-    feature = "trojan",
     feature = "vless",
     feature = "anytls",
     feature = "kcptun",
     feature = "snell",
-    feature = "vmess"
 ))]
 impl Drop for PoisonOnIncomplete<'_> {
     fn drop(&mut self) {
@@ -210,12 +196,10 @@ impl Drop for PoisonOnIncomplete<'_> {
 /// skip the re-check deliberately (e.g. snell/vless reads — the codec keeps
 /// mid-frame state internally; see call sites).
 #[cfg(any(
-    feature = "trojan",
     feature = "vless",
     feature = "anytls",
     feature = "kcptun",
     feature = "snell",
-    feature = "vmess"
 ))]
 pub(crate) fn check_not_desynced(
     flag: &std::sync::atomic::AtomicBool,

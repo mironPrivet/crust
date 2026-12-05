@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin"]
+default = ["ss", "ss-obfs", "ss-v2ray-plugin", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin"]
 ss = ["meow-proxy/ss"]
 # Built-in SIP003 plugin transports on the `ss` outbound — opt-in, each
 # implies `ss`; plain `ss` carries none of them. The app `minimal`
@@ -24,7 +24,6 @@ jls = ["ss", "meow-proxy/jls"]
 # feature (same shape as kcptun below): keep the config-layer `smux:`/
 # `mux:` node blocks usable on any build that carries the plugin.
 gost-plugin = ["ss", "mux", "meow-proxy/gost-plugin"]
-trojan = ["meow-proxy/trojan"]
 # `meow-transport/reality` rides along with vless: `reality-opts` is only
 # reachable from the vless parser. The reality feature pulls its own
 # BoringSSL (`tls` for the record layer, `boring/mlkem` for the hybrid
@@ -32,7 +31,6 @@ trojan = ["meow-proxy/trojan"]
 vless = ["meow-proxy/vless", "meow-transport/reality"]
 vless-vision = ["vless", "meow-proxy/vless-vision"]
 vless-encryption = ["vless", "meow-proxy/vless-encryption"]
-vmess = ["meow-proxy/vmess"]
 anytls = ["meow-proxy/anytls"]
 hysteria2 = ["meow-proxy/hysteria2"]
 # WireGuard userspace outbound (issue #899 Phase-1) — vendored ring-free

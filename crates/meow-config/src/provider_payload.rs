@@ -109,9 +109,7 @@ fn parse_link(line: &str) -> Result<HashMap<String, Value>, String> {
         .ok_or_else(|| "missing scheme separator".to_string())?;
     match scheme.to_ascii_lowercase().as_str() {
         "ss" => parse_ss(rest),
-        "vmess" => parse_vmess(rest),
         "vless" => parse_vless(rest),
-        "trojan" => parse_trojan(rest),
         "hysteria2" | "hy2" => parse_hysteria2(rest),
         "anytls" => parse_anytls(rest),
         other => Err(format!("scheme '{other}' is not supported")),
@@ -402,131 +400,6 @@ fn apply_ss_plugin(
 
 // ── vmess ───────────────────────────────────────────────────────────────
 
-/// `vmess://base64(json)`; the JSON is the v2rayN "v2" object.
-fn parse_vmess(rest: &str) -> Result<HashMap<String, Value>, String> {
-    let (body, fragment) = split_fragment(rest);
-    let decoded = base64_text(body).ok_or_else(|| "vmess payload is not base64".to_string())?;
-    let json: Value =
-        serde_json::from_str(&decoded).map_err(|e| format!("vmess payload is not JSON: {e}"))?;
-    let field = |key: &str| -> String {
-        match json.get(key) {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Number(n)) => n.to_string(),
-            Some(Value::Bool(b)) => b.to_string(),
-            _ => String::new(),
-        }
-    };
-
-    let server = field("add");
-    if server.is_empty() {
-        return Err("vmess payload has no 'add'".to_string());
-    }
-    let port: u16 = field("port")
-        .parse()
-        .map_err(|_| "vmess payload has an invalid 'port'".to_string())?;
-    let name = {
-        let ps = field("ps");
-        if ps.is_empty() {
-            display_name(fragment, &server, port)
-        } else {
-            ps
-        }
-    };
-    let mut map = node("vmess", &name, &server, port);
-    insert_str(&mut map, "uuid", &field("id"));
-    let alter_id = {
-        let raw = field("aid");
-        if raw.is_empty() {
-            field("alterId")
-        } else {
-            raw
-        }
-    };
-    if !alter_id.is_empty() {
-        map.insert("alterId".to_string(), Value::from(alter_id.as_str()));
-    }
-    let cipher = {
-        let scy = field("scy");
-        if scy.is_empty() {
-            "auto".to_string()
-        } else {
-            scy
-        }
-    };
-    insert_str(&mut map, "cipher", &cipher);
-    insert_bool(&mut map, "udp", true);
-
-    let network = field("net");
-    let host = field("host");
-    let path = field("path");
-    if !network.is_empty() {
-        insert_str(&mut map, "network", &network);
-    }
-    match network.as_str() {
-        "ws" => {
-            let mut ws = Map::new();
-            if !path.is_empty() {
-                ws.insert("path".to_string(), Value::String(path));
-            }
-            if !host.is_empty() {
-                let mut headers = Map::new();
-                headers.insert("Host".to_string(), Value::String(host.clone()));
-                ws.insert("headers".to_string(), Value::Object(headers));
-            }
-            map.insert("ws-opts".to_string(), Value::Object(ws));
-        }
-        "grpc" => {
-            if !path.is_empty() {
-                let mut grpc = Map::new();
-                grpc.insert("grpc-service-name".to_string(), Value::String(path));
-                map.insert("grpc-opts".to_string(), Value::Object(grpc));
-            }
-        }
-        "h2" => {
-            let mut h2 = Map::new();
-            if !host.is_empty() {
-                h2.insert(
-                    "host".to_string(),
-                    Value::Array(vec![Value::String(host.clone())]),
-                );
-            }
-            if !path.is_empty() {
-                h2.insert("path".to_string(), Value::String(path));
-            }
-            map.insert("h2-opts".to_string(), Value::Object(h2));
-        }
-        _ => {}
-    }
-
-    if field("tls") == "tls" {
-        insert_bool(&mut map, "tls", true);
-        let sni = {
-            let sni = field("sni");
-            if sni.is_empty() {
-                // Last use of `host`: the ws/h2 branches above clone it, so it
-                // can be moved here instead of cloned again.
-                host
-            } else {
-                sni
-            }
-        };
-        insert_str(&mut map, "servername", &sni);
-        let alpn = field("alpn");
-        if !alpn.is_empty() {
-            let values = alpn
-                .split(',')
-                .map(|item| Value::String(item.trim().to_string()))
-                .collect();
-            map.insert("alpn".to_string(), Value::Array(values));
-        }
-        let fingerprint = field("fp");
-        insert_str(&mut map, "client-fingerprint", &fingerprint);
-        if truthy(Some(&field("allowInsecure"))) || truthy(Some(&field("skip-cert-verify"))) {
-            insert_bool(&mut map, "skip-cert-verify", true);
-        }
-    }
-    Ok(map)
-}
 
 // ── vless / trojan (shared query shape) ─────────────────────────────────
 
@@ -579,30 +452,6 @@ fn parse_vless(rest: &str) -> Result<HashMap<String, Value>, String> {
     Ok(map)
 }
 
-fn parse_trojan(rest: &str) -> Result<HashMap<String, Value>, String> {
-    let (body, fragment) = split_fragment(rest);
-    let (authority, query) = split_query(body);
-    let params = query_map(query);
-    let (userinfo, hostport) = authority
-        .rsplit_once('@')
-        .ok_or_else(|| "trojan link has no '@'".to_string())?;
-    let password = percent_decode(userinfo);
-    if password.is_empty() {
-        return Err("trojan link has an empty password".to_string());
-    }
-    let (server, port) = split_host_port(hostport)?;
-    let mut map = node(
-        "trojan",
-        &display_name(fragment, &server, port),
-        &server,
-        port,
-    );
-    insert_str(&mut map, "password", &password);
-    insert_bool(&mut map, "udp", true);
-    apply_tls_common(&mut map, &params, false, "sni")?;
-    apply_transport(&mut map, &params);
-    Ok(map)
-}
 
 /// Certificate-pin query keys. `query_map` lowercases names, so hy2's
 /// `pinSHA256`, mihomo trojan's `pcs`, and anytls `hpkp` all land here.
@@ -808,26 +657,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_vmess_websocket_tls() {
-        let json = r#"{"v":"2","ps":"Tokyo","add":"jp.example.com","port":"443",
-            "id":"11111111-2222-3333-4444-555555555555","aid":"0","scy":"auto",
-            "net":"ws","host":"cdn.example.com","path":"/ws","tls":"tls","sni":"sni.example.com"}"#;
-        let body = base64::engine::general_purpose::STANDARD.encode(json);
-        let node = single(&format!("vmess://{body}"));
-        assert_eq!(string(&node, "type"), "vmess");
-        assert_eq!(string(&node, "name"), "Tokyo");
-        assert_eq!(
-            string(&node, "uuid"),
-            "11111111-2222-3333-4444-555555555555"
-        );
-        assert_eq!(string(&node, "network"), "ws");
-        assert_eq!(string(&node, "servername"), "sni.example.com");
-        assert_eq!(node.get("tls").and_then(Value::as_bool), Some(true));
-        let ws = node.get("ws-opts").and_then(Value::as_object).unwrap();
-        assert_eq!(ws.get("path").and_then(Value::as_str), Some("/ws"));
-    }
-
-    #[test]
     fn parses_vless_reality() {
         let link = "vless://22222222-3333-4444-5555-666666666666@1.2.3.4:443\
                     ?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome\
@@ -851,24 +680,6 @@ mod tests {
         assert_eq!(
             reality.get("short-id").and_then(Value::as_str),
             Some("abcd")
-        );
-    }
-
-    #[test]
-    fn parses_trojan_grpc() {
-        let link = "trojan://pass%40word@example.com:443?type=grpc\
-                    &serviceName=svc&sni=example.com&allowInsecure=1#Trojan";
-        let node = single(link);
-        assert_eq!(string(&node, "password"), "pass@word");
-        assert_eq!(string(&node, "network"), "grpc");
-        assert_eq!(
-            node.get("skip-cert-verify").and_then(Value::as_bool),
-            Some(true)
-        );
-        let grpc = node.get("grpc-opts").and_then(Value::as_object).unwrap();
-        assert_eq!(
-            grpc.get("grpc-service-name").and_then(Value::as_str),
-            Some("svc")
         );
     }
 
@@ -948,17 +759,6 @@ mod tests {
 
     /// Trojan has no certificate-pin field in the parser — a requested pin
     /// must not be dropped.
-    #[test]
-    fn trojan_pin_is_rejected_rather_than_dropped() {
-        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let err = parse_share_links(&format!("trojan://pw@t.example.com:443?pinSHA256={pin}#T"))
-            .unwrap_err();
-        assert!(
-            err.contains("no share link") || err.contains("pin"),
-            "unexpected error: {err}"
-        );
-    }
-
     /// VLESS likewise has no cert-pin field (`fingerprint` there is uTLS).
     #[test]
     fn vless_pin_is_rejected_rather_than_dropped() {
@@ -991,12 +791,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_trojan_password_is_not_a_node() {
-        let err = parse_share_links("trojan://@b.example.com:443#Broken").unwrap_err();
-        assert!(err.contains("no share link"), "unexpected error: {err}");
-    }
-
-    #[test]
     fn empty_vless_uuid_is_not_a_node() {
         let err = parse_share_links("vless://@v.example.com:443#Broken").unwrap_err();
         assert!(err.contains("no share link"), "unexpected error: {err}");
@@ -1006,16 +800,6 @@ mod tests {
     fn empty_anytls_password_is_not_a_node() {
         let err = parse_share_links("anytls://@a.example.com:443#Broken").unwrap_err();
         assert!(err.contains("no share link"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn empty_trojan_link_is_skipped_in_a_mixed_feed() {
-        let body = "ss://YWVzLTEyOC1nY206cGFzcw==@a.example.com:8388#A\n\
-                    trojan://@b.example.com:443#Broken\n";
-        let nodes = parse_share_links(body).expect("valid SS line must survive");
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(string(&nodes[0], "name"), "A");
-        assert_eq!(string(&nodes[0], "cipher"), "aes-128-gcm");
     }
 
     /// SIP002 puts plugin options in the query; a leading `/` before `?`

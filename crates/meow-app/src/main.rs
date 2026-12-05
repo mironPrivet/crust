@@ -519,7 +519,7 @@ fn run_application_inner(
     shutdown: ShutdownSignal,
     on_ready: Option<ReadyCallback>,
 ) -> Result<()> {
-    info!("meow-rs starting...");
+    info!("crust starting...");
 
     let file_secret = args
         .secret_file

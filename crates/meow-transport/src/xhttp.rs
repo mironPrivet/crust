@@ -1,13 +1,20 @@
 //! XHTTP (SplitHTTP) transport layer (`xhttp` feature).
 //!
 //! Tunnels bidirectional streams over HTTP/2 using the Xray-core / mihomo
-//! `splithttp` (XHTTP) protocol in `stream-one` mode.
+//! `splithttp` (XHTTP) protocol in `stream-one`, `stream-up` and `packet-up`
+//! modes (crust: stream-up/packet-up added).
 //!
 //! upstream: transport/internet/splithttp/dialer.go
 
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use bytes::{Bytes, BytesMut};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{Notify, Semaphore};
 use rand::seq::IndexedRandom as _;
 use rand::Rng as _;
 
@@ -62,10 +69,19 @@ pub struct XhttpConfig {
     /// upstream: `xhttp-opts.headers`.
     pub extra_headers: Vec<(String, String)>,
 
-    /// XHTTP mode. Only `stream-one` is currently implemented.
+    /// XHTTP mode: `stream-one`, `stream-up` or `packet-up` (`auto` is resolved
+    /// by the config layer exactly as Xray's dialer does).
     ///
     /// upstream: `xhttp-opts.mode`.
     pub mode: String,
+
+    /// packet-up: range for the maximum body size of one upload POST.
+    /// upstream: `xhttp-opts.sc-max-each-post-bytes`; Xray default 1_000_000.
+    pub sc_max_each_post_bytes: (usize, usize),
+
+    /// packet-up: minimum pause between two upload POSTs, in milliseconds.
+    /// upstream: `xhttp-opts.sc-min-posts-interval-ms`; Xray default 30.
+    pub sc_min_posts_interval_ms: (u64, u64),
 
     /// If true, suppress setting the `Content-Type: application/grpc` header.
     /// Default is `false` (the header is set by default per Xray-core spec).
@@ -92,6 +108,8 @@ impl Default for XhttpConfig {
             scheme: "https".into(),
             extra_headers: Vec::new(),
             mode: "stream-one".into(),
+            sc_max_each_post_bytes: (1_000_000, 1_000_000),
+            sc_min_posts_interval_ms: (30, 30),
             no_grpc_header: false,
             x_padding_bytes: Some((100, 1000)),
         }
@@ -117,9 +135,32 @@ impl XhttpLayer {
         }
     }
 
-    /// Open one stream-one tunnel on `session`.
+    /// Open one tunnel on `session` in the configured mode.
     async fn open(&self, session: &SharedH2, wait: bool) -> Result<Box<dyn Stream>> {
-        let request = self.request()?;
+        validate_config(&self.config)?;
+        match parse_mode(&self.config.mode) {
+            Some(Mode::StreamOne) => self.open_stream_one(session, wait).await,
+            Some(Mode::StreamUp) => self.open_stream_up(session, wait).await,
+            Some(Mode::PacketUp) => self.open_packet_up(session, wait).await,
+            None => Err(TransportError::Config(format!(
+                "xhttp: unsupported mode {:?}",
+                self.config.mode
+            ))),
+        }
+    }
+
+    /// stream-one: a single POST carries both directions.
+    async fn open_stream_one(&self, session: &SharedH2, wait: bool) -> Result<Box<dyn Stream>> {
+        let request = build_request(
+            &self.config,
+            &ReqSpec {
+                method: http::Method::POST,
+                sid: None,
+                seq: None,
+                grpc_ct: true,
+                content_length: None,
+            },
+        )?;
         // `wait` bounds readiness by `h2_common::OPEN_TIMEOUT` (5 s, like
         // H2Layer's and h2mux's); readiness resolves instantly once the
         // peer's SETTINGS arrive, so only a `max_concurrent_streams=0`
@@ -131,87 +172,448 @@ impl XhttpLayer {
         // client's first DATA frame before it writes response headers.
         // The response is resolved lazily on the first read via RecvState.
         Ok(Box::new(
-            H2Stream::new(
-                send_stream,
-                RecvState::with_timeout(
-                    response_future,
-                    Duration::from_secs(15),
-                    crate::h2_common::StatusPolicy::Success,
-                    "xhttp",
-                ),
-            )
-            .with_shared_driver(session.lease()),
+            H2Stream::new(send_stream, recv_state(response_future))
+                .with_shared_driver(session.lease()),
         ))
     }
 
-    /// A stream-one request: fresh host pick and padding every time.
-    fn request(&self) -> Result<http::Request<()>> {
-        validate_config(&self.config)?;
+    /// Open the download half: `GET <path>/<sid>`, request body closed at once.
+    async fn open_download(
+        &self,
+        session: &SharedH2,
+        wait: bool,
+        sid: &str,
+    ) -> Result<(h2::client::ResponseFuture, h2::SendStream<Bytes>)> {
+        let request = build_request(
+            &self.config,
+            &ReqSpec {
+                method: http::Method::GET,
+                sid: Some(sid),
+                seq: None,
+                grpc_ct: false,
+                content_length: None,
+            },
+        )?;
+        let (response_future, mut send) = session
+            .send_request(request, wait, TransportError::Xhttp)
+            .await?;
+        send.send_data(Bytes::new(), true)
+            .map_err(|e| crate::h2_common::h2_to_transport(e, TransportError::Xhttp))?;
+        Ok((response_future, send))
+    }
 
-        let host = self
-            .config
-            .hosts
-            .choose(&mut rand::rng())
-            .cloned()
-            .unwrap_or_else(|| "localhost".to_string());
-        let authority = format_authority(&host);
-        let path_and_query = normalize_path(&self.config.path);
+    /// stream-up: `GET <path>/<sid>` downloads, a streaming `POST <path>/<sid>`
+    /// uploads; both ride the same h2 connection.
+    async fn open_stream_up(&self, session: &SharedH2, wait: bool) -> Result<Box<dyn Stream>> {
+        let sid = new_session_id();
+        let (get_response, _get_send) = self.open_download(session, wait, &sid).await?;
+        let post = build_request(
+            &self.config,
+            &ReqSpec {
+                method: http::Method::POST,
+                sid: Some(&sid),
+                seq: None,
+                grpc_ct: true,
+                content_length: None,
+            },
+        )?;
+        let (post_response, post_send) = session
+            .send_request(post, true, TransportError::Xhttp)
+            .await?;
+        // The upload response only ends once the upload does; drain it in the
+        // background so its flow-control window returns to the connection.
+        let lease = session.lease();
+        tokio::spawn(async move {
+            if let Ok(response) = post_response.await {
+                let mut body = response.into_body();
+                while let Some(Ok(chunk)) = body.data().await {
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                }
+            }
+            drop(lease);
+        });
+        Ok(Box::new(
+            H2Stream::new(post_send, recv_state(get_response))
+                .with_shared_driver(session.lease()),
+        ))
+    }
 
-        let mut request_builder = http::Request::builder()
-            .method(http::Method::POST)
-            .uri(format!(
-                "{}://{}{}",
-                self.config.scheme, authority, path_and_query
-            ));
+    /// packet-up: `GET <path>/<sid>` downloads; uploads are ordered
+    /// `POST <path>/<sid>/<seq>` requests, batched from the write side.
+    async fn open_packet_up(&self, session: &SharedH2, wait: bool) -> Result<Box<dyn Stream>> {
+        let sid = new_session_id();
+        let (get_response, get_send) = self.open_download(session, wait, &sid).await?;
+        let down = H2Stream::new(get_send, recv_state(get_response))
+            .with_shared_driver(session.lease());
 
-        let has_content_type = self
-            .config
-            .extra_headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
-        if !self.config.no_grpc_header && !has_content_type {
-            request_builder = request_builder.header("content-type", "application/grpc");
+        let (min_b, max_b) = self.config.sc_max_each_post_bytes;
+        let max_each = if min_b >= max_b {
+            min_b
+        } else {
+            rand::rng().random_range(min_b..=max_b)
         }
+        .max(1);
+        let shared = Arc::new(UpShared {
+            state: Mutex::new(UpState::default()),
+            notify: Notify::new(),
+            cap: max_each.saturating_mul(2).max(64 * 1024),
+        });
+        tokio::spawn(upload_loop(
+            Arc::clone(&shared),
+            self.config.clone(),
+            session.clone(),
+            sid,
+            max_each,
+        ));
+        Ok(Box::new(PacketUpStream { down, up: shared }))
+    }
+}
 
-        let has_referer = self
-            .config
-            .extra_headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("referer"));
-        for (k, v) in &self.config.extra_headers {
-            request_builder = request_builder.header(k.as_str(), v.as_str());
+fn recv_state(response: h2::client::ResponseFuture) -> RecvState {
+    RecvState::with_timeout(
+        response,
+        Duration::from_secs(15),
+        crate::h2_common::StatusPolicy::Success,
+        "xhttp",
+    )
+}
+
+// ─── Modes, request building ──────────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    StreamOne,
+    StreamUp,
+    PacketUp,
+}
+
+fn parse_mode(mode: &str) -> Option<Mode> {
+    match mode.to_ascii_lowercase().as_str() {
+        "stream-one" => Some(Mode::StreamOne),
+        "stream-up" => Some(Mode::StreamUp),
+        "packet-up" => Some(Mode::PacketUp),
+        _ => None,
+    }
+}
+
+/// A random RFC 4122 v4 UUID string, the session id Xray's client generates.
+fn new_session_id() -> String {
+    let mut b: [u8; 16] = rand::rng().random();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+struct ReqSpec<'a> {
+    method: http::Method,
+    sid: Option<&'a str>,
+    seq: Option<u64>,
+    /// stream-one / stream-up uploads carry `Content-Type: application/grpc`
+    /// unless `no_grpc_header` is set.
+    grpc_ct: bool,
+    content_length: Option<usize>,
+}
+
+/// One request: fresh host pick and padding every time; the session id and
+/// the sequence number are appended to the path (Xray's default placement).
+fn build_request(config: &XhttpConfig, spec: &ReqSpec<'_>) -> Result<http::Request<()>> {
+    validate_config(config)?;
+
+    let host = config
+        .hosts
+        .choose(&mut rand::rng())
+        .cloned()
+        .unwrap_or_else(|| "localhost".to_string());
+    let authority = format_authority(&host);
+    let path_and_query = normalize_path(&config.path);
+    let (base_path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (path_and_query.clone(), None),
+    };
+    let mut path = base_path.clone();
+    if let Some(sid) = spec.sid {
+        path.push_str(sid);
+        if let Some(seq) = spec.seq {
+            path.push('/');
+            path.push_str(&seq.to_string());
         }
+    }
+    let uri_tail = match &query {
+        Some(q) => format!("{path}?{q}"),
+        None => path,
+    };
 
-        // Xray places default padding in a Referer query so it is not exposed
-        // as an unusual request-URI query parameter.
-        if !has_referer {
-            if let Some((min, max)) = self.config.x_padding_bytes {
-                if max > 0 {
-                    let pad_len = if min >= max {
-                        min
-                    } else {
-                        rand::rng().random_range(min..=max)
-                    };
-                    if pad_len > 0 {
-                        let padding = "X".repeat(pad_len);
-                        let path = path_and_query
-                            .split_once('?')
-                            .map_or(path_and_query.as_str(), |(path, _)| path);
-                        let referer = format!(
-                            "{}://{}{}?x_padding={padding}",
-                            self.config.scheme, authority, path
-                        );
-                        request_builder = request_builder.header("referer", referer);
-                    }
+    let mut request_builder = http::Request::builder()
+        .method(spec.method.clone())
+        .uri(format!("{}://{}{}", config.scheme, authority, uri_tail));
+
+    let has_content_type = config
+        .extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    if spec.grpc_ct && !config.no_grpc_header && !has_content_type {
+        request_builder = request_builder.header("content-type", "application/grpc");
+    }
+    if let Some(len) = spec.content_length {
+        request_builder = request_builder.header("content-length", len.to_string());
+    }
+
+    let has_referer = config
+        .extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("referer"));
+    for (k, v) in &config.extra_headers {
+        request_builder = request_builder.header(k.as_str(), v.as_str());
+    }
+
+    // Xray places default padding in a Referer query so it is not exposed
+    // as an unusual request-URI query parameter. The Referer carries the
+    // base path, never the session id.
+    if !has_referer {
+        if let Some((min, max)) = config.x_padding_bytes {
+            if max > 0 {
+                let pad_len = if min >= max {
+                    min
+                } else {
+                    rand::rng().random_range(min..=max)
+                };
+                if pad_len > 0 {
+                    let padding = "X".repeat(pad_len);
+                    let referer = format!(
+                        "{}://{}{}?x_padding={padding}",
+                        config.scheme, authority, base_path
+                    );
+                    request_builder = request_builder.header("referer", referer);
                 }
             }
         }
+    }
 
-        request_builder
-            .body(())
-            .map_err(|e| TransportError::Config(format!("xhttp: invalid request config: {e}")))
+    request_builder
+        .body(())
+        .map_err(|e| TransportError::Config(format!("xhttp: invalid request config: {e}")))
+}
+
+// ─── packet-up upload side ────────────────────────────────────────────────────
+
+#[derive(Default)]
+struct UpState {
+    buf: BytesMut,
+    closed: bool,
+    failed: Option<String>,
+    writer: Option<Waker>,
+}
+
+struct UpShared {
+    state: Mutex<UpState>,
+    notify: Notify,
+    /// Backpressure bound for bytes waiting for their POST.
+    cap: usize,
+}
+
+impl UpShared {
+    fn fail(&self, message: String) {
+        if let Ok(mut st) = self.state.lock() {
+            st.failed.get_or_insert(message);
+            if let Some(w) = st.writer.take() {
+                w.wake();
+            }
+        }
     }
 }
+
+/// Number of upload POSTs allowed in flight at once. Xray's server holds
+/// `scMaxBufferedPosts` (default 30) out-of-order posts; staying below that
+/// keeps a reordering server from rejecting us.
+const MAX_INFLIGHT_POSTS: usize = 16;
+
+async fn upload_loop(
+    shared: Arc<UpShared>,
+    config: XhttpConfig,
+    session: SharedH2,
+    sid: String,
+    max_each: usize,
+) {
+    let _lease = session.lease();
+    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_POSTS));
+    let mut seq: u64 = 0;
+    let mut last: Option<Instant> = None;
+    loop {
+        let chunk = loop {
+            {
+                let Ok(mut st) = shared.state.lock() else {
+                    return;
+                };
+                if st.failed.is_some() {
+                    return;
+                }
+                if !st.buf.is_empty() {
+                    let take = st.buf.len().min(max_each);
+                    let chunk = st.buf.split_to(take).freeze();
+                    if let Some(w) = st.writer.take() {
+                        w.wake();
+                    }
+                    break Some(chunk);
+                }
+                if st.closed {
+                    break None;
+                }
+            }
+            shared.notify.notified().await;
+        };
+        let Some(chunk) = chunk else {
+            return;
+        };
+
+        let (lo, hi) = config.sc_min_posts_interval_ms;
+        let interval_ms = if lo >= hi {
+            lo
+        } else {
+            rand::rng().random_range(lo..=hi)
+        };
+        if interval_ms > 0 {
+            if let Some(prev) = last {
+                let due = prev + Duration::from_millis(interval_ms);
+                tokio::time::sleep_until(due.into()).await;
+            }
+        }
+        last = Some(Instant::now());
+
+        let Ok(permit) = Arc::clone(&inflight).acquire_owned().await else {
+            return;
+        };
+        let request = match build_request(
+            &config,
+            &ReqSpec {
+                method: http::Method::POST,
+                sid: Some(&sid),
+                seq: Some(seq),
+                grpc_ct: false,
+                content_length: Some(chunk.len()),
+            },
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                shared.fail(e.to_string());
+                return;
+            }
+        };
+        seq += 1;
+        let (response, mut send) = match session
+            .send_request(request, true, TransportError::Xhttp)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                shared.fail(format!("xhttp upload: {e}"));
+                return;
+            }
+        };
+        if let Err(e) = send.send_data(chunk, true) {
+            shared.fail(format!("xhttp upload: {e}"));
+            return;
+        }
+        let shared2 = Arc::clone(&shared);
+        tokio::spawn(async move {
+            match response.await {
+                Ok(resp) if resp.status().is_success() => {
+                    let mut body = resp.into_body();
+                    while let Some(Ok(c)) = body.data().await {
+                        let _ = body.flow_control().release_capacity(c.len());
+                    }
+                }
+                Ok(resp) => shared2.fail(format!("xhttp upload: status {}", resp.status())),
+                Err(e) => shared2.fail(format!("xhttp upload: {e}")),
+            }
+            drop(permit);
+        });
+    }
+}
+
+/// packet-up tunnel: reads come from the download GET, writes are batched
+/// into numbered upload POSTs by [`upload_loop`].
+struct PacketUpStream {
+    down: H2Stream,
+    up: Arc<UpShared>,
+}
+
+impl Drop for PacketUpStream {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.up.state.lock() {
+            st.closed = true;
+        }
+        self.up.notify.notify_one();
+    }
+}
+
+impl AsyncRead for PacketUpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.down).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PacketUpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.get_mut();
+        let mut st = this
+            .up
+            .state
+            .lock()
+            .map_err(|_| std::io::Error::other("xhttp: upload state poisoned"))?;
+        if let Some(msg) = &st.failed {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                msg.clone(),
+            )));
+        }
+        if st.closed {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        let room = this.up.cap.saturating_sub(st.buf.len());
+        if room == 0 {
+            st.writer = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let n = room.min(data.len());
+        st.buf.extend_from_slice(&data[..n]);
+        drop(st);
+        this.up.notify.notify_one();
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if let Ok(mut st) = self.up.state.lock() {
+            st.closed = true;
+        }
+        self.up.notify.notify_one();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Unpin for PacketUpStream {}
 
 #[async_trait]
 impl Transport for XhttpLayer {
@@ -254,7 +656,7 @@ impl XhttpLayer {
     /// connection for [`Transport::reuse`].
     async fn dial(&self, inner: Box<dyn Stream>, share: bool) -> Result<Box<dyn Stream>> {
         // Configuration errors surface before the h2 handshake.
-        self.request()?;
+        validate_config(&self.config)?;
 
         // A `reset` landing mid-dial invalidates the connection being set
         // up — its socket may predate a new outbound binding (issue #695)
@@ -329,11 +731,23 @@ fn validate_config(config: &XhttpConfig) -> Result<()> {
         validate_header_name(name)?;
         validate_header_value(name, value)?;
     }
-    if !config.mode.eq_ignore_ascii_case("stream-one") {
+    if parse_mode(&config.mode).is_none() {
         return Err(TransportError::Config(format!(
-            "xhttp: unsupported mode {:?}; only 'stream-one' is implemented",
+            "xhttp: unsupported mode {:?}; expected stream-one, stream-up or packet-up",
             config.mode
         )));
+    }
+    if config.sc_max_each_post_bytes.0 == 0
+        || config.sc_max_each_post_bytes.0 > config.sc_max_each_post_bytes.1
+    {
+        return Err(TransportError::Config(
+            "xhttp: sc-max-each-post-bytes must be a positive min-max range".into(),
+        ));
+    }
+    if config.sc_min_posts_interval_ms.0 > config.sc_min_posts_interval_ms.1 {
+        return Err(TransportError::Config(
+            "xhttp: sc-min-posts-interval-ms min exceeds max".into(),
+        ));
     }
     validate_scheme(&config.scheme)?;
     if let Some((min, max)) = config.x_padding_bytes {
@@ -469,7 +883,7 @@ mod tests {
 
     #[test]
     fn invalid_mode() {
-        for mode in ["packet-up", "auto", ""] {
+        for mode in ["auto", "", "bogus"] {
             let config = XhttpConfig {
                 mode: mode.into(),
                 ..Default::default()
@@ -477,11 +891,45 @@ mod tests {
             assert!(validate_config(&config).is_err(), "mode {mode:?}");
         }
 
-        let config = XhttpConfig {
-            mode: "stream-one".into(),
+        for mode in ["stream-one", "stream-up", "packet-up"] {
+            let config = XhttpConfig {
+                mode: mode.into(),
+                ..Default::default()
+            };
+            assert!(validate_config(&config).is_ok(), "mode {mode:?}");
+        }
+    }
+
+    #[test]
+    fn session_id_is_uuid_v4() {
+        let id = new_session_id();
+        assert_eq!(id.len(), 36);
+        assert_eq!(&id[14..15], "4");
+        assert!(matches!(&id[19..20], "8" | "9" | "a" | "b"));
+    }
+
+    #[test]
+    fn request_paths_follow_xray_placement() {
+        let cfg = XhttpConfig {
+            path: "/p".into(),
+            hosts: vec!["h.example".into()],
+            x_padding_bytes: None,
             ..Default::default()
         };
-        assert!(validate_config(&config).is_ok());
+        let one = build_request(
+            &cfg,
+            &ReqSpec { method: http::Method::POST, sid: None, seq: None, grpc_ct: true, content_length: None },
+        )
+        .unwrap();
+        assert_eq!(one.uri().path(), "/p/");
+        let up = build_request(
+            &cfg,
+            &ReqSpec { method: http::Method::POST, sid: Some("sid"), seq: Some(7), grpc_ct: false, content_length: Some(3) },
+        )
+        .unwrap();
+        assert_eq!(up.uri().path(), "/p/sid/7");
+        assert_eq!(up.headers()["content-length"], "3");
+        assert!(up.headers().get("content-type").is_none());
     }
 
     #[test]

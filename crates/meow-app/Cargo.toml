@@ -42,11 +42,9 @@ alloc-mimalloc = ["dep:mimalloc"]
 
 # Protocol features — forwarded to meow-proxy and meow-config
 ss = ["meow-config/ss", "meow-proxy/ss"]
-trojan = ["meow-config/trojan", "meow-proxy/trojan"]
 vless = ["meow-config/vless", "meow-proxy/vless"]
 vless-vision = ["vless", "meow-config/vless-vision", "meow-proxy/vless-vision"]
 vless-encryption = ["vless", "meow-config/vless-encryption", "meow-proxy/vless-encryption"]
-vmess = ["meow-config/vmess", "meow-proxy/vmess"]
 snell = ["meow-config/snell", "meow-proxy/snell"]
 # AnyTLS outbound (issue #377 item 1) — in the `full` bundle so release
 # binaries carry it; excluded from `minimal` (ADR-0007 binary-size caps).
@@ -140,9 +138,9 @@ listener-anytls = ["meow-listener/listener-anytls"]
 listener-vless = ["meow-listener/listener-vless"]
 
 # Convenience bundles
-minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]
+minimal = ["ss", "ss-obfs", "dns-server", "listener-mixed"]
 full = [
-    "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "wireguard", "ech-tls-tunnel", "mux", "kcptun",
+    "ss", "ss-obfs", "ss-v2ray-plugin", "vless", "vless-vision", "vless-encryption", "snell", "hysteria2", "anytls", "wireguard", "ech-tls-tunnel", "mux", "kcptun",
     "shadow-tls", "restls", "jls", "gost-plugin",
     "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",
@@ -154,7 +152,7 @@ full = [
 ]
 
 [[bin]]
-name = "meow"
+name = "crust"
 path = "src/main.rs"
 
 # cargo-machete false-positive: meow-proxy has no direct src imports but is

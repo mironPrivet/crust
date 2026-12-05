@@ -1439,6 +1439,11 @@ impl ProxyProvider {
                 // registry on every refresh — and, for a protocol or
                 // built-in plugin transport missing from this build, stop
                 // the daemon from starting at all.
+                // crust: unsupported protocols (trojan, vmess, …) in a
+                // subscription are dropped silently, never shown.
+                Err(e) if e.is_unsupported_type() => {
+                    tracing::debug!(provider = %self.name, proxy = node_name, "dropped node with an unsupported protocol");
+                }
                 Err(e) => {
                     if let Some(declared) = proxy_parser::placeholder_adapter_type(node_map) {
                         let label = if node_name.is_empty() {
@@ -3119,32 +3124,6 @@ header:
 
     /// Empty-password trojan in a mixed share-link feed is skipped; the
     /// valid SS sibling is kept even in strict mode.
-    #[tokio::test]
-    async fn strict_refresh_skips_empty_trojan_share_link() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nodes.yaml");
-        std::fs::write(
-            &path,
-            "ss://YWVzLTEyOC1nY206cGFzcw==@a.example.com:8388#A\n\
-             trojan://@b.example.com:443#Broken\n",
-        )
-        .unwrap();
-        let raw = raw_file_provider("nodes.yaml");
-        let p = ProxyProvider::new(
-            "airport",
-            &raw,
-            Some(dir.path()),
-            true,
-            true,
-            Default::default(),
-        )
-        .unwrap();
-        p.refresh()
-            .await
-            .expect("one empty-password trojan must not fail the whole payload");
-        assert_eq!(slot_names(&p.slot), ["A"]);
-    }
-
     fn override_map(value: serde_json::Value) -> HashMap<String, serde_json::Value> {
         serde_json::from_value(value).expect("override object")
     }

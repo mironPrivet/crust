@@ -457,7 +457,7 @@ mod tests {
         use crate::group::selector::SelectorGroup;
         use meow_common::conn_notes::ConnNotes;
 
-        let pick = MockProxy::new_failing("HK-01", AdapterType::Trojan, "boom");
+        let pick = MockProxy::new_failing("HK-01", AdapterType::Vless, "boom");
         let fast: Arc<dyn Proxy> = Arc::new(SelectorGroup::new("fast", vec![pick]));
         let registry = ProxyRegistry::default();
         let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
@@ -614,7 +614,7 @@ mod tests {
     async fn udp_is_unsupported() {
         let (target, _registry) = front(MockProxy::new_udp("fast"));
         let adapter = DialerProxyAdapter::new(
-            MockProxy::new_failing("inner", AdapterType::Trojan, "boom"),
+            MockProxy::new_failing("inner", AdapterType::Vless, "boom"),
             target,
         );
         assert!(!adapter.support_udp());

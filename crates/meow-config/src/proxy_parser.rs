@@ -5,14 +5,12 @@ use meow_common::{
 };
 #[cfg(feature = "ss")]
 use meow_proxy::ShadowsocksAdapter;
-#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
+#[cfg(feature = "vless")]
 use meow_proxy::TransportChain;
 use meow_proxy::{
     DirectAdapter, FallbackGroup, HttpAdapter, LbStrategy, LoadBalanceGroup, RelayGroup,
     SelectorGroup, Socks5Adapter, UrlTestGroup,
 };
-#[cfg(feature = "trojan")]
-use meow_proxy::{TrojanAdapter, TrojanTransportMode};
 #[cfg(feature = "vless")]
 use meow_proxy::{VlessAdapter, VlessFlow};
 #[cfg(feature = "wireguard")]
@@ -548,7 +546,6 @@ pub fn normalize_client_fingerprint(raw: Option<&str>) -> Option<String> {
         feature = "trusttunnel",
         feature = "vless",
         feature = "anytls",
-        feature = "vmess"
     )),
     allow(dead_code)
 )]
@@ -674,10 +671,30 @@ pub(crate) fn node_needs_missing_plugin(config: &HashMap<String, serde_json::Val
     }
 }
 
+/// Names of nodes dropped because their protocol is not implemented, so a
+/// group that still lists one skips it quietly (crust).
+static DROPPED_UNSUPPORTED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn note_dropped_unsupported(name: &str) {
+    if let Ok(mut set) = DROPPED_UNSUPPORTED.lock() {
+        set.insert(name.to_string());
+    }
+}
+
+fn is_dropped_unsupported(name: &str) -> bool {
+    DROPPED_UNSUPPORTED
+        .lock()
+        .is_ok_and(|set| set.contains(name))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StaticFailureClass {
     BuildGap,
     InvalidConfiguration,
+    /// The node's `type:` is not a protocol crust implements (trojan, vmess,
+    /// …). Such nodes are dropped silently instead of being shown.
+    UnsupportedType,
 }
 
 /// Terminal static-node parse failure with the class assigned by the branch
@@ -696,6 +713,17 @@ impl StaticProxyError {
             class: StaticFailureClass::InvalidConfiguration,
             message: message.into(),
         }
+    }
+
+    fn unsupported_type(message: impl Into<String>) -> Self {
+        Self {
+            class: StaticFailureClass::UnsupportedType,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn is_unsupported_type(&self) -> bool {
+        self.class == StaticFailureClass::UnsupportedType
     }
 
     fn build_gap(message: impl Into<String>) -> Self {
@@ -774,13 +802,11 @@ pub(crate) fn static_placeholder_adapter_type(
     }
     match kind {
         "ss" => AdapterType::Shadowsocks,
-        "trojan" => AdapterType::Trojan,
         "vless" => AdapterType::Vless,
         "http" => AdapterType::Http,
         "socks5" => AdapterType::Socks5,
         "anytls" => AdapterType::Anytls,
         "hysteria2" => AdapterType::Hysteria2,
-        "vmess" => AdapterType::Vmess,
         "snell" => AdapterType::Snell,
         "wireguard" | "WireGuard" => AdapterType::WireGuard,
         "rematch" => AdapterType::Rematch,
@@ -1070,94 +1096,6 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
                     .dialing_through(config, dialer),
             ))
         }
-        #[cfg(feature = "trojan")]
-        "trojan" => {
-            let server = config
-                .get("server")
-                .and_then(|v| v.as_str())
-                .ok_or("missing server")?;
-            let port = required_port(config, "trojan")?;
-            let password = config
-                .get("password")
-                .and_then(|v| v.as_str())
-                .ok_or("missing password")?;
-            let sni = config.get("sni").and_then(|v| v.as_str()).unwrap_or("");
-            let skip_verify = config
-                .get("skip-cert-verify")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let udp = config
-                .get("udp")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let network = match config.get("network") {
-                None => "tcp",
-                Some(serde_json::Value::String(value)) if value.is_empty() || value == "tcp" => {
-                    "tcp"
-                }
-                Some(serde_json::Value::String(value)) if value == "ws" => "ws",
-                Some(_) => {
-                    return Err(StaticProxyError::invalid(
-                        "trojan: network must be `tcp`, `ws`, or an explicit empty string",
-                    ));
-                }
-            };
-            let ws_opts = config.get("ws-opts");
-            validate_trojan_network_and_ws_opts_shape(network, ws_opts)?;
-
-            let effective_sni = if sni.is_empty() { server } else { sni };
-            let mut tls_cfg = meow_transport::tls::TlsConfig::new(effective_sni);
-            tls_cfg.skip_cert_verify = skip_verify;
-            tls_cfg.alpn = default_transport_alpn(network, vec![]);
-            let tls_layer = meow_transport::tls::TlsLayer::new(&tls_cfg)
-                .map_err(|e| format!("trojan: TLS layer error: {e}"))?;
-            let mut chain = TransportChain::empty();
-            chain.push(Box::new(tls_layer));
-            let transport_mode = match network {
-                "tcp" => TrojanTransportMode::Tcp,
-                "ws" => {
-                    use meow_transport::ws::WsLayer;
-                    let ws_config = parse_trojan_ws_options(name, ws_opts, server, sni)?;
-                    let ws_layer = WsLayer::new(ws_config)
-                        .map_err(|e| format!("trojan: ws-opts invalid: {e}"))?;
-                    chain.push(Box::new(ws_layer));
-                    TrojanTransportMode::WebSocket
-                }
-                _ => unreachable!("trojan network is exhaustively validated"),
-            };
-
-            #[cfg_attr(not(feature = "mux"), allow(unused_mut))]
-            let mut adapter = TrojanAdapter::with_transport_chain(
-                name,
-                server,
-                port,
-                password,
-                udp,
-                chain,
-                transport_mode,
-                Arc::clone(dialer),
-            );
-            #[cfg(feature = "mux")]
-            if let Some(mux_options) = parse_mux_options(name, config)? {
-                // muxcool rides VLESS CommandMux; trojan has no equivalent
-                // signaling (its CommandMux=0x7f is smux) — reject loudly
-                // instead of speaking garbage frames to the server.
-                if mux_options.protocol == meow_proxy::mux::Protocol::MuxCool {
-                    return Err(StaticProxyError::invalid(format!(
-                        "{name}: mux protocol 'muxcool' is VLESS/VMess-only; \
-                         use smux/yamux/h2mux for trojan nodes"
-                    )));
-                }
-                adapter = adapter.with_mux(mux_options);
-            }
-            #[cfg(not(feature = "mux"))]
-            parse_mux_options(name, config)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
-        }
         #[cfg(feature = "vless")]
         "vless" => {
             let adapter = parse_vless(name, config, dialer, global_client_fingerprint)?;
@@ -1229,15 +1167,6 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
                     .dialing_through(config, dialer),
             ))
         }
-        #[cfg(feature = "vmess")]
-        "vmess" => {
-            let adapter = parse_vmess(name, config, dialer, global_client_fingerprint)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
-        }
         #[cfg(feature = "snell")]
         "snell" => {
             let adapter = parse_snell(name, config, dialer)?;
@@ -1278,10 +1207,6 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         ))),
         #[cfg(not(feature = "ss"))]
         "ss" => Err(StaticProxyError::build_gap(feature_gated_proxy_type("ss"))),
-        #[cfg(not(feature = "trojan"))]
-        "trojan" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
-            "trojan",
-        ))),
         #[cfg(not(feature = "vless"))]
         "vless" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
             "vless",
@@ -1293,10 +1218,6 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         #[cfg(not(feature = "hysteria2"))]
         "hysteria2" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
             "hysteria2",
-        ))),
-        #[cfg(not(feature = "vmess"))]
-        "vmess" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
-            "vmess",
         ))),
         #[cfg(not(feature = "snell"))]
         "snell" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
@@ -1319,7 +1240,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
                  — lowercase, with no surrounding whitespace"
             )))
         }
-        other => Err(StaticProxyError::invalid(format!(
+        other => Err(StaticProxyError::unsupported_type(format!(
             "unsupported proxy type: {other}"
         ))),
     }
@@ -1573,11 +1494,9 @@ fn reject_unthreaded_dialer(
 /// use a full-featured build (issue #390).
 #[cfg(not(all(
     feature = "ss",
-    feature = "trojan",
     feature = "vless",
     feature = "anytls",
     feature = "hysteria2",
-    feature = "vmess",
     feature = "snell",
     feature = "trusttunnel",
     feature = "wireguard"
@@ -3279,416 +3198,22 @@ pub(crate) fn parse_lb_strategy(strategy: Option<&str>) -> std::result::Result<L
 
 // ─── Trojan WebSocket options (issue #1034) ─────────────────────────────────
 
-#[cfg(feature = "trojan")]
-fn trojan_ws_invalid<T>(field: &str, reason: &str) -> std::result::Result<T, StaticProxyError> {
-    Err(StaticProxyError::invalid(format!(
-        "trojan: {field} {reason}"
-    )))
-}
 
-#[cfg(feature = "trojan")]
-fn valid_http_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-}
 
-#[cfg(feature = "trojan")]
-fn valid_http_header_value(value: &str) -> bool {
-    value.chars().all(|ch| ch == '\t' || !ch.is_control())
-}
 
-#[cfg(feature = "trojan")]
-fn valid_percent_escapes(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        if bytes[pos] == b'%' {
-            if pos + 2 >= bytes.len()
-                || !bytes[pos + 1].is_ascii_hexdigit()
-                || !bytes[pos + 2].is_ascii_hexdigit()
-            {
-                return false;
-            }
-            pos += 3;
-        } else {
-            pos += 1;
-        }
-    }
-    true
-}
 
-#[cfg(feature = "trojan")]
-fn validate_trojan_ws_path(path: &str) -> std::result::Result<(), StaticProxyError> {
-    const FIELD: &str = "ws-opts.path";
-    if path.is_empty() || !path.starts_with('/') || path.starts_with("//") {
-        return trojan_ws_invalid(
-            FIELD,
-            "must be an origin-form request target starting with `/`",
-        );
-    }
-    if path.contains('#') {
-        return trojan_ws_invalid(FIELD, "must not contain a URI fragment");
-    }
-    if !path.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'.'
-                    | b'_'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b':'
-                    | b'@'
-                    | b'/'
-                    | b'?'
-                    | b'%'
-            )
-    }) {
-        return trojan_ws_invalid(FIELD, "must contain only valid HTTP URI characters");
-    }
-    if !valid_percent_escapes(path) {
-        return trojan_ws_invalid(FIELD, "contains an invalid percent escape");
-    }
 
-    // Validate with a throwaway absolute base only after the origin-form
-    // lexical checks above; never echo the request target into diagnostics.
-    let base = url::Url::parse("http://ws.invalid").expect("static base URL");
-    let parsed = base.join(path).map_err(|_| {
-        StaticProxyError::invalid("trojan: ws-opts.path is not a valid HTTP request target")
-    })?;
-    if parsed.host_str() != Some("ws.invalid") {
-        return trojan_ws_invalid(FIELD, "must stay in origin form");
-    }
-    if let Some(query) = parsed.query() {
-        let has_ed_key = url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "ed");
-        if has_ed_key {
-            return trojan_ws_invalid(
-                FIELD,
-                "uses the deferred `ed` URL shorthand; configure ws-opts.max-early-data instead",
-            );
-        }
-    }
-    Ok(())
-}
 
-#[cfg(feature = "trojan")]
-fn valid_reg_name(host: &str) -> bool {
-    !host.is_empty()
-        && valid_percent_escapes(host)
-        && host.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'-' | b'.'
-                        | b'_'
-                        | b'~'
-                        | b'!'
-                        | b'$'
-                        | b'&'
-                        | b'\''
-                        | b'('
-                        | b')'
-                        | b'*'
-                        | b'+'
-                        | b','
-                        | b';'
-                        | b'='
-                        | b'%'
-                )
-        })
-}
 
-#[cfg(feature = "trojan")]
-fn valid_authority_port(port: &str) -> bool {
-    !port.is_empty()
-        && port.bytes().all(|byte| byte.is_ascii_digit())
-        && port.parse::<u16>().is_ok()
-}
 
-#[cfg(feature = "trojan")]
-fn valid_http_authority(authority: &str) -> bool {
-    if authority.is_empty()
-        || authority
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || !ch.is_ascii())
-        || authority.contains(['/', '?', '#', '@'])
-    {
-        return false;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let Some(end) = rest.find(']') else {
-            return false;
-        };
-        if rest[..end].parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
-        }
-        let tail = &rest[end + 1..];
-        return tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_authority_port);
-    }
-    if authority.contains(['[', ']']) {
-        return false;
-    }
-    if authority.matches(':').count() > 1 {
-        return false;
-    }
-    let (host, port) = match authority.split_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    valid_reg_name(host) && port.is_none_or(valid_authority_port)
-}
 
-#[cfg(feature = "trojan")]
-fn bracketed_host_if_ipv6(host: &str) -> String {
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(host);
-    if unbracketed.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{unbracketed}]")
-    } else {
-        host.to_owned()
-    }
-}
 
-#[cfg(feature = "trojan")]
-fn reserved_ws_header(name: &str) -> bool {
-    matches!(
-        name,
-        "connection"
-            | "upgrade"
-            | "sec-websocket-key"
-            | "sec-websocket-version"
-            | "sec-websocket-extensions"
-            | "sec-websocket-protocol"
-            | "content-length"
-            | "transfer-encoding"
-    )
-}
 
-#[cfg(feature = "trojan")]
-fn parse_trojan_ws_options(
-    name: &str,
-    ws_opts: Option<&serde_json::Value>,
-    server: &str,
-    sni: &str,
-) -> std::result::Result<meow_transport::ws::WsConfig, StaticProxyError> {
-    let empty;
-    let opts = match ws_opts {
-        None => {
-            empty = serde_json::Map::new();
-            &empty
-        }
-        Some(serde_json::Value::Object(map)) => map,
-        Some(_) => return trojan_ws_invalid("ws-opts", "must be a mapping"),
-    };
-
-    const KNOWN: &[&str] = &[
-        "path",
-        "headers",
-        "max-early-data",
-        "early-data-header-name",
-        "v2ray-http-upgrade",
-        "v2ray-http-upgrade-fast-open",
-    ];
-    for key in opts.keys() {
-        if !KNOWN.contains(&key.as_str()) {
-            tracing::warn!(
-                proxy = %name,
-                key = %format_args!("ws-opts.{key}"),
-                "unknown Trojan ws-opts key ignored"
-            );
-        }
-    }
-
-    let path = match opts.get("path") {
-        None => "/".to_owned(),
-        Some(serde_json::Value::String(path)) => path.clone(),
-        Some(_) => return trojan_ws_invalid("ws-opts.path", "must be a string"),
-    };
-    validate_trojan_ws_path(&path)?;
-
-    let mut host_header = None;
-    let mut extra_headers = Vec::new();
-    let mut seen_headers = std::collections::HashSet::new();
-    if let Some(headers_value) = opts.get("headers") {
-        let serde_json::Value::Object(headers) = headers_value else {
-            return trojan_ws_invalid("ws-opts.headers", "must be a string-to-string mapping");
-        };
-        for (header_name, header_value) in headers {
-            if !valid_http_header_name(header_name) {
-                return trojan_ws_invalid(
-                    "ws-opts.headers",
-                    "contains an invalid HTTP header name",
-                );
-            }
-            let lower = header_name.to_ascii_lowercase();
-            if !seen_headers.insert(lower.clone()) {
-                return trojan_ws_invalid(
-                    "ws-opts.headers",
-                    "contains case-insensitive duplicate header names",
-                );
-            }
-            let serde_json::Value::String(value) = header_value else {
-                return trojan_ws_invalid("ws-opts.headers", "values must be strings");
-            };
-            if !valid_http_header_value(value) {
-                return trojan_ws_invalid(
-                    "ws-opts.headers",
-                    "contains an invalid HTTP header value",
-                );
-            }
-            if lower == "host" {
-                host_header = Some(value.clone());
-            } else {
-                if reserved_ws_header(&lower) {
-                    return trojan_ws_invalid(
-                        "ws-opts.headers",
-                        "must not override a reserved WebSocket or message-framing header",
-                    );
-                }
-                extra_headers.push((header_name.clone(), value.clone()));
-            }
-        }
-    }
-
-    let max_early_data = match opts.get("max-early-data") {
-        None => 0,
-        Some(value @ serde_json::Value::Number(_)) => {
-            if value.as_u64().is_none() {
-                return trojan_ws_invalid(
-                    "ws-opts.max-early-data",
-                    "must be a non-negative integer",
-                );
-            }
-            ws_max_early_data(Some(
-                &serde_json::json!({ "max-early-data": value.clone() }),
-            ))
-        }
-        Some(_) => {
-            return trojan_ws_invalid("ws-opts.max-early-data", "must be a non-negative integer")
-        }
-    };
-
-    let early_data_header_name = match opts.get("early-data-header-name") {
-        None => "Sec-WebSocket-Protocol".to_owned(),
-        Some(serde_json::Value::String(header)) => header.clone(),
-        Some(_) => return trojan_ws_invalid("ws-opts.early-data-header-name", "must be a string"),
-    };
-    let early_lower = early_data_header_name.to_ascii_lowercase();
-    if !valid_http_header_name(&early_data_header_name) {
-        return trojan_ws_invalid(
-            "ws-opts.early-data-header-name",
-            "must be a valid non-empty HTTP header name",
-        );
-    }
-    if early_lower == "host"
-        || (reserved_ws_header(&early_lower) && early_lower != "sec-websocket-protocol")
-    {
-        return trojan_ws_invalid(
-            "ws-opts.early-data-header-name",
-            "must not use Host, a reserved WebSocket header, or a message-framing header",
-        );
-    }
-    if seen_headers.contains(&early_lower) {
-        return trojan_ws_invalid(
-            "ws-opts.early-data-header-name",
-            "conflicts with a user-supplied header of the same name",
-        );
-    }
-
-    for key in ["v2ray-http-upgrade", "v2ray-http-upgrade-fast-open"] {
-        if let Some(value) = opts.get(key) {
-            let field = format!("ws-opts.{key}");
-            let Some(enabled) = value.as_bool() else {
-                return trojan_ws_invalid(&field, "must be boolean");
-            };
-            if enabled {
-                return trojan_ws_invalid(
-                    &field,
-                    "selects a deferred HTTPUpgrade wire mode that is not implemented",
-                );
-            }
-        }
-    }
-
-    // Authority-check the *final* Host exactly once, no matter where it
-    // came from: an explicit `headers.Host` is user-controlled, but the
-    // derived fallback is just as attacker-influenceable — a subscription
-    // `sni: front.example/path` would otherwise interpolate into the
-    // upgrade URI as `ws://front.example/path/ws`, rewriting the request
-    // target and emitting an invalid `Host` header.
-    let default_host_source = if sni.is_empty() { server } else { sni };
-    let (host_header, host_field) = match host_header {
-        Some(host) => (host, "ws-opts.headers.Host"),
-        None => (
-            bracketed_host_if_ipv6(default_host_source),
-            if sni.is_empty() { "server" } else { "sni" },
-        ),
-    };
-    if !valid_http_authority(&host_header) {
-        return trojan_ws_invalid(
-            host_field,
-            "is not a valid non-empty HTTP authority for the WebSocket Host header",
-        );
-    }
-    Ok(meow_transport::ws::WsConfig {
-        path,
-        host_header: Some(host_header),
-        extra_headers,
-        max_early_data,
-        early_data_header_name: Some(early_data_header_name),
-    })
-}
-
-#[cfg(feature = "trojan")]
-fn validate_trojan_network_and_ws_opts_shape(
-    network: &str,
-    ws_opts: Option<&serde_json::Value>,
-) -> std::result::Result<(), StaticProxyError> {
-    match ws_opts {
-        None => Ok(()),
-        Some(serde_json::Value::Object(map)) if network == "ws" || map.is_empty() => Ok(()),
-        Some(serde_json::Value::Object(_)) => Err(StaticProxyError::invalid(
-            "trojan: ws-opts is only valid with network: ws (use network: ws or remove ws-opts)",
-        )),
-        Some(_) => trojan_ws_invalid("ws-opts", "must be a mapping"),
-    }
-}
 
 /// Parse `ws-opts.max-early-data`: absent → `0` (disabled); a value above
 /// the ceiling clamps with a warning (`meow-transport` re-clamps at
 /// connect for programmatic configs — issue #648).
-#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
+#[cfg(feature = "vless")]
 fn ws_max_early_data(ws_opts: Option<&serde_json::Value>) -> usize {
     ws_opts
         .and_then(|o| o.get("max-early-data"))
@@ -4202,10 +3727,8 @@ fn parse_vless(
 #[cfg(all(
     feature = "mux",
     any(
-        feature = "trojan",
         feature = "vless",
         feature = "ss",
-        feature = "vmess"
     )
 ))]
 fn parse_mux_options(
@@ -4221,10 +3744,8 @@ fn parse_mux_options(
 #[cfg(all(
     feature = "mux",
     any(
-        feature = "trojan",
         feature = "vless",
         feature = "ss",
-        feature = "vmess"
     )
 ))]
 fn parse_mux_options_impl(
@@ -4347,10 +3868,8 @@ fn parse_mux_options_impl(
 #[cfg(all(
     not(feature = "mux"),
     any(
-        feature = "trojan",
         feature = "vless",
         feature = "ss",
-        feature = "vmess"
     )
 ))]
 fn parse_mux_options(
@@ -4365,10 +3884,8 @@ fn parse_mux_options(
 #[cfg(all(
     not(feature = "mux"),
     any(
-        feature = "trojan",
         feature = "vless",
         feature = "ss",
-        feature = "vmess"
     )
 ))]
 fn parse_mux_options_impl(
@@ -4389,10 +3906,8 @@ fn parse_mux_options_impl(
 }
 
 #[cfg(any(
-    feature = "trojan",
     feature = "vless",
     feature = "ss",
-    feature = "vmess"
 ))]
 fn mux_config_block<'a>(
     name: &str,
@@ -4429,10 +3944,8 @@ fn mux_config_block<'a>(
 }
 
 #[cfg(any(
-    feature = "trojan",
     feature = "vless",
     feature = "ss",
-    feature = "vmess"
 ))]
 fn mux_bool_field(
     name: &str,
@@ -4453,10 +3966,8 @@ fn mux_bool_field(
 #[cfg(all(
     feature = "mux",
     any(
-        feature = "trojan",
         feature = "vless",
         feature = "ss",
-        feature = "vmess"
     )
 ))]
 fn mux_usize_field(
@@ -4490,10 +4001,8 @@ fn mux_usize_field(
 #[cfg(all(
     feature = "mux",
     any(
-        feature = "trojan",
         feature = "vless",
         feature = "ss",
-        feature = "vmess"
     )
 ))]
 fn parse_brutal_opts(
@@ -4546,10 +4055,8 @@ fn parse_brutal_opts(
 #[cfg(all(
     feature = "mux",
     any(
-        feature = "trojan",
         feature = "vless",
         feature = "ss",
-        feature = "vmess"
     )
 ))]
 fn brutal_weak_string(
@@ -4599,10 +4106,8 @@ fn brutal_weak_string(
 /// Lenient mode warn-drops the node in the real parse and the document
 /// succeeds, so the gate skips the scan entirely.
 #[cfg(any(
-    feature = "trojan",
     feature = "vless",
     feature = "ss",
-    feature = "vmess"
 ))]
 pub fn check_mux_shape(
     raw: &crate::raw::RawConfig,
@@ -4622,9 +4127,7 @@ pub fn check_mux_shape(
         // protocols never reach it, so their `smux:` key is not ours to
         // reject here.
         let capable = (kind == "ss" && cfg!(feature = "ss"))
-            || (kind == "trojan" && cfg!(feature = "trojan"))
-            || (kind == "vless" && cfg!(feature = "vless"))
-            || (kind == "vmess" && cfg!(feature = "vmess"));
+            || (kind == "vless" && cfg!(feature = "vless"));
         if !capable {
             continue;
         }
@@ -4639,10 +4142,8 @@ pub fn check_mux_shape(
 
 /// [`check_mux_shape`] when no mux-capable protocol is compiled in.
 #[cfg(not(any(
-    feature = "trojan",
     feature = "vless",
     feature = "ss",
-    feature = "vmess"
 )))]
 pub fn check_mux_shape(
     _raw: &crate::raw::RawConfig,
@@ -4693,51 +4194,63 @@ fn parse_vless_xhttp_config(
     if hosts.is_empty() {
         return Err("vless: xhttp-opts.host must not be empty".into());
     }
-    // An absent `mode` keeps meow's historical stream-one default — most
+    // An absent `mode` keeps the historical stream-one default — most
     // existing xhttp nodes (non-REALITY included) carry no mode key.
     let mut mode: &str = xhttp_opts
         .and_then(|o| o.get("mode"))
         .and_then(|v| v.as_str())
         .unwrap_or("stream-one");
-    // Xray treats an empty mode as auto, so an explicit `mode: ''`
-    // resolves like `auto` below — deliberately unlike an absent mode.
+    // A separate download endpoint (`download-settings`) is not implemented.
+    let split = xhttp_opts.is_some_and(|o| {
+        ["download-settings", "downloadSettings"]
+            .into_iter()
+            .any(|k| o.get(k).is_some_and(|v| !v.is_null()))
+    });
+    if split {
+        return Err("vless: xhttp download-settings is not implemented".into());
+    }
+    // Xray treats an empty mode as auto (splithttp/dialer.go): REALITY
+    // resolves to stream-one, everything else to packet-up.
+    //
+    // Caller contract: parse_vless already ran parse_vless_reality_opts
+    // upstream, so a present `reality-opts` key here is usable REALITY.
     if mode.is_empty() || mode.eq_ignore_ascii_case("auto") {
-        // `mode` is reassigned to the resolved value below; `requested`
-        // keeps the user's spelling so `mode: ''` is not reported as 'auto'.
-        let requested = mode;
-        // Xray's client resolution (splithttp/dialer.go): REALITY without
-        // `download-settings` is stream-one; with them stream-up, and
-        // without REALITY packet-up — neither of which meow implements.
-        //
-        // Caller contract: parse_vless already ran parse_vless_reality_opts
-        // upstream, so a present `reality-opts` key here is usable REALITY.
-        let reality = config.contains_key("reality-opts");
-        // `null` is no download-settings; Xray's JSON spells it camelCase.
-        let split = xhttp_opts.is_some_and(|o| {
-            ["download-settings", "downloadSettings"]
-                .into_iter()
-                .any(|k| o.get(k).is_some_and(|v| !v.is_null()))
-        });
-        mode = match (reality, split) {
-            (true, false) => "stream-one",
-            (true, true) => "stream-up",
-            (false, _) => "packet-up",
+        mode = if config.contains_key("reality-opts") {
+            "stream-one"
+        } else {
+            "packet-up"
         };
-        if mode != "stream-one" {
-            let requested = if requested.is_empty() {
-                "'' (treated as 'auto')".to_string()
-            } else {
-                format!("'{requested}'")
-            };
-            return Err(format!(
-                "vless: xhttp mode {requested} resolves to '{mode}' here (as in Xray); \
-                 only 'stream-one' is implemented"
-            ));
+    }
+    if !["stream-one", "stream-up", "packet-up"]
+        .iter()
+        .any(|m| mode.eq_ignore_ascii_case(m))
+    {
+        return Err(format!(
+            "vless: unsupported xhttp mode '{mode}'; expected auto, stream-one, stream-up or packet-up"
+        ));
+    }
+    let sc_max_each_post_bytes = match xhttp_opts
+        .and_then(|o| o.get("sc-max-each-post-bytes").or_else(|| o.get("scMaxEachPostBytes")))
+    {
+        None => (1_000_000usize, 1_000_000usize),
+        Some(v) => {
+            let (lo, hi) = parse_xhttp_range(v, "sc-max-each-post-bytes")?;
+            (
+                usize::try_from(lo).map_err(|_| "vless: sc-max-each-post-bytes too large".to_string())?,
+                usize::try_from(hi).map_err(|_| "vless: sc-max-each-post-bytes too large".to_string())?,
+            )
         }
+    };
+    if sc_max_each_post_bytes.0 == 0 || sc_max_each_post_bytes.1 > 64 * 1024 * 1024 {
+        return Err("vless: sc-max-each-post-bytes must be within 1..=67108864".into());
     }
-    if !mode.eq_ignore_ascii_case("stream-one") {
-        return Err("vless: unsupported xhttp mode; only 'stream-one' is implemented".to_string());
-    }
+    let sc_min_posts_interval_ms = match xhttp_opts.and_then(|o| {
+        o.get("sc-min-posts-interval-ms")
+            .or_else(|| o.get("scMinPostsIntervalMs"))
+    }) {
+        None => (30u64, 30u64),
+        Some(v) => parse_xhttp_range(v, "sc-min-posts-interval-ms")?,
+    };
     let extra_headers: Vec<(String, String)> = match xhttp_opts
         .and_then(|o| o.get("headers"))
         .and_then(|h| h.as_object())
@@ -4837,10 +4350,48 @@ fn parse_vless_xhttp_config(
         hosts,
         scheme: if tls { "https" } else { "http" }.to_string(),
         extra_headers,
-        mode: mode.to_string(),
+        mode: mode.to_ascii_lowercase(),
+        sc_max_each_post_bytes,
+        sc_min_posts_interval_ms,
         no_grpc_header,
         x_padding_bytes,
     })
+}
+
+/// Parse an Xray-style range: an integer, `"min-max"`, or `[min, max]`.
+fn parse_xhttp_range(
+    value: &serde_json::Value,
+    key: &str,
+) -> std::result::Result<(u64, u64), String> {
+    let bad = || format!("vless: invalid {key}, expected an integer, 'min-max' or [min, max]");
+    let (lo, hi) = if let Some(n) = value.as_u64() {
+        (n, n)
+    } else if let Some(text) = value.as_str() {
+        match text.split_once('-') {
+            Some((a, b)) => (
+                a.trim().parse::<u64>().map_err(|_| bad())?,
+                b.trim().parse::<u64>().map_err(|_| bad())?,
+            ),
+            None => {
+                let n = text.trim().parse::<u64>().map_err(|_| bad())?;
+                (n, n)
+            }
+        }
+    } else if let Some(arr) = value.as_array() {
+        if arr.len() != 2 {
+            return Err(bad());
+        }
+        (
+            arr[0].as_u64().ok_or_else(bad)?,
+            arr[1].as_u64().ok_or_else(bad)?,
+        )
+    } else {
+        return Err(bad());
+    };
+    if lo > hi {
+        return Err(format!("vless: {key} min ({lo}) exceeds max ({hi})"));
+    }
+    Ok((lo, hi))
 }
 
 /// Parse the VLESS `encryption` field.
@@ -4896,7 +4447,7 @@ fn decode_raw_url_base64_lenient(s: &str) -> Option<Vec<u8>> {
 /// on HTTP/2 and many servers — xray REALITY in particular — reject a client
 /// that does not offer `h2` (issue #377). An explicit `alpn:` always wins.
 /// upstream: mihomo forces `h2` in its gun (gRPC) transport TLS config.
-#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
+#[cfg(feature = "vless")]
 fn default_transport_alpn(network: &str, alpn: Vec<String>) -> Vec<String> {
     if !alpn.is_empty() {
         return alpn;
@@ -5167,173 +4718,6 @@ fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
     }
 }
 
-#[cfg(feature = "vmess")]
-fn parse_vmess(
-    name: &str,
-    config: &HashMap<String, serde_json::Value>,
-    dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
-    global_client_fingerprint: Option<&str>,
-) -> std::result::Result<meow_proxy::VmessAdapter, String> {
-    use meow_proxy::vmess::header::Security;
-
-    let server = config
-        .get("server")
-        .and_then(|v| v.as_str())
-        .ok_or("vmess: missing server")?;
-    let port = required_port(config, "vmess")?;
-    let uuid_str = config
-        .get("uuid")
-        .and_then(|v| v.as_str())
-        .ok_or("vmess: missing uuid")?;
-    let uuid_bytes = parse_uuid(uuid_str).map_err(|e| format!("vmess: {e}"))?;
-
-    if server.len() > 255 {
-        return Err(format!(
-            "vmess: server domain is {} bytes; max 255",
-            server.len()
-        ));
-    }
-
-    // alterId: warn-and-coerce to 0
-    let alter_id = config
-        .get("alterId")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    if alter_id > 0 {
-        tracing::warn!(
-            proxy = %name,
-            "vmess: alterId={alter_id} is deprecated and coerced to 0; \
-             AEAD header mode is always used"
-        );
-    }
-
-    let cipher_str = config
-        .get("cipher")
-        .and_then(|v| v.as_str())
-        .unwrap_or("auto");
-    let security = match cipher_str {
-        "auto" => meow_proxy::vmess::header::auto_security(),
-        "aes-128-gcm" => Security::Aes128Gcm,
-        "chacha20-poly1305" => Security::ChaCha20Poly1305,
-        "none" => Security::None,
-        "zero" => {
-            return Err(
-                "vmess: cipher 'zero' is rejected — it disables body encryption \
-                 with no visual cue in the config (security gap per ADR-0002)"
-                    .into(),
-            );
-        }
-        _other => return Err("vmess: unsupported cipher".to_string()),
-    };
-
-    let udp = config
-        .get("udp")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let tls = config
-        .get("tls")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let skip_cert_verify = config
-        .get("skip-cert-verify")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let servername = config
-        .get("servername")
-        .and_then(|v| v.as_str())
-        .unwrap_or(server);
-    let alpn: Vec<String> = config
-        .get("alpn")
-        .and_then(|v| v.as_array())
-        .unwrap_or(&vec![])
-        .iter()
-        .filter_map(|v| v.as_str().map(std::string::ToString::to_string))
-        .collect();
-    let network = config
-        .get("network")
-        .and_then(|v| v.as_str())
-        .unwrap_or("tcp");
-    let client_fingerprint =
-        resolve_node_client_fingerprint(config, "vmess", global_client_fingerprint, false)?;
-
-    // Build transport chain (same pattern as VLESS)
-    let mut chain = TransportChain::empty();
-
-    if tls {
-        use meow_transport::tls::{TlsConfig, TlsLayer};
-        let sni = if servername.is_empty() {
-            server.to_string()
-        } else {
-            servername.to_string()
-        };
-        let mut tls_cfg = TlsConfig::new(sni);
-        tls_cfg.skip_cert_verify = skip_cert_verify;
-        tls_cfg.alpn = default_transport_alpn(network, alpn);
-        tls_cfg.fingerprint = client_fingerprint;
-        let tls_layer =
-            TlsLayer::new(&tls_cfg).map_err(|e| format!("vmess: TLS layer error: {e}"))?;
-        chain.push(Box::new(tls_layer));
-    }
-
-    match network {
-        "tcp" => {}
-        "ws" => {
-            use meow_transport::ws::{WsConfig, WsLayer};
-            let ws_opts = config.get("ws-opts");
-            let path = ws_opts
-                .and_then(|o| o.get("path"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("/")
-                .to_string();
-            let host_header = ws_opts
-                .and_then(|o| o.get("headers"))
-                .and_then(|h| h.get("Host"))
-                .and_then(|v| v.as_str())
-                .map_or_else(|| server.to_string(), std::string::ToString::to_string);
-            // `max-early-data` buffers caller writes until the upgrade
-            // completes — clamped to the 2048-byte ceiling (the transport
-            // layer re-clamps programmatic configs at connect; #648).
-            let max_early_data = ws_max_early_data(ws_opts);
-            let early_data_header_name = ws_opts
-                .and_then(|o| o.get("early-data-header-name"))
-                .and_then(|v| v.as_str())
-                .map(std::string::ToString::to_string);
-            let ws_cfg = WsConfig {
-                path,
-                host_header: Some(host_header),
-                extra_headers: vec![],
-                max_early_data,
-                early_data_header_name,
-            };
-            let ws_layer =
-                WsLayer::new(ws_cfg).map_err(|e| format!("vmess: ws layer error: {e}"))?;
-            chain.push(Box::new(ws_layer));
-        }
-        _other => {
-            return Err("vmess: unsupported network; valid values: tcp, ws".to_string());
-        }
-    }
-
-    #[cfg_attr(not(feature = "mux"), allow(unused_mut))]
-    let mut adapter = meow_proxy::VmessAdapter::new(
-        name,
-        server,
-        port,
-        uuid_bytes,
-        security,
-        udp,
-        chain,
-        Arc::clone(dialer),
-    );
-    #[cfg(feature = "mux")]
-    if let Some(mux_options) = parse_mux_options(name, config)? {
-        adapter = adapter.with_mux(mux_options);
-    }
-    #[cfg(not(feature = "mux"))]
-    parse_mux_options(name, config)?;
-
-    Ok(adapter)
-}
 
 pub fn parse_proxy_group(
     config: &crate::raw::RawProxyGroup,
@@ -5440,6 +4824,13 @@ fn parse_proxy_group_inner(
                     config.name, name
                 ));
             }
+            None if is_dropped_unsupported(name) => {
+                tracing::debug!(
+                    "Proxy '{}' (unsupported protocol) skipped for group '{}'",
+                    name,
+                    config.name
+                );
+            }
             None => {
                 tracing::warn!(
                     "Proxy '{}' not found for group '{}', skipping",
@@ -5504,11 +4895,30 @@ fn parse_proxy_group_inner(
         slots
     };
 
+    // mihomo accepts a group whose dynamic members (`include-all*`, `use`,
+    // `filter`) currently match nothing: it carries one `COMPATIBLE` (direct)
+    // member instead of failing, which would drop every group built on it
+    // (crust). A group with no dynamic source at all is still an error.
+    let mut proxies = proxies;
     if proxies.is_empty() && slots.is_empty() {
-        return Err(format!(
-            "group '{}' has no valid proxies or providers",
+        let dynamic = config.include_all.unwrap_or(false)
+            || config.include_all_proxies.unwrap_or(false)
+            || config.include_all_providers.unwrap_or(false)
+            || config.use_providers.as_ref().is_some_and(|u| !u.is_empty())
+            || config.filter.as_ref().is_some_and(|f| !f.is_empty());
+        if !dynamic {
+            return Err(format!(
+                "group '{}' has no valid proxies or providers",
+                config.name
+            ));
+        }
+        tracing::warn!(
+            "group '{}' matched no proxies; using COMPATIBLE (direct) like mihomo",
             config.name
-        ));
+        );
+        let compatible: Arc<dyn Proxy> =
+            Arc::new(WrappedProxy::new(Box::new(DirectAdapter::new())));
+        proxies.push(compatible);
     }
 
     match config.group_type.as_str() {
@@ -5767,10 +5177,8 @@ mod tests {
     #[cfg(all(
         feature = "mux",
         any(
-            feature = "trojan",
             feature = "vless",
             feature = "ss",
-            feature = "vmess"
         )
     ))]
     #[test]
@@ -5787,10 +5195,8 @@ mod tests {
     #[cfg(all(
         feature = "mux",
         any(
-            feature = "trojan",
             feature = "vless",
             feature = "ss",
-            feature = "vmess"
         )
     ))]
     #[test]
@@ -5811,10 +5217,8 @@ mod tests {
     #[cfg(all(
         feature = "mux",
         any(
-            feature = "trojan",
             feature = "vless",
             feature = "ss",
-            feature = "vmess"
         )
     ))]
     #[test]
@@ -5835,10 +5239,8 @@ mod tests {
     #[cfg(all(
         feature = "mux",
         any(
-            feature = "trojan",
             feature = "vless",
             feature = "ss",
-            feature = "vmess"
         )
     ))]
     #[test]
@@ -5889,10 +5291,8 @@ mod tests {
     #[cfg(all(
         feature = "mux",
         any(
-            feature = "trojan",
             feature = "vless",
             feature = "ss",
-            feature = "vmess"
         )
     ))]
     #[test]
@@ -5934,10 +5334,8 @@ mod tests {
     #[cfg(all(
         feature = "mux",
         any(
-            feature = "trojan",
             feature = "vless",
             feature = "ss",
-            feature = "vmess"
         )
     ))]
     #[test]
@@ -5984,10 +5382,8 @@ mod tests {
     #[cfg(all(
         feature = "mux",
         any(
-            feature = "trojan",
             feature = "vless",
             feature = "ss",
-            feature = "vmess"
         )
     ))]
     #[test]
@@ -6006,10 +5402,8 @@ mod tests {
     #[cfg(all(
         feature = "mux",
         any(
-            feature = "trojan",
             feature = "vless",
             feature = "ss",
-            feature = "vmess"
         )
     ))]
     #[test]
@@ -6068,63 +5462,8 @@ mod tests {
 
     // ─── Trojan ws-opts normalization (issue #1034) ─────────────────────
 
-    #[cfg(feature = "trojan")]
-    fn trojan_ws_value(yaml: &str) -> serde_json::Value {
-        serde_saphyr::from_str(yaml).unwrap()
-    }
 
-    #[cfg(feature = "trojan")]
-    #[test]
-    fn trojan_ws_host_derivation_and_override() {
-        let absent: &[(&str, &str, &str)] = &[
-            ("edge.example.org", "sni.example.org", "sni.example.org"),
-            ("edge.example.org", "", "edge.example.org"),
-            ("2001:db8::1", "", "[2001:db8::1]"),
-            ("edge.example.org", "2001:db8::2", "[2001:db8::2]"),
-        ];
-        for (server, sni, expected) in absent {
-            let ws = parse_trojan_ws_options("t", None, server, sni).unwrap();
-            assert_eq!(ws.host_header.as_deref(), Some(*expected));
-        }
 
-        for yaml in [
-            "headers:\n  Host: cdn.example.org:8443\n",
-            "headers:\n  host: '[2001:db8::3]:443'\n",
-        ] {
-            let value = trojan_ws_value(yaml);
-            let ws =
-                parse_trojan_ws_options("t", Some(&value), "edge.example.org", "sni.example.org")
-                    .unwrap();
-            assert!(ws.host_header.is_some());
-        }
-        let value = trojan_ws_value("headers:\n  Host: cdn.example.org:8443\n");
-        let ws = parse_trojan_ws_options("t", Some(&value), "edge.example.org", "sni.example.org")
-            .unwrap();
-        assert_eq!(ws.host_header.as_deref(), Some("cdn.example.org:8443"));
-    }
-
-    #[cfg(feature = "trojan")]
-    #[test]
-    fn trojan_ws_defaults_custom_headers_and_query_are_preserved() {
-        let value = trojan_ws_value(
-            "path: /ws?x=1&x=%65%64\nheaders:\n  X-Custom: present\n  X-Other: ''\n",
-        );
-        let ws = parse_trojan_ws_options("t", Some(&value), "edge.example.org", "sni.example.org")
-            .unwrap();
-        assert_eq!(ws.path, "/ws?x=1&x=%65%64");
-        assert_eq!(ws.max_early_data, 0);
-        assert_eq!(
-            ws.early_data_header_name.as_deref(),
-            Some("Sec-WebSocket-Protocol")
-        );
-        assert_eq!(
-            ws.extra_headers,
-            vec![
-                ("X-Custom".to_owned(), "present".to_owned()),
-                ("X-Other".to_owned(), String::new()),
-            ]
-        );
-    }
 
     // ─── global-client-fingerprint (issue #974) ─────────────────────────
 
@@ -6288,7 +5627,6 @@ mod tests {
     /// argument cannot fake it. shadow-tls v1 keeps its upstream TLS 1.2
     /// cap: even an inherited fingerprint is dropped there.
     #[cfg(any(
-        feature = "vmess",
         feature = "anytls",
         feature = "shadow-tls",
         feature = "trusttunnel"
@@ -6302,26 +5640,6 @@ mod tests {
                 .map(|proxy| proxy.client_fingerprint().map(str::to_string))
         };
 
-        #[cfg(feature = "vmess")]
-        {
-            // `tls: true` — the fingerprint lands on the TLS layer.
-            assert_eq!(
-                baked(
-                    "name: v\ntype: vmess\nserver: v.test\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: true\n",
-                    Some(" Chrome "),
-                ),
-                Ok(Some("chrome".to_string())),
-                "vmess: the normalized global must reach the TLS config"
-            );
-            // The node's own value still wins over the global.
-            assert_eq!(
-                baked(
-                    "name: v\ntype: vmess\nserver: v.test\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: true\nclient-fingerprint: firefox\n",
-                    Some("chrome"),
-                ),
-                Ok(Some("firefox".to_string()))
-            );
-        }
         #[cfg(feature = "anytls")]
         assert_eq!(
             baked(
@@ -6393,7 +5711,7 @@ mod tests {
         assert!(!reality.support_x25519_mlkem768, "flag defaults to off");
     }
 
-    #[cfg(any(feature = "vless", feature = "vmess"))]
+    #[cfg(feature = "vless")]
     #[test]
     fn default_alpn_follows_transport() {
         // Explicit alpn always wins.
@@ -6594,7 +5912,7 @@ mod tests {
         assert!(err.contains("headers"), "msg: {err}");
     }
 
-    #[cfg(any(feature = "vless", feature = "vmess"))]
+    #[cfg(feature = "vless")]
     #[test]
     fn ws_max_early_data_clamps_to_ceiling() {
         use meow_transport::ws::MAX_WS_EARLY_DATA;
@@ -8936,27 +8254,6 @@ tls: true
     }
 
     /// Built-in in-process plugins and non-ss nodes are untouched by the gate.
-    #[cfg(all(feature = "ss", feature = "trojan"))]
-    #[test]
-    fn provider_node_allows_builtin_plugins_and_other_types() {
-        // The `obfs` leg needs the transport compiled in — under an
-        // `ss`-only build `plugin: obfs` errors naming `ss-obfs` instead.
-        #[cfg(feature = "ss-obfs")]
-        {
-            let cfg = proxy_config(
-                "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\npassword: p\ncipher: aes-128-gcm\n\
-                 plugin: obfs\nplugin-opts:\n  mode: http\n",
-            );
-            assert!(super::parse_proxy_provider_node(&cfg, true, false, &direct_dialer()).is_ok());
-        }
-
-        // A stray `plugin:` on a trojan node is ignored by its parser —
-        // the gate must not reject it either.
-        let cfg = proxy_config(
-            "name: t\ntype: trojan\nserver: 1.2.3.4\nport: 443\npassword: p\nplugin: whatever\n",
-        );
-        assert!(super::parse_proxy_provider_node(&cfg, true, false, &direct_dialer()).is_ok());
-    }
 
     /// v2ray-plugin is a built-in in-process plugin — the gate must let it
     /// through on provider nodes too.

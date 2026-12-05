@@ -3222,7 +3222,10 @@ pub(crate) fn unavailable_placeholder(
 ) -> Arc<dyn Proxy> {
     let cause = match cause {
         proxy_parser::StaticFailureClass::BuildGap => meow_proxy::UnavailableCause::BuildGap,
-        proxy_parser::StaticFailureClass::InvalidConfiguration => {
+        // Unsupported protocols never reach a placeholder (they are dropped
+        // upstream); the arm only keeps the match total.
+        proxy_parser::StaticFailureClass::InvalidConfiguration
+        | proxy_parser::StaticFailureClass::UnsupportedType => {
             meow_proxy::UnavailableCause::InvalidConfiguration
         }
     };
@@ -3494,6 +3497,11 @@ fn parse_dialered_leaf(
                     Arc::new(meow_proxy::DialerProxyAdapter::new(inner, target));
                 Ok(Some((wrapped, false)))
             }
+            Err(parse_err) if parse_err.is_unsupported_type() => {
+                debug!("proxy '{name}' dropped: {}", parse_err.message());
+                proxy_parser::note_dropped_unsupported(name);
+                Ok(None)
+            }
             Err(parse_err) => {
                 let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
                 let parse_err_display = redact_sensitive_values(parse_err.message(), raw_proxy);
@@ -3620,6 +3628,13 @@ fn insert_parsed_leaves(
                 Some(dns_cell),
             ) {
                 Ok(proxy) => (proxy, false),
+                // crust: a node whose protocol is not implemented (trojan,
+                // vmess, …) is dropped silently — it must not show up.
+                Err(e) if e.is_unsupported_type() => {
+                    debug!("proxies: '{leaf_name}' dropped: {}", e.message());
+                    proxy_parser::note_dropped_unsupported(leaf_name);
+                    continue;
+                }
                 Err(e) if strict => {
                     let e = redact_sensitive_values(e.message(), raw_proxy);
                     return Err(anyhow::anyhow!(
@@ -8779,6 +8794,9 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
         }
         match proxy_parser::parse_static_proxy(block, ipv6, None, fp, Some(&dns_cell)) {
             Ok(proxy) => bound = Some((proxy, false)),
+            Err(e) if e.is_unsupported_type() => {
+                proxy_parser::note_dropped_unsupported(name);
+            }
             Err(e) => {
                 if strict {
                     return None;
@@ -10824,167 +10842,12 @@ mod dialer_proxy_tests {
     /// runtime publishes. Before this, the named node was re-parsed bare and
     /// the fetch bypassed the configured front hop entirely (silent egress).
     /// The observable is which listener the dial physically contacts.
-    #[cfg(all(feature = "ss", feature = "trojan"))]
-    #[tokio::test]
-    async fn prefetch_map_dials_through_the_chain() {
-        async fn counting_listener() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let counter = Arc::clone(&count);
-            tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    drop(stream);
-                }
-            });
-            (port, count)
-        }
-        let (port_a, a_hits) = counting_listener().await;
-        let (port_b, b_hits) = counting_listener().await;
-        let (port_c, c_hits) = counting_listener().await;
-
-        let raw: raw::RawConfig = serde_saphyr::from_str(&format!(
-            "proxies:\n\
-             \x20 - name: A\n    type: trojan\n    server: 127.0.0.1\n    port: {port_a}\n    \
-             password: x\n    dialer-proxy: B\n\
-             \x20 - name: B\n    type: trojan\n    server: 127.0.0.1\n    port: {port_b}\n    \
-             password: x\n\
-             \x20 - name: C\n    type: trojan\n    server: 127.0.0.1\n    port: {port_c}\n    \
-             password: x\n    dialer-proxy: G\n\
-             proxy-groups:\n\
-             \x20 - name: G\n    type: select\n    proxies: [B]\n"
-        ))
-        .unwrap();
-
-        let providers = HashMap::new();
-        let mini = prefetch_proxy_map(
-            &raw,
-            &providers,
-            None,
-            &Default::default(),
-            &meow_dns::new_dns_outbound_cell(),
-        )
-        .expect("layer builds")
-        .expect("proxies configured");
-        let metadata = meow_common::Metadata {
-            network: meow_common::Network::Tcp,
-            host: "example.invalid".into(),
-            dst_port: 443,
-            ..Default::default()
-        };
-
-        // A dials through B: B's listener is contacted, A's own is not.
-        let _ = mini.map["A"].dial_tcp(&metadata).await;
-        assert!(b_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
-        assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
-
-        // C's front hop is group G (selecting B) — the prefetch layer
-        // resolves it exactly as the runtime registry would, so the dial
-        // still lands on B rather than failing closed or touching C.
-        let before = b_hits.load(std::sync::atomic::Ordering::SeqCst);
-        let _ = mini.map["C"].dial_tcp(&metadata).await;
-        assert!(b_hits.load(std::sync::atomic::Ordering::SeqCst) > before);
-        assert_eq!(c_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
 
     /// A `MATCH,<group>` geodata egress resolves to the group adapter as
     /// built — dialing it lands on the selector's persisted choice, or the
     /// first member when the store holds nothing (D1: `map.get` is the
     /// whole answer, no leaf-stripping). The observable is which member's
     /// listener the dial physically contacts.
-    #[cfg(all(feature = "ss", feature = "trojan"))]
-    #[tokio::test]
-    async fn geodata_match_group_dials_persisted_selection() {
-        let (port_b1, b1_hits) = counting_listener().await;
-        let (port_b2, b2_hits) = counting_listener().await;
-
-        let raw: raw::RawConfig = serde_saphyr::from_str(&format!(
-            "proxies:\n\
-             \x20 - name: B1\n    type: trojan\n    server: 127.0.0.1\n    port: {port_b1}\n    \
-             password: x\n\
-             \x20 - name: B2\n    type: trojan\n    server: 127.0.0.1\n    port: {port_b2}\n    \
-             password: x\n\
-             proxy-groups:\n\
-             \x20 - name: G\n    type: select\n    proxies: [B1, B2]\n\
-             rules:\n  - MATCH,G\n"
-        ))
-        .unwrap();
-        let providers = HashMap::new();
-        let metadata = meow_common::Metadata {
-            network: meow_common::Network::Tcp,
-            host: "example.invalid".into(),
-            dst_port: 443,
-            ..Default::default()
-        };
-
-        // Persisted choice `B2` primes the group at build — the resolved
-        // download proxy dials B2, never B1.
-        let dir = tempfile::tempdir().unwrap();
-        let store = meow_proxy::SelectorStore::open(dir.path().join("sel.json"));
-        store.set("G", "B2");
-        let writer = meow_proxy::SelectorWriter::standalone(store);
-        let layer = prefetch_proxy_map(
-            &raw,
-            &providers,
-            Some(&writer),
-            &Default::default(),
-            &meow_dns::new_dns_outbound_cell(),
-        )
-        .expect("layer builds")
-        .expect("proxies configured");
-        let geo = geodata::parse_geodata(&raw).unwrap();
-        let GeodataEgress::Proxy {
-            proxy: resolved, ..
-        } = super::resolve_geodata_egress(
-            &raw,
-            &geo,
-            TunnelMode::Rule,
-            &layer.map,
-            &std::collections::HashSet::new(),
-        )
-        else {
-            panic!("MATCH target resolves");
-        };
-        let _ = resolved.dial_tcp(&metadata).await;
-        assert!(
-            hits(&b2_hits) >= 1,
-            "persisted selection B2 must answer the dial"
-        );
-        assert_eq!(hits(&b1_hits), 0, "B1 must not be contacted");
-
-        // A fresh store → the group falls back to its first member.
-        let empty_dir = tempfile::tempdir().unwrap();
-        let empty_store = meow_proxy::SelectorStore::open(empty_dir.path().join("sel.json"));
-        let empty_writer = meow_proxy::SelectorWriter::standalone(empty_store);
-        let layer = prefetch_proxy_map(
-            &raw,
-            &providers,
-            Some(&empty_writer),
-            &Default::default(),
-            &meow_dns::new_dns_outbound_cell(),
-        )
-        .expect("layer builds")
-        .expect("proxies configured");
-        let geo = geodata::parse_geodata(&raw).unwrap();
-        let GeodataEgress::Proxy {
-            proxy: resolved, ..
-        } = super::resolve_geodata_egress(
-            &raw,
-            &geo,
-            TunnelMode::Rule,
-            &layer.map,
-            &std::collections::HashSet::new(),
-        )
-        else {
-            panic!("MATCH target resolves");
-        };
-        let _ = resolved.dial_tcp(&metadata).await;
-        assert!(
-            hits(&b1_hits) >= 1,
-            "no persisted choice → first member B1 answers"
-        );
-    }
 
     /// The prefetch layer is only built when a startup fetch could ride it:
     /// any non-inline provider (http fetch, or a file payload hiding geo
@@ -11154,164 +11017,16 @@ mod dialer_proxy_tests {
     /// through it cannot dial (issue #974 review). The fetch itself
     /// fails — the counting listener accepts then drops — but the TCP
     /// connect to B proves `pn` dialled its front hop.
-    #[cfg(all(feature = "ss", feature = "trojan"))]
-    #[tokio::test]
-    async fn prefetch_layer_resolves_provider_node_front_hops() {
-        let (port_b, b_hits) = counting_listener().await;
-
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("nodes.yaml"),
-            "proxies:\n  - { name: pn, type: trojan, server: 127.0.0.1, port: 9, \
-             password: x, dialer-proxy: B }\n",
-        )
-        .unwrap();
-        let def: raw::RawProxyProvider = serde_saphyr::from_str(&format!(
-            "type: file\npath: '{}'",
-            dir.path().join("nodes.yaml").display()
-        ))
-        .unwrap();
-        let provider_registry = meow_proxy::dialer::ProxyRegistry::default();
-        let provider = ProxyProvider::new(
-            "p",
-            &def,
-            Some(dir.path()),
-            false,
-            false,
-            provider_registry.clone(),
-        )
-        .unwrap();
-        provider.refresh().await.unwrap();
-        let providers: HashMap<String, Arc<ProxyProvider>> =
-            [("p".to_string(), Arc::new(provider))]
-                .into_iter()
-                .collect();
-
-        let raw: raw::RawConfig = serde_saphyr::from_str(&format!(
-            "proxies:\n\
-             \x20 - {{ name: B, type: trojan, server: 127.0.0.1, port: {port_b}, password: x }}\n\
-             proxy-groups:\n  - {{ name: G, type: select, use: [p] }}\n\
-             rule-providers:\n\
-             \x20 rs:\n    type: http\n    behavior: domain\n    \
-             url: http://127.0.0.1:9/rs.yaml\n    path: ./rs.yaml\n    proxy: G\n"
-        ))
-        .unwrap();
-
-        let layer = prefetch_proxy_map(
-            &raw,
-            &providers,
-            None,
-            &provider_registry,
-            &meow_dns::new_dns_outbound_cell(),
-        )
-        .expect("layer builds")
-        .expect("proxies configured");
-        let payloads =
-            prefetch_rule_provider_payloads_async(&raw, None, Some(Arc::new(layer))).await;
-        assert_eq!(
-            payloads.iter().count(),
-            0,
-            "the counting listener accepts then drops — the fetch ran and got nothing"
-        );
-        assert!(
-            hits(&b_hits) >= 1,
-            "the provider node's dialer-proxy front resolves via the prefetch publish"
-        );
-    }
 
     /// End-to-end wiring: a provider's `proxy:` key resolves through the
     /// shared prefetch layer, so its HTTP fetch dials the chained front
     /// hop rather than the leaf's own (or a direct) egress.
-    #[cfg(all(feature = "ss", feature = "trojan"))]
-    #[tokio::test]
-    async fn prefetch_payloads_fetch_rides_the_chain() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let b_port = listener.local_addr().unwrap().port();
-        let b_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = Arc::clone(&b_hits);
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                drop(stream);
-            }
-        });
-
-        let raw: raw::RawConfig = serde_saphyr::from_str(&format!(
-            "proxies:\n\
-             \x20 - name: A\n    type: trojan\n    server: 127.0.0.1\n    port: 9\n    \
-             password: x\n    dialer-proxy: B\n\
-             \x20 - name: B\n    type: trojan\n    server: 127.0.0.1\n    port: {b_port}\n    \
-             password: x\n\
-             rule-providers:\n\
-             \x20 rs:\n    type: http\n    behavior: domain\n    \
-             url: http://127.0.0.1:9/rs.yaml\n    path: ./rs.yaml\n    proxy: A\n"
-        ))
-        .unwrap();
-
-        let providers = HashMap::new();
-        let layer = Arc::new(
-            prefetch_proxy_map(
-                &raw,
-                &providers,
-                None,
-                &Default::default(),
-                &meow_dns::new_dns_outbound_cell(),
-            )
-            .expect("layer builds")
-            .expect("proxies configured"),
-        );
-        // The fetch itself fails — the counting listener accepts then drops
-        // — but the TCP connect to B proves `proxy: A` dialled its front hop.
-        let payloads = prefetch_rule_provider_payloads_async(&raw, None, Some(layer)).await;
-        assert_eq!(payloads.iter().count(), 0, "no payload was acquired");
-        assert!(b_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
-    }
 
     /// A provider *without* `proxy:` rides the prefetch layer through the
     /// default download proxy — `first_named_proxy` resolves `proxies[0]`
     /// inside the layer, so the fetch still dials A's chained front hop B.
     /// Reverting the default to a bare re-parse (or never building the
     /// layer) would dial A's own listener or the provider URL direct.
-    #[cfg(all(feature = "ss", feature = "trojan"))]
-    #[tokio::test]
-    async fn build_config_prefetch_default_rides_the_chain() {
-        let (port_a, a_hits) = counting_listener().await;
-        let (port_b, b_hits) = counting_listener().await;
-        let (port_u, u_hits) = counting_listener().await;
-
-        let raw: raw::RawConfig = serde_saphyr::from_str(&format!(
-            "proxies:\n\
-             \x20 - name: A\n    type: trojan\n    server: 127.0.0.1\n    port: {port_a}\n    \
-             password: x\n    dialer-proxy: B\n\
-             \x20 - name: B\n    type: trojan\n    server: 127.0.0.1\n    port: {port_b}\n    \
-             password: x\n\
-             rule-providers:\n\
-             \x20 rs:\n    type: http\n    behavior: domain\n    \
-             url: http://127.0.0.1:{port_u}/rs.yaml\n    path: ./rs.yaml\n"
-        ))
-        .unwrap();
-
-        // Every fetch fails (listeners accept-then-drop), and provider load
-        // failures warn-and-skip — the config itself still builds.
-        build_config(raw, None)
-            .await
-            .expect("config builds despite failed provider fetch");
-
-        assert!(
-            hits(&b_hits) >= 1,
-            "the prefetch fetch must reach A's front hop B"
-        );
-        assert_eq!(
-            hits(&a_hits),
-            0,
-            "a bare adapter would dial A's own listener"
-        );
-        assert_eq!(
-            hits(&u_hits),
-            0,
-            "no fetch may reach the provider URL listener directly"
-        );
-    }
 
     /// A proxy layer the real build would reject must abort `build_config`
     /// BEFORE any provider fetch can egress — swallowing the layer error
@@ -11347,48 +11062,6 @@ mod dialer_proxy_tests {
     /// B's. A `dialer-proxy` chain is a deliberate egress, so its failed
     /// dial is never retried direct (#800 review): the URL listener sees no
     /// hit at all.
-    #[cfg(all(feature = "ss", feature = "trojan"))]
-    #[tokio::test]
-    async fn geodata_download_rides_the_chain() {
-        let (port_a, a_hits) = counting_listener().await;
-        let (port_b, b_hits) = counting_listener().await;
-        let (port_u, u_hits) = counting_listener().await;
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("absent.mmdb");
-
-        let raw: raw::RawConfig = serde_saphyr::from_str(&format!(
-            "proxies:\n\
-             \x20 - name: A\n    type: trojan\n    server: 127.0.0.1\n    port: {port_a}\n    \
-             password: x\n    dialer-proxy: B\n\
-             \x20 - name: B\n    type: trojan\n    server: 127.0.0.1\n    port: {port_b}\n    \
-             password: x\n\
-             geodata:\n\
-             \x20 mmdb-path: {}\n\
-             \x20 url:\n        mmdb: http://127.0.0.1:{port_u}/x.mmdb\n\
-             rules:\n  - GEOIP,CN,DIRECT\n",
-            missing.display()
-        ))
-        .unwrap();
-
-        // The chain dial fails (B drops the conn) and the parser-context
-        // build hard-errors on the still-missing MMDB — only the dial
-        // observables matter here.
-        let _ = build_config(raw, None).await;
-        assert!(
-            hits(&b_hits) >= 1,
-            "the geodata download must reach A's front hop B first"
-        );
-        assert_eq!(
-            hits(&a_hits),
-            0,
-            "a bare adapter would dial A's own listener"
-        );
-        assert_eq!(
-            hits(&u_hits),
-            0,
-            "a failed chain dial must not fall back to a direct fetch"
-        );
-    }
 
     #[test]
     fn wraps_proxy_with_dialer() {
@@ -15651,89 +15324,6 @@ rules:
     /// (issue #974 review). A `vmess` `tls: true` node reports its baked
     /// fingerprint, so `client_fingerprint()` reads which global the
     /// parse ran under.
-    #[cfg(feature = "vmess")]
-    #[tokio::test]
-    async fn fingerprint_only_rebuild_inherits_last_good_payload() {
-        const PAYLOAD: &str = "proxies:\n  - {name: n1, type: vmess, server: 127.0.0.1, port: 443, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, alterId: 0, cipher: auto, tls: true}\n";
-        let origin = crate::test_support::Origin::spawn(Some(PAYLOAD), true).await;
-        let yaml = |fp: &str| {
-            format!(
-                "global-client-fingerprint: {fp}\nproxy-providers:\n  p:\n    type: http\n    url: '{}'\n",
-                origin.url
-            )
-        };
-        let registry: meow_proxy::dialer::ProxyRegistry = Default::default();
-
-        // The live provider fetches once and commits the payload.
-        let raw = raw_config(&yaml("chrome"));
-        let live = materialize_proxy_providers(
-            &raw,
-            &HashMap::new(),
-            None,
-            false,
-            &registry,
-            &meow_dns::new_dns_outbound_cell(),
-            &mut DroppedProviders::default(),
-        )
-        .expect("provider materializes");
-        live["p"]
-            .acquire_initial()
-            .await
-            .expect("the initial fetch lands");
-        assert_eq!(live["p"].proxies().len(), 1);
-        assert_eq!(origin.hits(), 1);
-
-        // Fingerprint-only candidate — identical def, new global: rebuilt,
-        // but populated from the predecessor's retained payload rather
-        // than serving empty until the detached post-commit fetch.
-        let next = materialize_proxy_providers(
-            &raw_config(&yaml("firefox")),
-            &live,
-            None,
-            false,
-            &registry,
-            &meow_dns::new_dns_outbound_cell(),
-            &mut DroppedProviders::default(),
-        )
-        .expect("fingerprint-only rebuild materializes");
-        let rebuilt = &next["p"];
-        assert!(
-            !Arc::ptr_eq(rebuilt, &live["p"]),
-            "a changed global fingerprint must rebuild the provider"
-        );
-        assert_eq!(
-            rebuilt.proxies().len(),
-            1,
-            "the rebuild inherits the predecessor's payload instead of starting empty"
-        );
-        assert_eq!(
-            rebuilt.proxies()[0].client_fingerprint(),
-            Some("firefox"),
-            "the payload re-parsed under the candidate fingerprint, not the old adapters"
-        );
-        assert_eq!(
-            origin.hits(),
-            1,
-            "no request ran — the payload transferred without a fetch"
-        );
-
-        // A def change is not fingerprint-only: no transfer, the provider
-        // keeps the detached-fetch contract (empty until one lands).
-        let changed = materialize_proxy_providers(
-            &raw_config(&yaml("firefox").replace(&origin.url, "http://127.0.0.1:9/dead")),
-            &next,
-            None,
-            false,
-            &registry,
-            &meow_dns::new_dns_outbound_cell(),
-            &mut DroppedProviders::default(),
-        )
-        .expect("def change materializes fresh");
-        assert!(
-            changed["p"].proxies().is_empty(),
-            "a changed def must not inherit the predecessor's payload"
-        );
-    }
 
     /// A malformed `proxy-groups`/`rules`/`proxies` section in a fetched
     /// subscription is remote-controlled content — under strict it fails the

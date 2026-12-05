@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "public-suffix", "shadow-tls", "restls", "jls", "gost-plugin"]
+default = ["ss", "ss-obfs", "ss-v2ray-plugin", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "snell", "hysteria2", "mux", "kcptun", "public-suffix", "shadow-tls", "restls", "jls", "gost-plugin"]
 # The embedded public-suffix list (`psl`) behind load-balance
 # `consistent-hashing`'s eTLD+1 key — about 500 KB of lookup tables, so it
 # is in the app `full` profile and kept out of `minimal` (ADR-0007
@@ -32,9 +32,7 @@ shadow-tls = ["ss", "meow-transport/shadow-tls"]
 restls = ["ss", "meow-transport/restls"]
 jls = ["ss", "meow-transport/jls"]
 gost-plugin = ["ss", "mux"]
-trojan = []
 vless = []
-vmess = ["dep:md-5", "dep:hmac", "dep:aes", "dep:boring", "dep:crc32fast"]
 vless-vision = ["vless"]
 # VLESS post-quantum Encryption layer (`encryption: mlkem768x25519plus...`),
 # the ML-KEM-768 + X25519 hybrid handshake used by Xray-core / mihomo. Adds the
