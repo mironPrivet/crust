@@ -117,6 +117,10 @@ pub(crate) struct RealityTlsLayer {
     /// Browser the ClientHello imitates (`client-fingerprint`), resolved
     /// once so a `random` pick stays stable for this proxy.
     profile: HelloProfile,
+    /// Xray-pack profile used once the server has rejected `profile`.
+    fallback: Option<HelloProfile>,
+    /// Set after a rejection; lives as long as this layer (the core run).
+    use_fallback: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RealityTlsLayer {
@@ -160,13 +164,22 @@ impl RealityTlsLayer {
             server_name,
             alpn: config.alpn.clone(),
             reality,
-            profile: HelloProfile::resolve(config.fingerprint.as_deref()),
+            profile: HelloProfile::resolve_pair(config.fingerprint.as_deref()).0,
+            fallback: HelloProfile::resolve_pair(config.fingerprint.as_deref()).1,
+            use_fallback: Default::default(),
         })
     }
 }
 
 #[async_trait::async_trait]
 impl Transport for RealityTlsLayer {
+    fn fingerprint_fallback(&self) -> bool {
+        self.fallback.is_some()
+            && !self
+                .use_fallback
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
     async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
         let state = tokio::time::timeout(
             REALITY_HANDSHAKE_TIMEOUT,
@@ -175,7 +188,10 @@ impl Transport for RealityTlsLayer {
                 &self.server_name,
                 &self.alpn,
                 &self.reality,
-                self.profile,
+                match self.fallback {
+                    Some(xray) if self.use_fallback.load(std::sync::atomic::Ordering::Relaxed) => xray,
+                    _ => self.profile,
+                },
             ),
         )
         .await
@@ -3421,6 +3437,12 @@ mod tests {
             HelloProfile::Safari,
             HelloProfile::Ios,
             HelloProfile::Edge,
+            HelloProfile::ChromeFresh,
+            HelloProfile::FirefoxFresh,
+            HelloProfile::SafariFresh,
+            HelloProfile::EdgeFresh,
+            HelloProfile::XrayChrome,
+            HelloProfile::XrayFirefox,
         ];
         let suites = [
             TLS_AES_128_GCM_SHA256,
@@ -3712,5 +3734,25 @@ mod tests {
         );
 
         server_task.await.expect("server task must not panic");
+    }
+
+    #[test]
+    fn fingerprint_pair_and_fallback_switch() {
+        assert_eq!(
+            HelloProfile::resolve_pair(Some("chrome")),
+            (HelloProfile::ChromeFresh, Some(HelloProfile::XrayChrome))
+        );
+        assert_eq!(
+            HelloProfile::resolve_pair(None),
+            (HelloProfile::ChromeFresh, Some(HelloProfile::XrayChrome))
+        );
+        assert_eq!(
+            HelloProfile::resolve_pair(Some("firefox")),
+            (HelloProfile::FirefoxFresh, Some(HelloProfile::XrayFirefox))
+        );
+        assert_eq!(
+            HelloProfile::resolve_pair(Some("chrome120")),
+            (HelloProfile::Chrome, None)
+        );
     }
 }

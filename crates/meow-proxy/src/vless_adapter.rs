@@ -322,20 +322,40 @@ impl VlessAdapter {
                 return Ok((stream, phases));
             }
         }
-        let t = Instant::now();
-        let stream = self
-            .dialer
-            .dial(&self.server, self.port, internal)
-            .await
-            .map_err(MeowError::Io)?;
-        phases.tcp_ms = t.elapsed().as_secs_f64() * 1000.0;
-        let t = Instant::now();
-        let stream = if shared {
-            let stream = self.transport.connect_shared(stream).await?;
-            self.encrypt(stream).await?
-        } else {
-            self.wrap_stream(stream).await?
+        // First attempt uses the Fresh fingerprint pack; if the server
+        // rejects it the layer switches to the Xray pack (kept until the
+        // core restarts) and the dial is repeated once on a new connection.
+        let mut retried = false;
+        let stream = loop {
+            let t = Instant::now();
+            let raw = self
+                .dialer
+                .dial(&self.server, self.port, internal)
+                .await
+                .map_err(MeowError::Io)?;
+            phases.tcp_ms = t.elapsed().as_secs_f64() * 1000.0;
+            let result = if shared {
+                match self.transport.connect_shared(raw).await {
+                    Ok(s) => self.encrypt(s).await,
+                    Err(e) => Err(e),
+                }
+            } else {
+                self.wrap_stream(raw).await
+            };
+            match result {
+                Ok(s) => break s,
+                Err(e) if !retried && self.transport.fingerprint_fallback() => {
+                    tracing::warn!(
+                        "{}: server rejected the fresh TLS fingerprint ({e}); \
+                         retrying with the Xray fingerprint pack",
+                        self.server
+                    );
+                    retried = true;
+                }
+                Err(e) => return Err(e),
+            }
         };
+        let t = Instant::now();
         phases.transport_ms = t.elapsed().as_secs_f64() * 1000.0;
         Ok((stream, phases))
     }

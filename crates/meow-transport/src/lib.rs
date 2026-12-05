@@ -223,6 +223,14 @@ pub trait Transport: Send + Sync {
     /// Wrap `inner` with this transport layer and return the upgraded stream.
     async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>>;
 
+    /// The server rejected this layer's ClientHello: switch it from the
+    /// Fresh fingerprint pack to the Xray pack until the core restarts.
+    /// `true` when the switch happened (a retry on a new connection is
+    /// worthwhile), `false` when there is nothing to fall back to.
+    fn fingerprint_fallback(&self) -> bool {
+        false
+    }
+
     /// A multiplexing layer (gRPC, xhttp over HTTP/2) can open a new
     /// logical stream on a connection an earlier [`Self::connect_shared`]
     /// established, skipping the dial and every layer beneath it (TCP,

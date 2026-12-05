@@ -74,6 +74,10 @@ enum Ext {
     CompressCertificate(u16),
     /// Chrome's ALPS (`application_settings`, 17513) for `h2`.
     ApplicationSettings,
+    /// ALPS with the codepoint Chrome ≥ 133 uses (0x44cd).
+    ApplicationSettingsNew,
+    /// `compress_certificate` advertising several algorithms in order.
+    CompressCertificates(&'static [u16]),
     /// GREASE `encrypted_client_hello`: one AEAD and one payload length
     /// are picked per hello from the candidates.
     GreaseEch {
@@ -276,6 +280,164 @@ const IOS: Spec = Spec {
     shuffle: false,
 };
 
+/// Chrome ≥ 133 signature algorithms with the ML-DSA entries.
+const CHROME_NEW_SIGALGS: &[u16] = &[
+    0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+];
+const CHROME_FRESH_SIGALGS: &[u16] = &[
+    GREASE, 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+];
+const CHROMIUM_GROUPS: &[u16] = &[GREASE, GROUP_X25519, GROUP_P256, 0x0018];
+
+macro_rules! chromium_spec {
+    ($sigalgs:expr, $ech_lens:expr) => {
+        Spec {
+            cipher_suites: CHROME_CIPHERS,
+            extensions: &[
+                Ext::Grease,
+                Ext::ServerName,
+                Ext::ExtendedMasterSecret,
+                Ext::RenegotiationInfo,
+                Ext::SupportedGroups(CHROMIUM_GROUPS),
+                Ext::PointFormats,
+                Ext::SessionTicket,
+                Ext::Alpn,
+                Ext::StatusRequest,
+                Ext::SignatureAlgorithms($sigalgs),
+                Ext::Sct,
+                Ext::KeyShare {
+                    grease: true,
+                    p256: false,
+                },
+                Ext::PskModes,
+                Ext::SupportedVersions(&[GREASE, 0x0304, 0x0303]),
+                Ext::CompressCertificate(2), // brotli
+                Ext::ApplicationSettingsNew,
+                Ext::GreaseEch {
+                    aeads: &[HPKE_AEAD_AES_128_GCM],
+                    payload_lens: $ech_lens,
+                },
+                Ext::Grease,
+                Ext::Padding,
+            ],
+            shuffle: true,
+        }
+    };
+}
+
+/// Fresh pack — live Chrome 156 (GREASE sig_alg, ML-DSA, ALPS 0x44cd,
+/// GREASE ECH 176 B, permuted extensions).
+const CHROME_FRESH: Spec = chromium_spec!(CHROME_FRESH_SIGALGS, &[176]);
+/// Fresh pack — live Chromium/Edge 156 (as Chrome, no GREASE sig_alg).
+const EDGE_FRESH: Spec = chromium_spec!(CHROME_NEW_SIGALGS, &[176]);
+/// Xray pack — utls `HelloChrome_Auto` (Chrome 133 shape).
+const XRAY_CHROME: Spec = chromium_spec!(CHROME_NEW_SIGALGS, &[144, 176, 208, 240]);
+
+const FIREFOX_SIGALGS: &[u16] = &[
+    0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
+];
+
+/// Fresh pack — live Firefox 161 (15 suites, session_ticket, 3 key shares,
+/// delegated credentials, record size limit, GREASE ECH 240 B).
+const FIREFOX_FRESH: Spec = Spec {
+    cipher_suites: &[
+        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
+        0xc013, 0xc014, 0x002f, 0x0035,
+    ],
+    extensions: &[
+        Ext::ServerName,
+        Ext::ExtendedMasterSecret,
+        Ext::RenegotiationInfo,
+        Ext::SupportedGroups(&[GROUP_X25519, GROUP_P256, 0x0018, 0x0019]),
+        Ext::PointFormats,
+        Ext::SessionTicket,
+        Ext::Alpn,
+        Ext::StatusRequest,
+        Ext::DelegatedCredentials(&[0x0403, 0x0503, 0x0603, 0x0203]),
+        Ext::Sct,
+        Ext::KeyShare {
+            grease: false,
+            p256: true,
+        },
+        Ext::SupportedVersions(&[0x0304, 0x0303]),
+        Ext::SignatureAlgorithms(FIREFOX_SIGALGS),
+        Ext::PskModes,
+        Ext::RecordSizeLimit(0x4001),
+        Ext::CompressCertificates(&[1, 2]), // zlib, brotli
+        Ext::GreaseEch {
+            aeads: &[HPKE_AEAD_AES_128_GCM, HPKE_AEAD_CHACHA20_POLY1305],
+            payload_lens: &[240],
+        },
+    ],
+    shuffle: false,
+};
+
+/// Xray pack — utls Firefox 148 (9 suites, no session_ticket).
+const XRAY_FIREFOX: Spec = Spec {
+    cipher_suites: &[
+        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030,
+    ],
+    extensions: &[
+        Ext::ServerName,
+        Ext::ExtendedMasterSecret,
+        Ext::RenegotiationInfo,
+        Ext::SupportedGroups(&[GROUP_X25519, GROUP_P256, 0x0018, 0x0019, 0x0100, 0x0101]),
+        Ext::PointFormats,
+        Ext::Alpn,
+        Ext::StatusRequest,
+        Ext::DelegatedCredentials(&[0x0403, 0x0503, 0x0603, 0x0203]),
+        Ext::Sct,
+        Ext::KeyShare {
+            grease: false,
+            p256: true,
+        },
+        Ext::SupportedVersions(&[0x0304, 0x0303]),
+        Ext::SignatureAlgorithms(&[
+            0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
+        ]),
+        Ext::PskModes,
+        Ext::RecordSizeLimit(0x4001),
+        Ext::CompressCertificates(&[1, 2, 3]),
+        Ext::GreaseEch {
+            aeads: &[HPKE_AEAD_AES_128_GCM, HPKE_AEAD_CHACHA20_POLY1305],
+            payload_lens: &[239],
+        },
+    ],
+    shuffle: false,
+};
+
+/// Fresh pack — live iOS 18.7 / Safari 27.2 (Apple suite order, zlib).
+const SAFARI_FRESH: Spec = Spec {
+    cipher_suites: &[
+        GREASE, 0x1302, 0x1303, 0x1301, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a,
+        0xc009, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
+    ],
+    extensions: &[
+        Ext::Grease,
+        Ext::ServerName,
+        Ext::ExtendedMasterSecret,
+        Ext::RenegotiationInfo,
+        Ext::SupportedGroups(APPLE_GROUPS),
+        Ext::PointFormats,
+        Ext::Alpn,
+        Ext::StatusRequest,
+        Ext::SignatureAlgorithms(&[
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+        ]),
+        Ext::Sct,
+        Ext::KeyShare {
+            grease: true,
+            p256: false,
+        },
+        Ext::PskModes,
+        Ext::SupportedVersions(&[GREASE, 0x0304, 0x0303]),
+        Ext::CompressCertificate(1), // zlib
+        Ext::Grease,
+        Ext::Padding,
+    ],
+    shuffle: false,
+};
+
 /// The browser a REALITY ClientHello imitates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelloProfile {
@@ -284,6 +446,14 @@ pub(crate) enum HelloProfile {
     Safari,
     Ios,
     Edge,
+    /// Fresh pack (live 2026 captures).
+    ChromeFresh,
+    FirefoxFresh,
+    SafariFresh,
+    EdgeFresh,
+    /// Xray pack (what current Xray servers accept).
+    XrayChrome,
+    XrayFirefox,
 }
 
 impl HelloProfile {
@@ -318,6 +488,40 @@ impl HelloProfile {
         }
     }
 
+    /// Resolve `client-fingerprint` into the profile tried first (Fresh
+    /// pack) and the Xray-pack profile to fall back to when the server
+    /// rejects it. Explicit legacy names (`chrome120`, `safari16`, …) are
+    /// pinned and have no fallback.
+    pub(crate) fn resolve_pair(fingerprint: Option<&str>) -> (Self, Option<Self>) {
+        let fresh = |p: Self, f: Self| (p, Some(f));
+        match fingerprint {
+            Some("chrome120" | "firefox120" | "safari16") => (Self::resolve(fingerprint), None),
+            Some("firefox" | "firefox_fresh") => fresh(Self::FirefoxFresh, Self::XrayFirefox),
+            Some("safari" | "ios" | "safari_fresh") => fresh(Self::SafariFresh, Self::Safari),
+            Some("edge" | "edge_fresh") => fresh(Self::EdgeFresh, Self::Edge),
+            Some("random") => match rand::random::<u8>() % 4 {
+                0 => fresh(Self::ChromeFresh, Self::XrayChrome),
+                1 => fresh(Self::FirefoxFresh, Self::XrayFirefox),
+                2 => fresh(Self::SafariFresh, Self::Safari),
+                _ => fresh(Self::EdgeFresh, Self::Edge),
+            },
+            // chrome / android / 360 / qq / fresh / xrust / unset / unknown.
+            Some(other)
+                if !matches!(
+                    other,
+                    "chrome" | "android" | "360" | "qq" | "fresh" | "xrust" | "chrome_fresh"
+                ) =>
+            {
+                tracing::warn!(
+                    "client-fingerprint=\"{other}\" has no TLS 1.3 profile for Reality TLS; \
+                     using \"chrome\""
+                );
+                fresh(Self::ChromeFresh, Self::XrayChrome)
+            }
+            _ => fresh(Self::ChromeFresh, Self::XrayChrome),
+        }
+    }
+
     fn spec(self) -> &'static Spec {
         match self {
             Self::Chrome => &CHROME,
@@ -325,6 +529,12 @@ impl HelloProfile {
             Self::Safari => &SAFARI,
             Self::Ios => &IOS,
             Self::Edge => &EDGE,
+            Self::ChromeFresh => &CHROME_FRESH,
+            Self::FirefoxFresh => &FIREFOX_FRESH,
+            Self::SafariFresh => &SAFARI_FRESH,
+            Self::EdgeFresh => &EDGE_FRESH,
+            Self::XrayChrome => &XRAY_CHROME,
+            Self::XrayFirefox => &XRAY_FIREFOX,
         }
     }
 }
@@ -614,6 +824,14 @@ pub(crate) fn build_client_hello(
                 (27, vec![2, alg[0], alg[1]])
             }
             Ext::ApplicationSettings => (17513, vec![0, 3, 2, b'h', b'2']),
+            Ext::ApplicationSettingsNew => (0x44cd, vec![0, 3, 2, b'h', b'2']),
+            Ext::CompressCertificates(algs) => {
+                let mut data = vec![(algs.len() * 2) as u8];
+                for alg in algs.iter() {
+                    data.extend_from_slice(&alg.to_be_bytes());
+                }
+                (27, data)
+            }
             Ext::GreaseEch {
                 aeads,
                 payload_lens,

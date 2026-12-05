@@ -77,6 +77,14 @@ impl TransportChain {
             .map_err(crate::transport_to_proxy_err)
     }
 
+    /// Switch every layer that has one to its Xray fingerprint pack;
+    /// `true` if any layer switched.
+    pub fn fingerprint_fallback(&self) -> bool {
+        self.layers
+            .iter()
+            .fold(false, |any, layer| layer.fingerprint_fallback() | any)
+    }
+
     /// Forget the shared multiplexed connection, if any (`reset_sessions`).
     pub fn reset(&self) {
         if let Some(last) = self.layers.last() {
