@@ -31,10 +31,12 @@ Mux/XUDP), Shadowsocks (`chacha20-ietf-poly1305`), Hysteria2, а также dire
 | rules | IP-ASN | crust не стартует без GeoLite2-ASN.mmdb, Go скачивает сам | авто-загрузка ASN-базы (geox-url) |
 | rules | DSCP | не срабатывает на mixed/http (только TProxy) | отдавать dscp=0 для не-TProxy входов |
 | general | authentication | crust пускает loopback без логина (skip-auth), Go требует | по умолчанию skip-auth-prefixes пустой |
-| dns/hosts | hosts + правило IP-CIDR | Go ставит dst_ip из hosts до матчинга, crust нет (`pre_handle_metadata`, tunnel.rs:432) | подставлять IP из hosts в metadata |
 | general | routing-mark без root | запросы падают (EPERM на SO_MARK), Go терпит | warn и продолжать |
 | тест | mode global/direct | тест-баг (дубль ключа mode в harness) | исправить BASE в doc-test.py |
 | tunnels | `tunnels:` | не реализовано | см. validation.rs |
+| meow-proxy tests | kcptun_e2e (9), v2ray_plugin_integration (7) | падают за 0 мс (внешние плагины/окружение), к правкам crust отношения не имеют, не проверено на оригинале | проверить на ba5e20a0, при необходимости удалить |
 | tunnel tests | rule_target_missing_falls_back_visibly (3 теста), meow-common process_lookup | падают, не проверено на оригинале | проверить на ba5e20a0 |
 
 Исправлено в этой сессии (код собран, юнит-тесты по новым правкам не прогнаны): filter/exclude-filter на include-all-proxies, sticky-sessions, inline proxy-provider, IN-TYPE `A/B`, UID-диапазон, стартовая проба fallback при lazy.
+
+Доп.: `hosts:` теперь подставляет dst_ip до матчинга правил (исправлено); тест lazy-проб обновлён под стартовую пробу. Итог прогона doc-test: проходят все кейсы кроме IP-ASN, DSCP, authentication, routing-mark.

@@ -363,6 +363,7 @@ mod tests {
     fn raw_provider(interval: Option<u64>) -> RawProxyProvider {
         RawProxyProvider {
             provider_type: "http".to_string(),
+            payload: None,
             url: Some("http://127.0.0.1:1/proxies.yaml".to_string()),
             path: None,
             interval,
@@ -391,6 +392,7 @@ mod tests {
     ) -> Arc<ProxyProvider> {
         let raw = RawProxyProvider {
             provider_type: "file".to_string(),
+            payload: None,
             url: None,
             path: Some(path.display().to_string()),
             interval: None,
@@ -603,6 +605,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let raw = RawProxyProvider {
             provider_type: "file".to_string(),
+            payload: None,
             url: None,
             path: Some(dir.path().join("hc.yaml").display().to_string()),
             health_check: Some(crate::raw::RawHealthCheck {
@@ -669,6 +672,7 @@ mod tests {
         let build = |name: &str, hc: crate::raw::RawHealthCheck| {
             let raw = RawProxyProvider {
                 provider_type: "file".to_string(),
+                payload: None,
                 url: None,
                 path: Some(
                     dir.path()

@@ -737,11 +737,10 @@ mod tests {
         };
         let task = tokio::spawn(run_health_check_loop(Arc::downgrade(tunnel.inner()), spec));
 
-        // Before the first interval elapses the loop has only consumed the
-        // immediate first tick — an unused lazy group must not probe.
+        // A lazy group still runs one start-up probe (as mihomo does).
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(a.dials(), 0, "unused lazy group must not probe");
-        assert_eq!(b.dials(), 0, "unused lazy group must not probe");
+        assert_eq!(a.dials(), 1, "start-up probe");
+        assert_eq!(b.dials(), 1, "start-up probe");
         assert_eq!(group.usage_generation(), 0);
 
         // First use: the dial itself reaches member a but is not a probe.
@@ -749,13 +748,13 @@ mod tests {
             .dial_tcp(&Metadata::default())
             .await
             .expect("mock member dials succeed");
-        assert_eq!(a.dials(), 1, "use dial hit the first alive member");
+        assert_eq!(a.dials(), 2, "use dial hit the first alive member");
         assert_eq!(group.usage_generation(), 1, "dial records group use");
 
         // The next tick probes both members (use since last probe).
-        until(Duration::from_secs(3), || a.dials() >= 2 && b.dials() >= 1).await;
-        assert_eq!(a.dials(), 2, "one probe dial in addition to the use dial");
-        assert_eq!(b.dials(), 1, "every member is probed");
+        until(Duration::from_secs(3), || a.dials() >= 3 && b.dials() >= 2).await;
+        assert_eq!(a.dials(), 3, "one probe dial in addition to the use dial");
+        assert_eq!(b.dials(), 2, "every member is probed");
         assert!(a.last_delay() >= 1, "probe result recorded into health");
 
         // No new use since the probe: later ticks must not probe again.

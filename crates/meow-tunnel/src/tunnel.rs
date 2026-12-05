@@ -454,6 +454,17 @@ impl TunnelInner {
             );
             return PreHandleVerdict::Drop;
         }
+        // mihomo `preHandleMetadata`: a `hosts:` entry fills the destination
+        // IP up front so IP-CIDR rules (even `no-resolve`) see it.
+        if metadata.dst_ip.is_none() && !metadata.host.is_empty() {
+            if let Some(ip) = self
+                .resolver()
+                .lookup_hosts_all(&metadata.host)
+                .and_then(|v| v.first().copied())
+            {
+                metadata.dst_ip = Some(ip);
+            }
+        }
         // Unmap `::ffff:a.b.c.d` so a mapped literal still hits the
         // fake-IP range check and v4 rules (`fixMetadata` parity).
         let Some(ip) = metadata.dst_ip.map(|ip| ip.to_canonical()) else {

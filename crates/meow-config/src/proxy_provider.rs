@@ -2355,6 +2355,7 @@ mod tests {
     fn raw_file_provider(path: &str) -> RawProxyProvider {
         RawProxyProvider {
             provider_type: "file".to_string(),
+            payload: None,
             url: None,
             path: Some(path.to_string()),
             interval: None,
@@ -2423,6 +2424,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let raw = RawProxyProvider {
             provider_type: "http".to_string(),
+            payload: None,
             url: Some("http://127.0.0.1:1/proxies.yaml".to_string()),
             path: Some("/etc/cron.d/pwned".to_string()),
             interval: None,
@@ -2475,6 +2477,7 @@ mod tests {
             "h".to_string(),
             RawProxyProvider {
                 provider_type: "http".to_string(),
+                payload: None,
                 url: Some("http://127.0.0.1:1/proxies.yaml".to_string()),
                 path: None, // implicit cache location from the name
                 interval: None,
@@ -2504,6 +2507,7 @@ mod tests {
         );
         let raw = RawProxyProvider {
             provider_type: "http".to_string(),
+            payload: None,
             url: Some("https://example.com/proxies.yaml".to_string()),
             path: None,
             interval: None,
@@ -2542,6 +2546,7 @@ mod tests {
         );
         let raw = RawProxyProvider {
             provider_type: "http".to_string(),
+            payload: None,
             url: Some("https://example.com/proxies.yaml".to_string()),
             path: None,
             interval: None,
@@ -4658,6 +4663,7 @@ header:
     fn raw_http_provider(url: &str, proxy: Option<&str>) -> RawProxyProvider {
         RawProxyProvider {
             provider_type: "http".to_string(),
+            payload: None,
             url: Some(url.to_string()),
             path: None,
             interval: None,
