@@ -3123,7 +3123,9 @@ async fn reality_mimic_upload_shaping_falls_back_before_probe() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reality_mimic_connect_failure_closes_without_local_tls_or_redial() {
     // Port 9 is reserved/discard and is not listening in the test environment;
-    // the fixed-target contract requires exactly this one connect attempt.
+    // the fixed-target contract requires exactly one connect attempt per
+    // client dial. The client dials twice: the Fresh fingerprint pack, then
+    // (the server closed on it) the Xray pack - never a third time.
     let mut spec = reality_dial_first_spec("127.0.0.1:9".parse().unwrap(), vec![("alice", ALICE)]);
     if let VlessSecuritySpec::Reality(reality) = &mut spec.security {
         reality.dest_host = "127.0.0.1".into();
@@ -3140,13 +3142,13 @@ async fn reality_mimic_connect_failure_closes_without_local_tls_or_redial() {
     );
 
     let snapshot = wait_for_metric(&listener, |s| {
-        s.close_total.get(&("read_and_dial", "connect")) == Some(&1)
+        s.close_total.get(&("read_and_dial", "connect")) == Some(&2)
     })
     .await;
-    assert_eq!(snapshot.dial_started_total, 1);
+    assert_eq!(snapshot.dial_started_total, 2);
     assert_eq!(
-        snapshot.tcp_connect_started_total, 1,
-        "no alternate-address retry or redial"
+        snapshot.tcp_connect_started_total, 2,
+        "one connect per fingerprint pack, no alternate-address retry"
     );
     assert_eq!(snapshot.probe_started_total, 0);
     assert_eq!(snapshot.committed_total, 0);
