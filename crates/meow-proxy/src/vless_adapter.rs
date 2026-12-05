@@ -325,7 +325,7 @@ impl VlessAdapter {
         // First attempt uses the Fresh fingerprint pack; if the server
         // rejects it the layer switches to the Xray pack (kept until the
         // core restarts) and the dial is repeated once on a new connection.
-        let mut retried = false;
+        let mut retries = 0u8;
         let stream = loop {
             let t = Instant::now();
             let raw = self
@@ -344,13 +344,13 @@ impl VlessAdapter {
             };
             match result {
                 Ok(s) => break s,
-                Err(e) if !retried && self.transport.fingerprint_fallback() => {
+                Err(e) if retries < 2 && self.transport.fingerprint_fallback() => {
                     tracing::warn!(
                         "{}: server rejected the fresh TLS fingerprint ({e}); \
                          retrying with the Xray fingerprint pack",
                         self.server
                     );
-                    retried = true;
+                    retries += 1;
                 }
                 Err(e) => return Err(e),
             }

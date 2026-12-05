@@ -49,6 +49,8 @@ reality = [
     "dep:x25519-dalek",
     "dep:subtle",
     "dep:zeroize",
+    "dep:brotli-decompressor",
+    "dep:flate2",
 ]
 ws = [
     "dep:tokio-tungstenite",
@@ -136,6 +138,9 @@ kcptun = [
 ]
 
 [dependencies]
+# certificate decompression (RFC 8879) for the native browser-hello TLS path
+brotli-decompressor = { version = "4", optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -291,3 +296,7 @@ required-features = ["xhttp"]
 
 [lints]
 workspace = true
+
+[[test]]
+name = "web_tls_test"
+required-features = ["reality"]

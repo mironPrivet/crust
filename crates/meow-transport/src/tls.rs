@@ -252,6 +252,8 @@ enum TlsBackend {
     #[cfg(feature = "reality")]
     Reality(crate::reality_tls::RealityTlsLayer),
     Boring(Box<LazyBoringInner>),
+    #[cfg(feature = "reality")]
+    Native(Box<crate::reality_tls::WebTlsLayer>),
 }
 
 // ─── TlsLayer (public facade) ─────────────────────────────────────────────────
@@ -340,6 +342,16 @@ impl TlsLayer {
         }
 
         BoringInner::validate(&config)?;
+        // Browser fingerprints go through the in-tree ClientHello builder
+        // (exact extension set/order); anything it cannot serve falls back
+        // to BoringSSL at runtime.
+        #[cfg(feature = "reality")]
+        if let Some(native) = crate::reality_tls::WebTlsLayer::try_new(&config, include_system_roots) {
+            return Ok(Self {
+                fingerprint: config.fingerprint.clone(),
+                backend: TlsBackend::Native(Box::new(native)),
+            });
+        }
         tracing::debug!(
             fingerprint = ?config.fingerprint,
             ech = config.ech.is_some(),
@@ -391,6 +403,8 @@ impl TlsLayer {
                     "connect_typed is not supported on the REALITY backend".into(),
                 )))
             }
+            #[cfg(feature = "reality")]
+            TlsBackend::Native(n) => n.connect_typed(inner).await,
             TlsBackend::Boring(lazy) => lazy.connect_typed(inner).await,
         }
     }
@@ -445,6 +459,8 @@ impl Transport for TlsLayer {
         match &self.backend {
             #[cfg(feature = "reality")]
             TlsBackend::Reality(r) => r.connect(inner).await,
+            #[cfg(feature = "reality")]
+            TlsBackend::Native(n) => n.connect(inner).await,
             TlsBackend::Boring(lazy) => lazy.connect(inner).await,
         }
     }
@@ -453,6 +469,8 @@ impl Transport for TlsLayer {
         match &self.backend {
             #[cfg(feature = "reality")]
             TlsBackend::Reality(r) => r.fingerprint_fallback(),
+            #[cfg(feature = "reality")]
+            TlsBackend::Native(n) => n.fingerprint_fallback(),
             TlsBackend::Boring(lazy) => lazy.fingerprint_fallback(),
         }
     }

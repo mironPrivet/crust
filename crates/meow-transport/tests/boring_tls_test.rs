@@ -368,7 +368,7 @@ async fn connect_capture_ja3(
 async fn boring_firefox_connects_and_ja3() {
     let config = TlsConfig {
         skip_cert_verify: true,
-        fingerprint: Some("firefox".into()),
+        fingerprint: Some("firefox120".into()),
         ..TlsConfig::new("localhost")
     };
     let (connected, ja3_str, hash, _raw_ch) = connect_capture_ja3(&config).await;
@@ -402,7 +402,7 @@ async fn boring_firefox_connects_and_ja3() {
 async fn boring_safari_connects_and_ja3() {
     let config = TlsConfig {
         skip_cert_verify: true,
-        fingerprint: Some("safari".into()),
+        fingerprint: Some("safari16".into()),
         ..TlsConfig::new("localhost")
     };
     let (connected, ja3_str, hash, _raw_ch) = connect_capture_ja3(&config).await;
@@ -429,7 +429,7 @@ async fn boring_safari_connects_and_ja3() {
 async fn boring_ios_connects_and_ja3() {
     let config = TlsConfig {
         skip_cert_verify: true,
-        fingerprint: Some("ios".into()),
+        fingerprint: Some("boring-ios".into()),
         ..TlsConfig::new("localhost")
     };
     let (connected, ja3_str, hash, _raw_ch) = connect_capture_ja3(&config).await;
@@ -474,7 +474,7 @@ async fn boring_android_connects_and_ja3() {
 async fn boring_edge_connects_and_ja3() {
     let config = TlsConfig {
         skip_cert_verify: true,
-        fingerprint: Some("edge".into()),
+        fingerprint: Some("boring-edge".into()),
         ..TlsConfig::new("localhost")
     };
     let (connected, ja3_str, hash, _raw_ch) = connect_capture_ja3(&config).await;
@@ -501,7 +501,7 @@ async fn boring_edge_connects_and_ja3() {
 async fn boring_chrome_property_check() {
     let config = TlsConfig {
         skip_cert_verify: true,
-        fingerprint: Some("chrome".into()),
+        fingerprint: Some("chrome120".into()),
         ..TlsConfig::new("localhost")
     };
     let (connected, ja3_str, _hash, _raw_ch) = connect_capture_ja3(&config).await;
@@ -633,7 +633,7 @@ async fn boring_ech_connect_path_exercised() {
 #[tokio::test]
 async fn c2_all_profiles_ja3_distinct() {
     // Compute JA3 hashes for all 5 profiles
-    let profiles = vec!["firefox", "safari", "ios", "android", "edge"];
+    let profiles = vec!["firefox120", "safari16", "boring-ios", "android", "boring-edge"];
     let mut hashes: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
 
     for profile in profiles {
@@ -661,7 +661,7 @@ async fn c2_all_profiles_ja3_distinct() {
 
     // Pinned expected hashes for the distinct profiles (from task #8)
     assert_eq!(
-        hashes["firefox"], "c7e49fc1bab0c3c79f8142ea4670a18d",
+        hashes["firefox120"], "dfe508530f13e5ed9cdf7af72dde2c82",
         "firefox JA3 hash mismatch"
     );
     assert_eq!(
@@ -669,13 +669,13 @@ async fn c2_all_profiles_ja3_distinct() {
         "android JA3 hash mismatch"
     );
     assert_eq!(
-        hashes["edge"], "74970fac61e4a224d200b2458ca4dc51",
+        hashes["boring-edge"], "74970fac61e4a224d200b2458ca4dc51",
         "edge JA3 hash mismatch"
     );
 
     // ios is an intentional alias for safari in v1: identical JA3 hash and sigalgs
-    let safari_hash = hashes["safari"].clone();
-    let ios_hash = hashes["ios"].clone();
+    let safari_hash = hashes["safari16"].clone();
+    let ios_hash = hashes["boring-ios"].clone();
     assert_eq!(
         safari_hash, ios_hash,
         "ios must alias safari (identical JA3): safari={safari_hash}, ios={ios_hash}"
@@ -683,10 +683,10 @@ async fn c2_all_profiles_ja3_distinct() {
 
     // Assert the 4 unique profiles {firefox, safari, android, edge} are mutually distinct
     let unique_hashes = [
-        ("firefox", hashes["firefox"].clone()),
-        ("safari", hashes["safari"].clone()),
+        ("firefox120", hashes["firefox120"].clone()),
+        ("safari16", hashes["safari16"].clone()),
         ("android", hashes["android"].clone()),
-        ("edge", hashes["edge"].clone()),
+        ("edge", hashes["boring-edge"].clone()),
     ];
     for i in 0..unique_hashes.len() {
         for j in (i + 1)..unique_hashes.len() {

@@ -311,6 +311,8 @@ pub(crate) fn fresh_pair(fp: &str) -> Option<(&'static str, &'static str)> {
 }
 
 fn resolve_named_fingerprint(fp: &str) -> Option<&'static FingerprintParams> {
+    // `boring-<name>` pins the BoringSSL parrot (bypasses the native browser-hello path).
+    let fp = fp.strip_prefix("boring-").unwrap_or(fp);
     match fp {
         "fresh:chrome" => Some(&CHROME),
         "fresh:edge" => Some(&EDGE),
@@ -1194,7 +1196,7 @@ fn handshake_failed_ech_rejected<S>(e: &tokio_boring::HandshakeError<S>) -> bool
 /// Config is validated eagerly in [`TlsLayer::new`](super::TlsLayer::new)
 /// via [`BoringInner::validate`], so the deferred build is not expected to
 /// fail; if it does, the error is stored and returned from every `connect`.
-pub(super) struct LazyBoringInner {
+pub(crate) struct LazyBoringInner {
     config: TlsConfig,
     include_system_roots: bool,
     /// `Err` only if construction fails despite [`BoringInner::validate`]
@@ -1207,7 +1209,7 @@ pub(super) struct LazyBoringInner {
 }
 
 impl LazyBoringInner {
-    pub(super) fn new(config: TlsConfig, include_system_roots: bool) -> Self {
+    pub(crate) fn new(config: TlsConfig, include_system_roots: bool) -> Self {
         Self {
             config,
             include_system_roots,
@@ -1222,7 +1224,7 @@ impl LazyBoringInner {
     }
 
     /// Switch to the Xray pack; `true` only on the first switch.
-    pub(super) fn fingerprint_fallback(&self) -> bool {
+    pub(crate) fn fingerprint_fallback(&self) -> bool {
         self.pair().is_some()
             && !self
                 .use_fallback
@@ -1248,11 +1250,11 @@ impl LazyBoringInner {
         .map_err(|e| TransportError::Config(format!("boring TLS init: {e}")))
     }
 
-    pub(super) async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
+    pub(crate) async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
         self.get_or_init()?.connect(inner).await
     }
 
-    pub(super) async fn connect_typed<S>(&self, inner: S) -> super::TypedConnectResult<S>
+    pub(crate) async fn connect_typed<S>(&self, inner: S) -> super::TypedConnectResult<S>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -2682,4 +2684,83 @@ mod fingerprint_fallback_tests {
         assert!(!lazy("chrome120").fingerprint_fallback());
         assert!(!lazy("android").fingerprint_fallback());
     }
+}
+
+// ── Chain verification for the native browser-hello path ────────────────────
+
+/// Process-wide trust stores for [`verify_server_chain`], one per distinct
+/// (extra roots, system roots) pair — built once, shared by every connection.
+type CachedStore = std::sync::Arc<boring::x509::store::X509Store>;
+static CHAIN_STORES: Mutex<Vec<((Vec<Vec<u8>>, bool), CachedStore)>> = Mutex::new(Vec::new());
+
+fn chain_store(additional_roots: &[Vec<u8>], system: bool) -> Result<CachedStore> {
+    let mut stores = CHAIN_STORES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, s)) = stores
+        .iter()
+        .find(|((r, sys), _)| *sys == system && r.as_slice() == additional_roots)
+    {
+        return Ok(s.clone());
+    }
+    let store = std::sync::Arc::new(build_root_store_with(additional_roots, system)?.build());
+    stores.push(((additional_roots.to_vec(), system), store.clone()));
+    Ok(store)
+}
+
+/// Verify the server's certificate chain for `name` the way the BoringSSL
+/// client path does: server-auth purpose, no partial wildcards, the
+/// distrust list over every chain certificate. Returns the leaf.
+pub(crate) fn verify_server_chain(
+    leaf_der: &[u8],
+    intermediates_der: &[&[u8]],
+    name: &str,
+    additional_roots: &[Vec<u8>],
+    include_system_roots: bool,
+) -> Result<boring::x509::X509> {
+    use boring::{
+        stack::Stack,
+        x509::{verify::X509CheckFlags, X509StoreContext, X509},
+    };
+    use foreign_types::ForeignTypeRef;
+    let err = |what: &str, e: boring::error::ErrorStack| {
+        TransportError::Tls(format!("certificate verification: {what}: {e}"))
+    };
+    let leaf = X509::from_der(leaf_der).map_err(|e| err("leaf", e))?;
+    let mut untrusted = Stack::new().map_err(|e| err("stack", e))?;
+    for der in intermediates_der {
+        untrusted
+            .push(X509::from_der(der).map_err(|e| err("intermediate", e))?)
+            .map_err(|e| err("stack", e))?;
+    }
+    let store = chain_store(additional_roots, include_system_roots)?;
+    let mut ctx = X509StoreContext::new().map_err(|e| err("context", e))?;
+    let outcome = ctx
+        .init(&store, &leaf, &untrusted, |ctx| {
+            let param = ctx.verify_param_mut();
+            // SAFETY: live `X509_VERIFY_PARAM` owned by this context; scalar writes.
+            unsafe {
+                boring_sys::X509_VERIFY_PARAM_set_purpose(
+                    param.as_ptr(),
+                    boring_sys::X509_PURPOSE_SSL_SERVER,
+                );
+                boring_sys::X509_VERIFY_PARAM_set_trust(
+                    param.as_ptr(),
+                    boring_sys::X509_TRUST_SSL_SERVER,
+                );
+            }
+            param.set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
+            match name.parse::<std::net::IpAddr>() {
+                Ok(ip) => param.set_ip(ip)?,
+                Err(_) => param.set_host(name)?,
+            }
+            if !ctx.verify_cert()? {
+                return Ok(ctx.verify_result());
+            }
+            if ctx.chain().is_some_and(super::distrust::chain_is_distrusted) {
+                return Ok(Err(boring::x509::X509VerifyError::CERT_REVOKED));
+            }
+            Ok(Ok(()))
+        })
+        .map_err(|e| err("verify", e))?;
+    outcome.map_err(|e| TransportError::Tls(format!("certificate verification failed: {e}")))?;
+    Ok(leaf)
 }
