@@ -141,8 +141,8 @@ listener-vless = ["meow-listener/listener-vless"]
 minimal = ["ss", "ss-obfs", "dns-server", "listener-mixed"]
 full = [
     # crust protocol set = our xrust: VLESS (REALITY/Vision/TLS/WS/XHTTP/gRPC, mux+XUDP),
-    # Shadowsocks, Hysteria2, plus direct/reject/http/socks5. No third-party protocols.
-    "ss", "vless", "vless-vision", "hysteria2", "mux",
+    # Shadowsocks, Hysteria2, WireGuard, plus direct/reject/http/socks5. No third-party protocols.
+    "ss", "vless", "vless-vision", "hysteria2", "mux", "wireguard",
     "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",
     "listener-shadowsocks", "listener-vless",
