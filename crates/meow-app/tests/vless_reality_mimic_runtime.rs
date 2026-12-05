@@ -41,7 +41,7 @@ fn free_port() -> u16 {
 }
 
 fn spawn_meow(config: &std::path::Path, cwd: &std::path::Path) -> tokio::process::Child {
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_meow"));
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_crust"));
     child
         .arg("-f")
         .arg(config)
@@ -830,7 +830,7 @@ async fn reality_mimic_config_test_produces_no_cover_target_tcp_accept() {
     )
     .unwrap();
 
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_meow"));
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_crust"));
     command
         .arg("-f")
         .arg(&config)
@@ -879,7 +879,7 @@ async fn reality_mimic_config_test_produces_no_cover_target_tcp_accept() {
         ),
     )
     .unwrap();
-    let mut bad_command = tokio::process::Command::new(env!("CARGO_BIN_EXE_meow"));
+    let mut bad_command = tokio::process::Command::new(env!("CARGO_BIN_EXE_crust"));
     bad_command
         .arg("-f")
         .arg(&bad)

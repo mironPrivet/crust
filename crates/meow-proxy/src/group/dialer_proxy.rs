@@ -476,7 +476,7 @@ mod tests {
         let texts = notes.texts();
         assert_eq!(texts.len(), 1, "{texts:?}");
         assert!(
-            texts[0].ends_with(" via dialer-proxy fast → HK-01 (Trojan)"),
+            texts[0].ends_with(" via dialer-proxy fast → HK-01 (Vless)"),
             "{texts:?}"
         );
     }

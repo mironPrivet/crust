@@ -13925,6 +13925,7 @@ rules:
     #[test]
     fn strict_rejects_unparseable_proxy_entry() {
         let yaml = BASE
+            .replace("type: nosuchtype", "type: vless, server: 1.2.3.4, port: 1, uuid: not-a-uuid")
             .replace(
                 "  - { name: g-broken, type: nosuchgrouptype, proxies: [ok] }\n",
                 "",
@@ -14344,7 +14345,11 @@ rules:
 
     #[test]
     fn lenient_still_skips_unparseable_entries() {
-        let raw = raw_config(&BASE.replace("{STRICT}", "false"));
+        let raw = raw_config(
+            &BASE
+                .replace("type: nosuchtype", "type: vless, server: 1.2.3.4, port: 1, uuid: not-a-uuid")
+                .replace("{STRICT}", "false"),
+        );
         let RebuildResult { proxies, rules, .. } =
             rebuild_from_raw(&raw).expect("lenient mode must tolerate bad entries");
         assert!(proxies.contains_key("ok"));
@@ -14356,7 +14361,8 @@ rules:
             .get("broken")
             .expect("the failed static leaf must stay bound");
         assert!(!broken.alive(), "a placeholder must never look usable");
-        assert_eq!(broken.adapter_type(), meow_common::AdapterType::Unavailable);
+        // The placeholder reports the node's declared (supported) type.
+        assert_eq!(broken.adapter_type(), meow_common::AdapterType::Vless);
         assert!(proxies.contains_key("g-ok"));
         assert!(!proxies.contains_key("g-broken"));
         assert_eq!(rules.len(), 1);

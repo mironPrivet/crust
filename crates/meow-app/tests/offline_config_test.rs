@@ -229,7 +229,7 @@ async fn config_test_find_process_mode_spellings() {
 /// child on drop, strips inherited proxy env vars, and is meant to run
 /// under a timeout — offline validation must never hang on network I/O.
 fn offline_command() -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_meow"));
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_crust"));
     command.arg("-t").kill_on_drop(true);
     for variable in [
         "HTTP_PROXY",
@@ -446,7 +446,7 @@ async fn install_rejects_config_string() {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD
         .encode("mixed-port: 0\nrules: ['MATCH,DIRECT']\n");
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_meow"));
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_crust"));
     command
         .arg("--config-string")
         .arg(b64)
@@ -550,7 +550,7 @@ fn free_port() -> u16 {
 }
 
 fn spawn_meow(args: &[String], cwd: &std::path::Path) -> tokio::process::Child {
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_meow"));
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_crust"));
     child
         .args(args)
         // `-d` pins the resolved home dir inside the tempdir so the

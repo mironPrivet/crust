@@ -702,7 +702,7 @@ mod tests {
     #[test]
     fn decodes_url_safe_unpadded_base64_body() {
         let body = "ss://YWVzLTEyOC1nY206cGFzcw==@a.example.com:8388#A\n\
-                    trojan://pw@b.example.com:443#B\n";
+                    ss://YWVzLTEyOC1nY206cGFzcw==@b.example.com:8388#B\n";
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(body);
         let nodes = parse_share_links(&encoded).expect("payload parses");
         assert_eq!(nodes.len(), 2);

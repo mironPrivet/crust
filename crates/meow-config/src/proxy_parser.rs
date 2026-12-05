@@ -5774,8 +5774,8 @@ mod tests {
         assert_eq!(parsed.scheme, "http");
     }
 
-    /// `mode: auto` resolves as Xray's client does: stream-one under REALITY
-    /// without download-settings; stream-up / packet-up are refused.
+    /// `mode: auto` resolves as Xray's client does: stream-one under REALITY,
+    /// packet-up everywhere else; a separate download endpoint is refused.
     #[cfg(feature = "vless")]
     #[test]
     fn xhttp_auto_mode_resolves_like_xray() {
@@ -5785,47 +5785,41 @@ mod tests {
             .expect("auto + REALITY is stream-one");
         assert_eq!(parsed.mode, "stream-one");
 
-        let split = proxy_config(
-            "reality-opts:\n  public-key: k\nxhttp-opts:\n  mode: auto\n  download-settings:\n    path: /d\n",
-        );
-        let err = parse_vless_xhttp_config(&split, "203.0.113.7", "cdn.example.com", true)
-            .expect_err("auto + download-settings is stream-up");
-        assert!(err.contains("stream-up"), "{err}");
-
         for edge in [
             "reality-opts:\n  public-key: k\nxhttp-opts:\n  mode: ''\n",
             "reality-opts:\n  public-key: k\nxhttp-opts:\n  mode: auto\n  download-settings: null\n",
         ] {
-            let parsed = parse_vless_xhttp_config(
-                &proxy_config(edge),
-                "203.0.113.7",
-                "cdn.example.com",
-                true,
-            )
-            .expect("empty mode / null download-settings is stream-one");
+            let parsed =
+                parse_vless_xhttp_config(&proxy_config(edge), "203.0.113.7", "cdn.example.com", true)
+                    .expect("empty mode / null download-settings is stream-one");
             assert_eq!(parsed.mode, "stream-one");
         }
-        let camel = proxy_config(
+
+        for yaml in [
+            "reality-opts:\n  public-key: k\nxhttp-opts:\n  mode: auto\n  download-settings:\n    path: /d\n",
             "reality-opts:\n  public-key: k\nxhttp-opts:\n  mode: auto\n  downloadSettings:\n    path: /d\n",
-        );
-        assert!(
-            parse_vless_xhttp_config(&camel, "203.0.113.7", "cdn.example.com", true).is_err(),
-            "camelCase downloadSettings is stream-up"
-        );
+        ] {
+            assert!(
+                parse_vless_xhttp_config(&proxy_config(yaml), "203.0.113.7", "cdn.example.com", true)
+                    .is_err(),
+                "download-settings is not implemented"
+            );
+        }
 
-        let tls = proxy_config("xhttp-opts:\n  mode: auto\n");
-        let err = parse_vless_xhttp_config(&tls, "203.0.113.7", "cdn.example.com", true)
-            .expect_err("auto without REALITY is packet-up");
-        assert!(err.contains("packet-up"), "{err}");
+        for tls in ["xhttp-opts:\n  mode: auto\n", "xhttp-opts:\n  mode: ''\n"] {
+            let parsed =
+                parse_vless_xhttp_config(&proxy_config(tls), "203.0.113.7", "cdn.example.com", true)
+                    .expect("auto without REALITY is packet-up");
+            assert_eq!(parsed.mode, "packet-up");
+        }
 
-        // `mode: ''` resolves the same way, but the error must name the
-        // user's own (empty) spelling, not 'auto'.
-        let empty = proxy_config("xhttp-opts:\n  mode: ''\n");
-        let err = parse_vless_xhttp_config(&empty, "203.0.113.7", "cdn.example.com", true)
-            .expect_err("empty mode without REALITY is packet-up");
-        assert!(err.contains("mode '' (treated as 'auto')"), "{err}");
-        assert!(err.contains("packet-up"), "{err}");
-        assert!(!err.contains("mode 'auto'"), "{err}");
+        for mode in ["stream-up", "packet-up", "stream-one"] {
+            let cfg = proxy_config(&format!("xhttp-opts:\n  mode: {mode}\n  sc-max-each-post-bytes: 512000\n"));
+            let parsed = parse_vless_xhttp_config(&cfg, "203.0.113.7", "cdn.example.com", true)
+                .expect("explicit mode parses");
+            assert_eq!(parsed.mode, mode);
+            assert_eq!(parsed.sc_max_each_post_bytes, (512_000, 512_000));
+        }
     }
 
     #[cfg(feature = "vless")]
