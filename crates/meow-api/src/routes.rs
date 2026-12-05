@@ -302,6 +302,9 @@ async fn require_auth_ws(
     req: Request,
     next: Next,
 ) -> Response {
+    if req.extensions().get::<LocalTransport>().is_some() {
+        return next.run(req).await;
+    }
     let expected = state.secret.as_deref().unwrap_or("");
 
     let bearer = req
@@ -342,6 +345,20 @@ async fn require_auth_ws(
 /// cross-scheme (issue #974).
 #[derive(Clone, Copy)]
 pub struct TlsTransport;
+
+/// Marker extension for the owner-only local endpoints (Unix socket,
+/// Windows named pipe). Like upstream mihomo, the Bearer secret is not
+/// required there: reaching the endpoint already needs filesystem /
+/// pipe-ACL access (the socket is `0600`), and GUI clients such as Clash
+/// Verge Rev talk to it without a secret.
+#[derive(Clone, Copy)]
+pub struct LocalTransport;
+
+/// Outer layer for the local endpoints' router.
+pub async fn mark_local_transport(mut req: Request, next: Next) -> Response {
+    req.extensions_mut().insert(LocalTransport);
+    next.run(req).await
+}
 
 /// Outer layer for the TLS endpoint's router — runs before the origin
 /// guard inside `create_router`.

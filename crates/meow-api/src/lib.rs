@@ -393,6 +393,20 @@ impl ApiServer {
         axum::serve(listener, self.router()).await
     }
 
+    /// `serve_on` for the owner-only local endpoints (Unix socket, named
+    /// pipe): no Bearer secret is required on them (see
+    /// [`routes::LocalTransport`]).
+    pub async fn serve_local_on<L>(&self, listener: L) -> std::io::Result<()>
+    where
+        L: axum::serve::Listener,
+        L::Addr: std::fmt::Debug,
+    {
+        let app = self
+            .router()
+            .layer(axum::middleware::from_fn(routes::mark_local_transport));
+        axum::serve(listener, app).await
+    }
+
     /// `serve_on` for `external-controller-tls`: the router clone carries
     /// the [`routes::TlsTransport`] marker so the no-secret origin guard
     /// sees the `https` scheme the decrypted bytes can't express

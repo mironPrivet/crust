@@ -2585,7 +2585,7 @@ async fn run(
                     _unix_socket_guard = Some(guard);
                     let server = std::sync::Arc::clone(&api_server);
                     tokio::spawn(async move {
-                        if let Err(e) = server.serve_on(endpoint).await {
+                        if let Err(e) = server.serve_local_on(endpoint).await {
                             error!("API unix server error: {e}");
                         }
                     });
@@ -2604,7 +2604,7 @@ async fn run(
                     info!("REST API listening on named pipe {pipe_name}");
                     let server = std::sync::Arc::clone(&api_server);
                     tokio::spawn(async move {
-                        if let Err(e) = server.serve_on(endpoint).await {
+                        if let Err(e) = server.serve_local_on(endpoint).await {
                             error!("API pipe server error: {e}");
                         }
                     });

@@ -1225,19 +1225,16 @@ mod unix {
             format!("{err}").contains("socket path limit"),
             "unexpected error: {err}"
         );
-        // Resolved exactly at the cap: itself legal, but the staging
-        // name cannot fit alongside it — same named refusal.
+        // Resolved exactly at the cap: itself legal, and the short
+        // `.m<pid>-<n>` staging sibling always fits beside it (a long
+        // descriptive suffix used to reject Clash Verge Rev's data dir).
         let name_len = cap - dir.path().as_os_str().len() - 1;
         let near = dir.path().join("y".repeat(name_len));
         assert!(near.as_os_str().len() <= cap);
-        let err = meow_api::endpoint::bind_unix(near.to_str().unwrap())
+        let (_endpoint, guard) = meow_api::endpoint::bind_unix(near.to_str().unwrap())
             .await
-            .err()
-            .expect("near-limit path must fail");
-        assert!(
-            format!("{err}").contains("socket path limit"),
-            "unexpected error: {err}"
-        );
+            .expect("path exactly at the limit must bind");
+        assert_eq!(guard.path(), near.as_path());
     }
 
     #[tokio::test]

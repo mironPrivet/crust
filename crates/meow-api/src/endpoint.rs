@@ -1511,8 +1511,12 @@ async fn bind_unix_staging(
 ) -> Result<(tokio::net::UnixListener, std::path::PathBuf)> {
     static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for _ in 0..8 {
-        let tmp = resolved.with_extension(format!(
-            "meow-tmp-{}-{}",
+        // Short sibling name (`.m<pid>-<n>`): a descriptive suffix would
+        // push long-but-valid paths (Clash Verge Rev's
+        // `…/io.github.clash-verge-rev.clash-verge-rev/verge-mihomo.sock`,
+        // especially under macOS `Application Support`) past `sun_path`.
+        let tmp = resolved.with_file_name(format!(
+            ".m{}-{}",
             std::process::id(),
             STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
