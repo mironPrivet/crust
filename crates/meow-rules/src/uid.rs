@@ -17,6 +17,7 @@ use smol_str::SmolStr;
 
 pub struct UidRule {
     uid: u32,
+    uid_end: u32,
     raw: SmolStr,
     adapter: Adapter,
 }
@@ -30,10 +31,22 @@ impl UidRule {
     ///
     /// upstream: `rules/common/uid.go`
     pub fn new(uid: &str, adapter: &str) -> Result<Self, String> {
-        let value: u32 = uid
-            .trim()
-            .parse()
-            .map_err(|e| format!("invalid UID value '{}': {}", uid.trim(), e))?;
+        // A single uid or an inclusive `lo-hi` range (as mihomo).
+        let parse = |t: &str| -> Result<u32, String> {
+            t.trim()
+                .parse()
+                .map_err(|e| format!("invalid UID value '{}': {}", uid.trim(), e))
+        };
+        let (value, end) = match uid.split_once('-') {
+            Some((lo, hi)) => (parse(lo)?, parse(hi)?),
+            None => {
+                let v = parse(uid)?;
+                (v, v)
+            }
+        };
+        if end < value {
+            return Err(format!("invalid UID range '{}'", uid.trim()));
+        }
 
         if !meow_common::process_lookup::uid_info_available() {
             tracing::warn!(
@@ -45,6 +58,7 @@ impl UidRule {
 
         Ok(Self {
             uid: value,
+            uid_end: end,
             raw: uid.into(),
             adapter: intern_adapter(adapter),
         })
@@ -57,7 +71,7 @@ impl Rule for UidRule {
     }
 
     fn match_metadata(&self, metadata: &Metadata, _helper: &RuleMatchHelper) -> bool {
-        meow_common::process_lookup::uid_info_available() && metadata.uid == Some(self.uid)
+        meow_common::process_lookup::uid_info_available() && metadata.uid.is_some_and(|u| (self.uid..=self.uid_end).contains(&u))
     }
 
     fn adapter(&self) -> &str {

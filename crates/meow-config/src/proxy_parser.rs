@@ -3188,9 +3188,10 @@ pub(crate) fn parse_lb_strategy(strategy: Option<&str>) -> std::result::Result<L
         // round-robin via the unwrap_or — deliberate divergence, spec
         // row 10.
         "" | "consistent-hashing" => Ok(LbStrategy::ConsistentHashing),
+        "sticky-sessions" => Ok(LbStrategy::StickySessions),
         other => Err(format!(
             "load-balance: unknown strategy '{other}'; valid values: \
-             'round-robin' (default), 'consistent-hashing'. \
+             'round-robin' (default), 'consistent-hashing', 'sticky-sessions'. \
              (upstream also rejects via errStrategy — Class A ADR-0002)"
         )),
     }
@@ -4806,11 +4807,19 @@ fn parse_proxy_group_inner(
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
     let mut proxies: Vec<Arc<dyn Proxy>> = Vec::new();
 
+    // Group-level filter/exclude-filter/exclude-type (issue #358): applies to
+    // provider-sourced members and to `include-all-proxies` members, as in
+    // mihomo; an explicit `proxies:` list always bypasses it.
+    let group_filter = crate::proxy_provider::GroupFilter::from_raw_group(config)
+        .map_err(|e| format!("group '{}': {e}", config.name))?;
+
     // Match mihomo: include only top-level `proxies:` entries, not built-ins
     // or proxy groups that happen to have entered the registry already.
     if config.include_all_proxies.unwrap_or(false) {
         for p in include_all_proxies {
-            proxies.push(Arc::clone(p));
+            if group_filter.as_ref().is_none_or(|f| f.keep(p.as_ref())) {
+                proxies.push(Arc::clone(p));
+            }
         }
     }
 
@@ -4841,11 +4850,6 @@ fn parse_proxy_group_inner(
         }
     }
 
-    // Group-level filter/exclude-filter/exclude-type (issue #358): applies to
-    // provider-sourced members only, mirroring mihomo (static `proxies:`
-    // members bypass it — upstream never filters compatible providers).
-    let group_filter = crate::proxy_provider::GroupFilter::from_raw_group(config)
-        .map_err(|e| format!("group '{}': {e}", config.name))?;
     let provider_slot = |p: &Arc<crate::proxy_provider::ProxyProvider>| match &group_filter {
         Some(f) => p.derived_slot(f),
         None => Arc::clone(&p.slot),

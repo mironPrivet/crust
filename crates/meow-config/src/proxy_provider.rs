@@ -229,7 +229,7 @@ impl GroupFilter {
         }))
     }
 
-    fn keep(&self, proxy: &dyn Proxy) -> bool {
+    pub(crate) fn keep(&self, proxy: &dyn Proxy) -> bool {
         let name = proxy.name();
         if let Some(re) = &self.filter {
             if !regex_matches(re, name) {
@@ -470,6 +470,26 @@ impl ProxyProvider {
                 };
                 let path = crate::safe_path::resolve_contained(dir, Path::new(path_str))
                     .map_err(|e| format!("proxy-provider '{name}': {e}"))?;
+                (Vehicle::File(path), "File")
+            }
+            "inline" => {
+                let payload = raw
+                    .payload
+                    .as_ref()
+                    .ok_or("inline proxy-provider requires 'payload'")?;
+                let Some(dir) = cache_dir else {
+                    return Err(format!(
+                        "proxy-provider '{name}': inline payload needs a provider cache directory"
+                    ));
+                };
+                // Materialise the payload as a file provider (JSON is valid YAML).
+                let rel = format!("provider_inline_{name}.yaml");
+                let path = crate::safe_path::resolve_contained(dir, Path::new(&rel))
+                    .map_err(|e| format!("proxy-provider '{name}': {e}"))?;
+                let text = serde_json::to_string(&serde_json::json!({ "proxies": payload }))
+                    .map_err(|e| format!("proxy-provider '{name}': {e}"))?;
+                std::fs::write(&path, text)
+                    .map_err(|e| format!("proxy-provider '{name}': writing inline payload: {e}"))?;
                 (Vehicle::File(path), "File")
             }
             "http" => {

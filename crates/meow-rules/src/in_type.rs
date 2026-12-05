@@ -47,22 +47,25 @@ impl InTypeRule {
             match_anytls: false,
             match_vless: false,
         };
-        match type_str.to_uppercase().as_str() {
-            "HTTP" => {
-                r.match_http = true;
-                r.match_https = true;
-            }
-            "HTTPS" => r.match_https = true,
-            "SOCKS5" => r.match_socks5 = true,
-            "TPROXY" => r.match_tproxy = true,
-            "INNER" => r.match_inner = true,
-            "ANYTLS" => r.match_anytls = true,
-            "VLESS" => r.match_vless = true,
-            other => {
-                return Err(format!(
-                "unknown IN-TYPE value '{other}'; expected HTTP, HTTPS, SOCKS5, TPROXY, INNER, ANYTLS, or VLESS \
-                     (Class A per ADR-0002, upstream: rules/common/inbound.go)"
-            ))
+        // mihomo accepts a `/`-separated list (`SOCKS/HTTP`).
+        for part in type_str.split('/') {
+            match part.trim().to_uppercase().as_str() {
+                "HTTP" => {
+                    r.match_http = true;
+                    r.match_https = true;
+                }
+                "HTTPS" => r.match_https = true,
+                "SOCKS" | "SOCKS4" | "SOCKS5" => r.match_socks5 = true,
+                "TPROXY" => r.match_tproxy = true,
+                "INNER" => r.match_inner = true,
+                "ANYTLS" => r.match_anytls = true,
+                "VLESS" => r.match_vless = true,
+                other => {
+                    return Err(format!(
+                    "unknown IN-TYPE value '{other}'; expected HTTP, HTTPS, SOCKS/SOCKS5, TPROXY, INNER, ANYTLS, or VLESS \
+                         (Class A per ADR-0002, upstream: rules/common/inbound.go)"
+                ))
+                }
             }
         }
         Ok(r)

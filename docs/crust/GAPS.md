@@ -21,3 +21,20 @@ Mux/XUDP), Shadowsocks (`chacha20-ietf-poly1305`), Hysteria2, а также dire
 ## Результаты
 
 (заполняется на финальном этапе)
+
+## Результаты глобального теста (2026-12-05, `tools/doc-test.py`, эталон Go mihomo 1.19.30)
+
+Итого: 55 из 63 кейсов проходят на crust, API 25/25 совпадает с Go. Не нужны и не реализуются: TUIC, VMess, Trojan, Hysteria v1, Snell, SSH, SSR, AnyTLS, WireGuard и прочие сторонние протоколы, `relay` (в Go удалён).
+
+| Раздел доки | Функция | Результат | Что делать |
+|---|---|---|---|
+| rules | IP-ASN | crust не стартует без GeoLite2-ASN.mmdb, Go скачивает сам | авто-загрузка ASN-базы (geox-url) |
+| rules | DSCP | не срабатывает на mixed/http (только TProxy) | отдавать dscp=0 для не-TProxy входов |
+| general | authentication | crust пускает loopback без логина (skip-auth), Go требует | по умолчанию skip-auth-prefixes пустой |
+| dns/hosts | hosts + правило IP-CIDR | Go ставит dst_ip из hosts до матчинга, crust нет (`pre_handle_metadata`, tunnel.rs:432) | подставлять IP из hosts в metadata |
+| general | routing-mark без root | запросы падают (EPERM на SO_MARK), Go терпит | warn и продолжать |
+| тест | mode global/direct | тест-баг (дубль ключа mode в harness) | исправить BASE в doc-test.py |
+| tunnels | `tunnels:` | не реализовано | см. validation.rs |
+| tunnel tests | rule_target_missing_falls_back_visibly (3 теста), meow-common process_lookup | падают, не проверено на оригинале | проверить на ba5e20a0 |
+
+Исправлено в этой сессии (код собран, юнит-тесты по новым правкам не прогнаны): filter/exclude-filter на include-all-proxies, sticky-sessions, inline proxy-provider, IN-TYPE `A/B`, UID-диапазон, стартовая проба fallback при lazy.

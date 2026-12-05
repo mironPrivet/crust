@@ -15,6 +15,9 @@ use super::{DialFailureTracker, UsageTracker};
 pub enum LbStrategy {
     RoundRobin,
     ConsistentHashing,
+    /// mihomo `sticky-sessions`: one client keeps the same member per
+    /// destination (key = source IP + destination).
+    StickySessions,
 }
 
 pub struct LoadBalanceGroup {
@@ -239,7 +242,7 @@ impl LoadBalanceGroup {
                 };
                 Some(Arc::clone(eligible[c % eligible.len()]))
             }
-            LbStrategy::ConsistentHashing => {
+            LbStrategy::ConsistentHashing | LbStrategy::StickySessions => {
                 // mihomo `strategyConsistentHashing`: jump-hash the
                 // destination key over the FULL member list; on an
                 // ineligible member retry with the incremented hash, up
@@ -248,7 +251,12 @@ impl LoadBalanceGroup {
                 if members.is_empty() {
                     return None;
                 }
-                let mut key = fnv1a64(get_key(metadata).as_bytes());
+                let mut key = if matches!(self.strategy, LbStrategy::StickySessions) {
+                    let src = metadata.src_ip.map(|i| i.to_string()).unwrap_or_default();
+                    fnv1a64(format!("{src}|{}", get_key(metadata)).as_bytes())
+                } else {
+                    fnv1a64(get_key(metadata).as_bytes())
+                };
                 for _ in 0..5 {
                     let idx = jump_hash(key, members.len()) as usize;
                     let p = &members[idx];

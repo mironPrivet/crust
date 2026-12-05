@@ -83,9 +83,9 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_probed_generation = 0;
 
-    if spec.lazy {
-        ticker.tick().await;
-    }
+    // mihomo runs one health check at start-up even for `lazy` groups;
+    // `lazy` only gates the periodic rounds that follow.
+    let mut first_round = true;
 
     loop {
         ticker.tick().await;
@@ -110,7 +110,8 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             continue;
         };
         let generation = group.usage_generation();
-        if !should_probe(spec.lazy, generation, last_probed_generation) {
+        let startup = std::mem::replace(&mut first_round, false);
+        if !startup && !should_probe(spec.lazy, generation, last_probed_generation) {
             debug!(
                 "health-check: lazy group '{}' has no traffic since its last probe, skipping tick",
                 spec.group_name

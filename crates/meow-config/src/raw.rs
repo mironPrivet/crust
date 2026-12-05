@@ -1811,6 +1811,8 @@ pub struct RawProxyProvider {
     pub provider_type: String,
     pub url: Option<String>,
     pub path: Option<String>,
+    /// Inline proxy list (`type: inline`).
+    pub payload: Option<Vec<serde_json::Value>>,
     pub interval: Option<u64>,
     pub filter: Option<String>,
     pub exclude_filter: Option<String>,
