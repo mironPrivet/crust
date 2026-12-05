@@ -253,7 +253,21 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let args = Args::parse();
+    // mihomo is a Go `flag` program: long options take a single dash
+    // (`-ext-ctl-unix <path>`). Clients such as Clash Verge Rev launch the
+    // sidecar that way, so rewrite them to clap's `--` form.
+    let argv = std::env::args_os().enumerate().map(|(i, a)| {
+        const LONG: &[&str] = &[
+            "-ext-ctl-unix", "-ext-ctl-pipe", "-ext-ctl-tls", "-ext-ctl",
+            "-ext-ui", "-secret", "-secret-file", "-config-string",
+            "-geodata-mode", "-test", "-post-up", "-ext-ctl-routing-mark",
+        ];
+        match a.to_str() {
+            Some(t) if i > 0 && LONG.contains(&t) => format!("-{t}").into(),
+            _ => a,
+        }
+    });
+    let args = Args::parse_from(argv);
     meow_config::set_external_plugins_allowed(!args.no_external_plugins);
 
     // Hard-error on unsupported flags instead of silently ignoring them.
