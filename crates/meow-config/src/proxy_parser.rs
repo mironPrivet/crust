@@ -2808,10 +2808,20 @@ fn reject_unsupported_hy2_options(
     reject_enabled_hy2_map(name, config, "realm-opts")?;
     reject_nonzero_hy2_option(name, config, "cwnd")?;
     reject_nonzero_hy2_option(name, config, "udp-mtu")?;
-    if optional_nonempty_str(config, "bbr-profile").is_some() {
-        return Err(format!(
-            "hysteria2[{name}]: 'bbr-profile' is not supported by the Rust backend"
-        ));
+    // `bbr-profile` only tunes the client's own BBR aggressiveness; it is
+    // not negotiated with the server, so a node that sets it stays usable.
+    // Accept the documented values and ignore them (loudly), instead of
+    // rejecting the whole node - and with `-t`, the whole profile.
+    if let Some(profile) = optional_nonempty_str(config, "bbr-profile") {
+        if !matches!(profile.as_str(), "standard" | "conservative" | "aggressive") {
+            return Err(format!(
+                "hysteria2[{name}]: 'bbr-profile' must be standard, conservative or aggressive"
+            ));
+        }
+        tracing::warn!(
+            "hysteria2[{name}]: bbr-profile '{profile}' is accepted but ignored; \
+             the Rust backend uses its default congestion control"
+        );
     }
     Ok(())
 }

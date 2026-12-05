@@ -410,11 +410,40 @@ impl NameServerEntry {
                 }
             },
         };
-        Ok(Self {
-            url,
-            proxy: query_proxy,
+        // mihomo compatibility (Clash Verge Rev / subscription configs write
+        // `https://8.8.8.8/dns-query#DIRECT` or `#<group name>`): on an
+        // encrypted entry a *dotless* `#X` can never be an SNI (a server
+        // name is a dotted hostname), so it is mihomo's proxy tag. `DIRECT`
+        // means no proxy. A dotted fragment stays the SNI as before.
+        let (url, proxy) = match query_proxy {
+            Some(p) => (url, Some(p)),
+            None => split_proxy_fragment(url),
+        };
+        Ok(Self { url, proxy })
+    }
+}
+
+/// See the mihomo-compatibility note in [`NameServerEntry::parse`].
+fn split_proxy_fragment(url: NameServerUrl) -> (NameServerUrl, Option<String>) {
+    fn retag(addr: &HostOrIp, sni: &mut String) -> Option<Option<String>> {
+        if *sni == addr.to_string() || sni.contains('.') || sni.contains(':') {
+            return None;
+        }
+        let tag = std::mem::replace(sni, addr.to_string());
+        Some(if tag.eq_ignore_ascii_case("DIRECT") {
+            None
+        } else {
+            Some(tag)
         })
     }
+    let mut url = url;
+    let proxy = match &mut url {
+        NameServerUrl::Tls { addr, sni, .. }
+        | NameServerUrl::Https { addr, sni, .. }
+        | NameServerUrl::Quic { addr, sni, .. } => retag(addr, sni).flatten(),
+        _ => None,
+    };
+    (url, proxy)
 }
 
 // Decode only an already-isolated proxy value. Decoding before splitting the
@@ -1760,19 +1789,33 @@ mod tests {
     #[test]
     #[cfg(feature = "encrypted")]
     fn entry_tls_fragment_sni_without_proxy_unchanged() {
-        // `#dns.google` alone keeps its SNI meaning — the divergence from
-        // mihomo (which reads it as a proxy name) is documented, not
-        // silently flipped.
-        let e = NameServerEntry::parse("tls://8.8.8.8#PROXY").unwrap();
+        // A dotted `#dns.google` stays an SNI; a dotless `#PROXY` is
+        // mihomo's proxy tag (Clash Verge Rev writes `#DIRECT` / `#<group>`),
+        // and `#DIRECT` means no proxy at all.
+        let e = NameServerEntry::parse("tls://8.8.8.8#dns.google").unwrap();
         assert!(e.proxy.is_none());
         assert_eq!(
             e.url,
             NameServerUrl::Tls {
                 addr: ip4(8, 8, 8, 8),
                 port: 853,
-                sni: "PROXY".to_string(),
+                sni: "dns.google".to_string(),
             }
         );
+        let e = NameServerEntry::parse("tls://8.8.8.8#PROXY").unwrap();
+        assert_eq!(e.proxy.as_deref(), Some("PROXY"));
+        assert_eq!(
+            e.url,
+            NameServerUrl::Tls {
+                addr: ip4(8, 8, 8, 8),
+                port: 853,
+                sni: "8.8.8.8".to_string(),
+            }
+        );
+        let e = NameServerEntry::parse("https://8.8.8.8/dns-query#DIRECT").unwrap();
+        assert!(e.proxy.is_none());
+        let e = NameServerEntry::parse("https://8.8.8.8/dns-query#🌍 Остальные сайты").unwrap();
+        assert_eq!(e.proxy.as_deref(), Some("🌍 Остальные сайты"));
     }
 
     #[test]

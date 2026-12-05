@@ -268,6 +268,11 @@ fn main() -> Result<()> {
         }
     });
     let args = Args::parse_from(argv);
+    // GUI clients (Clash Verge Rev) kill the core when its controller is not
+    // up within ~3 s. Never let first-run provider downloads hold startup
+    // hostage: whatever is not fetched in time is retried in the background
+    // (cached providers are served immediately regardless).
+    meow_config::set_provider_fetch_deadline(Some(std::time::Duration::from_secs(2)));
     meow_config::set_external_plugins_allowed(!args.no_external_plugins);
 
     // Hard-error on unsupported flags instead of silently ignoring them.
