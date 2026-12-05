@@ -140,11 +140,12 @@ listener-vless = ["meow-listener/listener-vless"]
 # Convenience bundles
 minimal = ["ss", "ss-obfs", "dns-server", "listener-mixed"]
 full = [
-    "ss", "ss-obfs", "ss-v2ray-plugin", "vless", "vless-vision", "vless-encryption", "snell", "hysteria2", "anytls", "wireguard", "ech-tls-tunnel", "mux", "kcptun",
-    "shadow-tls", "restls", "jls", "gost-plugin",
+    # crust protocol set = our xrust: VLESS (REALITY/Vision/TLS/WS/XHTTP/gRPC, mux+XUDP),
+    # Shadowsocks, Hysteria2, plus direct/reject/http/socks5. No third-party protocols.
+    "ss", "vless", "vless-vision", "hysteria2", "mux",
     "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",
-    "listener-shadowsocks", "listener-wireguard", "listener-anytls", "listener-vless",
+    "listener-shadowsocks", "listener-vless",
     "api-tls",
     "logbook",
     "traffic-ledger",
