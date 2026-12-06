@@ -9,7 +9,7 @@
 - DNS (DoT/DoH, FakeIP, снупинг), TUN / прозрачный прокси, REST API и логбук.
 - Криптобэкенд BoringSSL и поддержка ECH.
 
-## Что добавили мы
+## Что было добавлено
 
 ### Отпечатки TLS / REALITY (`client-fingerprint`)
 
