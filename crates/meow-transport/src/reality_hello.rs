@@ -72,6 +72,8 @@ enum Ext {
     SupportedVersions(&'static [u16]),
     /// `compress_certificate` advertising one algorithm.
     CompressCertificate(u16),
+    /// Chrome's legacy ALPS (`application_settings`, 17513 / 0x4469) for `h2`.
+    ApplicationSettings,
     /// ALPS with the codepoint Chrome ≥ 133 uses (0x44cd).
     ApplicationSettingsNew,
     /// `compress_certificate` advertising several algorithms in order.
@@ -232,32 +234,340 @@ const SAFARI: Spec = Spec {
     shuffle: false,
 };
 
+/// Classic pre-PQ Chrome / Edge signature algorithms (no ML-DSA).
+const CLASSIC_CHROME_SIGALGS: &[u16] = &[
+    0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+];
+
+/// Classic Apple signature algorithms (duplicated `0x0805` matches uTLS).
+const CLASSIC_APPLE_SIGALGS: &[u16] = &[
+    0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+];
+
+const CLASSIC_APPLE_VERSIONS: &[u16] = &[GREASE, 0x0304, 0x0303, 0x0302, 0x0301];
+
+/// Xray uTLS `HelloChrome_Auto` / Chrome 133 (ML-KEM, ML-DSA, ALPS 0x44cd, ECH 144..240 B).
+const XRAY_CHROME: Spec = chromium_spec!(EDGE_SIGALGS, &[144, 176, 208, 240]);
+
+/// Xray uTLS `HelloFirefox_148` (ML-KEM, 9 suites, no session_ticket, ECH 239 B).
+const XRAY_FIREFOX: Spec = Spec {
+    cipher_suites: &[
+        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030,
+    ],
+    extensions: &[
+        Ext::ServerName,
+        Ext::ExtendedMasterSecret,
+        Ext::RenegotiationInfo,
+        Ext::SupportedGroups(&[GROUP_X25519, GROUP_P256, 0x0018, 0x0019, 0x0100, 0x0101]),
+        Ext::PointFormats,
+        Ext::Alpn,
+        Ext::StatusRequest,
+        Ext::DelegatedCredentials(&[0x0403, 0x0503, 0x0603, 0x0203]),
+        Ext::Sct,
+        Ext::KeyShare {
+            grease: false,
+            p256: true,
+        },
+        Ext::SupportedVersions(&[0x0304, 0x0303]),
+        Ext::SignatureAlgorithms(FIREFOX_SIGALGS),
+        Ext::PskModes,
+        Ext::RecordSizeLimit(0x4001),
+        Ext::CompressCertificates(&[1, 2, 3]),
+        Ext::GreaseEch {
+            aeads: &[HPKE_AEAD_AES_128_GCM, HPKE_AEAD_CHACHA20_POLY1305],
+            payload_lens: &[239],
+        },
+    ],
+    shuffle: false,
+};
+
+/// Legacy Xray uTLS `HelloChrome_120` (no ML-KEM, legacy ALPS 0x4469, shuffled).
+const CHROME_120: Spec = Spec {
+    cipher_suites: CHROME_CIPHERS,
+    extensions: &[
+        Ext::Grease,
+        Ext::ServerName,
+        Ext::ExtendedMasterSecret,
+        Ext::RenegotiationInfo,
+        Ext::SupportedGroups(CHROMIUM_GROUPS),
+        Ext::PointFormats,
+        Ext::SessionTicket,
+        Ext::Alpn,
+        Ext::StatusRequest,
+        Ext::SignatureAlgorithms(CLASSIC_CHROME_SIGALGS),
+        Ext::Sct,
+        Ext::KeyShare {
+            grease: true,
+            p256: false,
+        },
+        Ext::PskModes,
+        Ext::SupportedVersions(&[GREASE, 0x0304, 0x0303]),
+        Ext::CompressCertificate(2), // brotli
+        Ext::ApplicationSettings,
+        Ext::GreaseEch {
+            aeads: &[HPKE_AEAD_AES_128_GCM],
+            payload_lens: &[144, 176, 208, 240],
+        },
+        Ext::Grease,
+        Ext::Padding,
+    ],
+    shuffle: true,
+};
+
+/// Legacy Xray uTLS `HelloFirefox_120` (no ML-KEM, 17 suites, ECH 239 B).
+const FIREFOX_120: Spec = Spec {
+    cipher_suites: &[
+        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
+        0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+    ],
+    extensions: &[
+        Ext::ServerName,
+        Ext::ExtendedMasterSecret,
+        Ext::RenegotiationInfo,
+        Ext::SupportedGroups(&[GROUP_X25519, GROUP_P256, 0x0018, 0x0019, 0x0100, 0x0101]),
+        Ext::PointFormats,
+        Ext::SessionTicket,
+        Ext::Alpn,
+        Ext::StatusRequest,
+        Ext::DelegatedCredentials(&[0x0403, 0x0503, 0x0603, 0x0203]),
+        Ext::KeyShare {
+            grease: false,
+            p256: true,
+        },
+        Ext::SupportedVersions(&[0x0304, 0x0303]),
+        Ext::SignatureAlgorithms(FIREFOX_SIGALGS),
+        Ext::PskModes,
+        Ext::RecordSizeLimit(0x4001),
+        Ext::GreaseEch {
+            aeads: &[HPKE_AEAD_AES_128_GCM, HPKE_AEAD_CHACHA20_POLY1305],
+            payload_lens: &[239],
+        },
+    ],
+    shuffle: false,
+};
+
+/// Legacy Xray uTLS `HelloSafari_16_0` (no ML-KEM, zlib).
+const SAFARI_16: Spec = Spec {
+    cipher_suites: &[
+        GREASE, 0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a,
+        0xc009, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
+    ],
+    extensions: &[
+        Ext::Grease,
+        Ext::ServerName,
+        Ext::ExtendedMasterSecret,
+        Ext::RenegotiationInfo,
+        Ext::SupportedGroups(APPLE_GROUPS),
+        Ext::PointFormats,
+        Ext::Alpn,
+        Ext::StatusRequest,
+        Ext::SignatureAlgorithms(CLASSIC_APPLE_SIGALGS),
+        Ext::Sct,
+        Ext::KeyShare {
+            grease: true,
+            p256: false,
+        },
+        Ext::PskModes,
+        Ext::SupportedVersions(CLASSIC_APPLE_VERSIONS),
+        Ext::CompressCertificate(1), // zlib
+        Ext::Grease,
+        Ext::Padding,
+    ],
+    shuffle: false,
+};
+
+/// Legacy Xray uTLS `HelloIOS_14` (no ML-KEM, no compress_certificate).
+const IOS_14: Spec = Spec {
+    cipher_suites: &[
+        GREASE, 0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc024,
+        0xc023, 0xc00a, 0xc009, 0xc028, 0xc027, 0xc014, 0xc013, 0x009d, 0x009c, 0x003d, 0x003c,
+        0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
+    ],
+    extensions: &[
+        Ext::Grease,
+        Ext::ServerName,
+        Ext::ExtendedMasterSecret,
+        Ext::RenegotiationInfo,
+        Ext::SupportedGroups(APPLE_GROUPS),
+        Ext::PointFormats,
+        Ext::Alpn,
+        Ext::StatusRequest,
+        Ext::SignatureAlgorithms(CLASSIC_APPLE_SIGALGS),
+        Ext::Sct,
+        Ext::KeyShare {
+            grease: true,
+            p256: false,
+        },
+        Ext::PskModes,
+        Ext::SupportedVersions(CLASSIC_APPLE_VERSIONS),
+        Ext::Grease,
+        Ext::Padding,
+    ],
+    shuffle: false,
+};
+
+/// Legacy Xray uTLS `HelloEdge_85` / `HelloEdge_106` / `Hello360_11_0` / `HelloQQ_11_1`
+/// (no ML-KEM, no shuffle, no ALPS / ECH GREASE).
+const EDGE_85: Spec = Spec {
+    cipher_suites: CHROME_CIPHERS,
+    extensions: &[
+        Ext::Grease,
+        Ext::ServerName,
+        Ext::ExtendedMasterSecret,
+        Ext::RenegotiationInfo,
+        Ext::SupportedGroups(CHROMIUM_GROUPS),
+        Ext::PointFormats,
+        Ext::SessionTicket,
+        Ext::Alpn,
+        Ext::StatusRequest,
+        Ext::SignatureAlgorithms(CLASSIC_CHROME_SIGALGS),
+        Ext::Sct,
+        Ext::KeyShare {
+            grease: true,
+            p256: false,
+        },
+        Ext::PskModes,
+        Ext::SupportedVersions(&[GREASE, 0x0304, 0x0303, 0x0302, 0x0301]),
+        Ext::CompressCertificate(2), // brotli
+        Ext::Grease,
+        Ext::Padding,
+    ],
+    shuffle: false,
+};
+
 /// The browser a REALITY / native TLS ClientHello imitates.
+///
+/// Default/generic names (`chrome`, `firefox`, `safari`, `ios`, `edge`,
+/// `random`, `""`) always resolve to the latest browser profiles
+/// (`Chrome`, `Firefox`, `Safari`, `Edge`). Older Xray/uTLS fingerprints
+/// (including pre-ML-KEM profiles) are only selected when explicitly named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelloProfile {
     Chrome,
     Firefox,
     Safari,
     Edge,
+    XrayChrome,
+    XrayFirefox,
+    Chrome120,
+    Firefox120,
+    Safari16,
+    Ios14,
+    Edge85,
 }
 
 impl HelloProfile {
+    /// Whether this profile offers a post-quantum `X25519MLKEM768` key share.
+    /// Legacy pre-PQ Xray profiles return `false` and use classical X25519 only.
+    pub(crate) const fn offers_mlkem(self) -> bool {
+        matches!(
+            self,
+            Self::Chrome
+                | Self::Firefox
+                | Self::Safari
+                | Self::Edge
+                | Self::XrayChrome
+                | Self::XrayFirefox
+        )
+    }
+
+    /// Whether `fingerprint` is a known profile name for native `WebTlsLayer`.
+    pub(crate) fn is_known_name(fingerprint: &str) -> bool {
+        let lower = fingerprint.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "chrome"
+                | "android"
+                | "xrust"
+                | "firefox"
+                | "safari"
+                | "ios"
+                | "edge"
+                | "random"
+                | "randomized"
+                | "randomizednoalpn"
+                | "xray_chrome"
+                | "chrome133"
+                | "hellochrome_133"
+                | "chrome_133"
+                | "chrome131"
+                | "hellochrome_131"
+                | "chrome155"
+                | "hellochrome_155"
+                | "xray_firefox"
+                | "firefox148"
+                | "hellofirefox_148"
+                | "firefox_148"
+                | "chrome120"
+                | "hellochrome_120"
+                | "chrome_120"
+                | "firefox120"
+                | "hellofirefox_120"
+                | "firefox_120"
+                | "safari16"
+                | "hellosafari_16_0"
+                | "safari_16_0"
+                | "safari16_0"
+                | "xray_safari"
+                | "hellosafari_26_3"
+                | "ios14"
+                | "helloios_14"
+                | "ios_14"
+                | "ios13"
+                | "helloios_13"
+                | "xray_ios"
+                | "edge85"
+                | "helloedge_85"
+                | "edge_85"
+                | "edge106"
+                | "helloedge_106"
+                | "edge_106"
+                | "xray_edge"
+                | "360"
+                | "360_11"
+                | "hello360_11_0"
+                | "xray_360"
+                | "qq"
+                | "qq11"
+                | "helloqq_11_1"
+                | "xray_qq"
+        )
+    }
+
     /// Resolve a `client-fingerprint` value.
     pub(crate) fn resolve(fingerprint: Option<&str>) -> Self {
-        match fingerprint {
-            None | Some("chrome" | "chrome120" | "android" | "360" | "qq" | "xrust") => {
-                Self::Chrome
-            }
-            Some("firefox" | "firefox120") => Self::Firefox,
-            Some("safari" | "safari16" | "ios") => Self::Safari,
-            Some("edge") => Self::Edge,
-            Some("random") => match rand::random::<u8>() % 4 {
+        let Some(raw) = fingerprint else {
+            return Self::Chrome;
+        };
+        let lower = raw.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "" | "chrome" | "android" | "xrust" => Self::Chrome,
+            "firefox" => Self::Firefox,
+            "safari" | "ios" | "hellosafari_26_3" => Self::Safari,
+            "edge" => Self::Edge,
+            "random" | "randomized" | "randomizednoalpn" => match rand::random::<u8>() % 4 {
                 0 => Self::Chrome,
                 1 => Self::Firefox,
                 2 => Self::Safari,
                 _ => Self::Edge,
             },
-            Some(other) => {
+            "xray_chrome" | "chrome133" | "hellochrome_133" | "chrome_133" | "chrome131"
+            | "hellochrome_131" | "chrome155" | "hellochrome_155" => Self::XrayChrome,
+            "xray_firefox" | "firefox148" | "hellofirefox_148" | "firefox_148" => {
+                Self::XrayFirefox
+            }
+            "chrome120" | "hellochrome_120" | "chrome_120" => Self::Chrome120,
+            "firefox120" | "hellofirefox_120" | "firefox_120" => Self::Firefox120,
+            "safari16" | "hellosafari_16_0" | "safari_16_0" | "safari16_0" | "xray_safari" => {
+                Self::Safari16
+            }
+            "ios14" | "helloios_14" | "ios_14" | "ios13" | "helloios_13" | "xray_ios" => {
+                Self::Ios14
+            }
+            "edge85" | "helloedge_85" | "edge_85" | "edge106" | "helloedge_106" | "edge_106"
+            | "xray_edge" | "360" | "360_11" | "hello360_11_0" | "xray_360" | "qq" | "qq11"
+            | "helloqq_11_1" | "xray_qq" => Self::Edge85,
+            other => {
                 tracing::warn!(
                     "client-fingerprint=\"{other}\" has no TLS 1.3 profile for Reality TLS; \
                      using \"chrome\""
@@ -273,6 +583,13 @@ impl HelloProfile {
             Self::Firefox => &FIREFOX,
             Self::Safari => &SAFARI,
             Self::Edge => &EDGE,
+            Self::XrayChrome => &XRAY_CHROME,
+            Self::XrayFirefox => &XRAY_FIREFOX,
+            Self::Chrome120 => &CHROME_120,
+            Self::Firefox120 => &FIREFOX_120,
+            Self::Safari16 => &SAFARI_16,
+            Self::Ios14 => &IOS_14,
+            Self::Edge85 => &EDGE_85,
         }
     }
 }
@@ -561,6 +878,7 @@ pub(crate) fn build_client_hello(
                 let alg = alg.to_be_bytes();
                 (27, vec![2, alg[0], alg[1]])
             }
+            Ext::ApplicationSettings => (17513, vec![0, 3, 2, b'h', b'2']),
             Ext::ApplicationSettingsNew => (0x44cd, vec![0, 3, 2, b'h', b'2']),
             Ext::CompressCertificates(algs) => {
                 let mut data = vec![(algs.len() * 2) as u8];
@@ -960,7 +1278,9 @@ mod tests {
 
     #[test]
     fn resolve_maps_names_and_falls_back_to_chrome() {
+        // Defaults always resolve to latest profiles with ML-KEM.
         assert_eq!(HelloProfile::resolve(None), HelloProfile::Chrome);
+        assert_eq!(HelloProfile::resolve(Some("")), HelloProfile::Chrome);
         assert_eq!(HelloProfile::resolve(Some("chrome")), HelloProfile::Chrome);
         assert_eq!(
             HelloProfile::resolve(Some("firefox")),
@@ -970,6 +1290,61 @@ mod tests {
         assert_eq!(HelloProfile::resolve(Some("ios")), HelloProfile::Safari);
         assert_eq!(HelloProfile::resolve(Some("edge")), HelloProfile::Edge);
         assert_eq!(HelloProfile::resolve(Some("android")), HelloProfile::Chrome);
-        assert_eq!(HelloProfile::resolve(Some("qq")), HelloProfile::Chrome);
+        assert!(HelloProfile::Chrome.offers_mlkem());
+        assert!(HelloProfile::Firefox.offers_mlkem());
+        assert!(HelloProfile::Safari.offers_mlkem());
+        assert!(HelloProfile::Edge.offers_mlkem());
+
+        // Explicit Xray PQ profiles keep ML-KEM.
+        assert_eq!(
+            HelloProfile::resolve(Some("xray_chrome")),
+            HelloProfile::XrayChrome
+        );
+        assert_eq!(
+            HelloProfile::resolve(Some("hellochrome_133")),
+            HelloProfile::XrayChrome
+        );
+        assert_eq!(
+            HelloProfile::resolve(Some("hellofirefox_148")),
+            HelloProfile::XrayFirefox
+        );
+        assert!(HelloProfile::XrayChrome.offers_mlkem());
+        assert!(HelloProfile::XrayFirefox.offers_mlkem());
+
+        // Explicit legacy Xray profiles do not offer ML-KEM.
+        assert_eq!(
+            HelloProfile::resolve(Some("chrome120")),
+            HelloProfile::Chrome120
+        );
+        assert_eq!(
+            HelloProfile::resolve(Some("hellochrome_120")),
+            HelloProfile::Chrome120
+        );
+        assert_eq!(
+            HelloProfile::resolve(Some("firefox120")),
+            HelloProfile::Firefox120
+        );
+        assert_eq!(
+            HelloProfile::resolve(Some("safari16")),
+            HelloProfile::Safari16
+        );
+        assert_eq!(HelloProfile::resolve(Some("ios14")), HelloProfile::Ios14);
+        assert_eq!(
+            HelloProfile::resolve(Some("edge106")),
+            HelloProfile::Edge85
+        );
+        assert_eq!(HelloProfile::resolve(Some("360")), HelloProfile::Edge85);
+        assert_eq!(HelloProfile::resolve(Some("qq")), HelloProfile::Edge85);
+        for legacy in [
+            HelloProfile::Chrome120,
+            HelloProfile::Firefox120,
+            HelloProfile::Safari16,
+            HelloProfile::Ios14,
+            HelloProfile::Edge85,
+        ] {
+            assert!(!legacy.offers_mlkem());
+            let parsed = parse(&build(legacy, &[]));
+            assert!(!parsed.cipher_suites.is_empty());
+        }
     }
 }

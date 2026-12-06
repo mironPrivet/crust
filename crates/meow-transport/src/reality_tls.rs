@@ -297,10 +297,10 @@ async fn reality_handshake(
     clamp_x25519_private(&mut client_private);
     let client_public = x25519_public_from_private(&client_private);
     let auth_key = x25519(&client_private, &reality.public_key)?;
-    // `support-x25519mlkem768`: offer the hybrid share (current Xray REALITY
-    // servers reject a ClientHello without it). The REALITY auth stays on
-    // the standalone X25519 key.
-    let hybrid = if reality.support_x25519_mlkem768 {
+    // `support-x25519mlkem768`: offer the hybrid share for ML-KEM-capable
+    // profiles (legacy pre-PQ Xray profiles stay classical X25519 only).
+    // The REALITY auth stays on the standalone X25519 key.
+    let hybrid = if reality.support_x25519_mlkem768 && profile.offers_mlkem() {
         let (pq_public, pq_private) =
             boring::mlkem::MlKemPrivateKey::generate(boring::mlkem::Algorithm::MlKem768)
                 .map_err(|e| TransportError::Tls(format!("ML-KEM-768 keygen: {e}")))?;

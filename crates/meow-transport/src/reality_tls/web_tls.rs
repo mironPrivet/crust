@@ -57,7 +57,7 @@ impl WebTlsLayer {
     /// `None` when this config needs something only BoringSSL does.
     pub(crate) fn try_new(config: &TlsConfig, system_roots: bool) -> Option<Self> {
         let fp = config.fingerprint.as_deref()?;
-        if !matches!(fp, "chrome" | "firefox" | "safari" | "ios" | "edge" | "random") {
+        if !HelloProfile::is_known_name(fp) {
             return None;
         }
         if config.ech.is_some()
@@ -134,17 +134,21 @@ async fn web_tls_handshake(
     clamp_x25519_private(&mut client_private);
     let client_public = x25519_public_from_private(&client_private);
 
-    let (pq_public, pq_private) =
-        boring::mlkem::MlKemPrivateKey::generate(boring::mlkem::Algorithm::MlKem768)
-            .map_err(|e| tls_err(format!("ML-KEM-768 keygen: {e}")))?;
-    let mut x_private = Zeroizing::new(rand::random::<[u8; 32]>());
-    clamp_x25519_private(&mut x_private);
-    let x_public = x25519_public_from_private(&x_private);
-    let hybrid = HybridKeyMaterial {
-        pq_public,
-        pq_private,
-        x_private,
-        x_public,
+    let hybrid = if profile.offers_mlkem() {
+        let (pq_public, pq_private) =
+            boring::mlkem::MlKemPrivateKey::generate(boring::mlkem::Algorithm::MlKem768)
+                .map_err(|e| tls_err(format!("ML-KEM-768 keygen: {e}")))?;
+        let mut x_private = Zeroizing::new(rand::random::<[u8; 32]>());
+        clamp_x25519_private(&mut x_private);
+        let x_public = x25519_public_from_private(&x_private);
+        Some(HybridKeyMaterial {
+            pq_public,
+            pq_private,
+            x_private,
+            x_public,
+        })
+    } else {
+        None
     };
 
     let client_random = rand::random::<[u8; 32]>();
@@ -155,7 +159,9 @@ async fn web_tls_handshake(
             alpn: &cfg.alpn,
             random: &client_random,
             x25519_public: &client_public,
-            x25519_mlkem768: Some((hybrid.pq_public.as_bytes(), &hybrid.x_public)),
+            x25519_mlkem768: hybrid
+                .as_ref()
+                .map(|h| (h.pq_public.as_bytes(), &h.x_public)),
         },
     )?;
     // Browsers send a random 32-byte legacy_session_id (middlebox compat).
@@ -194,7 +200,7 @@ async fn web_tls_handshake(
     if parsed.session_id != &client_hello[39..71] {
         return Err(tls_err("server did not echo the ClientHello session_id"));
     }
-    let shared = complete_key_exchange(&parsed, &client_private, Some(&hybrid))?;
+    let shared = complete_key_exchange(&parsed, &client_private, hybrid.as_ref())?;
     drop(hybrid);
     transcript.extend_from_slice(&server_hello);
 
