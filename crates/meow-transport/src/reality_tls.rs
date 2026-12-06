@@ -117,10 +117,6 @@ pub(crate) struct RealityTlsLayer {
     /// Browser the ClientHello imitates (`client-fingerprint`), resolved
     /// once so a `random` pick stays stable for this proxy.
     profile: HelloProfile,
-    /// Xray-pack profile used once the server has rejected `profile`.
-    fallback: Option<HelloProfile>,
-    /// Set after a rejection; lives as long as this layer (the core run).
-    use_fallback: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RealityTlsLayer {
@@ -164,43 +160,26 @@ impl RealityTlsLayer {
             server_name,
             alpn: config.alpn.clone(),
             reality,
-            profile: HelloProfile::resolve_pair(config.fingerprint.as_deref()).0,
-            fallback: HelloProfile::resolve_pair(config.fingerprint.as_deref()).1,
-            use_fallback: Default::default(),
+            profile: HelloProfile::resolve(config.fingerprint.as_deref()),
         })
     }
 }
 
 #[async_trait::async_trait]
 impl Transport for RealityTlsLayer {
-    fn fingerprint_fallback(&self) -> bool {
-        self.fallback.is_some()
-            && !self
-                .use_fallback
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-    }
-
     async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
-        let state = tokio::time::timeout(
+        let result = match tokio::time::timeout(
             REALITY_HANDSHAKE_TIMEOUT,
-            reality_handshake(
-                inner,
-                &self.server_name,
-                &self.alpn,
-                &self.reality,
-                match self.fallback {
-                    Some(xray) if self.use_fallback.load(std::sync::atomic::Ordering::Relaxed) => xray,
-                    _ => self.profile,
-                },
-            ),
+            reality_handshake(inner, &self.server_name, &self.alpn, &self.reality, self.profile),
         )
         .await
-        .map_err(|_| {
-            TransportError::Tls(format!(
+        {
+            Ok(r) => r,
+            Err(_) => Err(TransportError::Tls(format!(
                 "Reality TLS: handshake did not complete within {REALITY_HANDSHAKE_TIMEOUT:?}"
-            ))
-        })??;
-        Ok(spawn_reality_stream(state))
+            ))),
+        };
+        Ok(spawn_reality_stream(result?))
     }
 }
 
@@ -3446,14 +3425,7 @@ mod tests {
             HelloProfile::Chrome,
             HelloProfile::Firefox,
             HelloProfile::Safari,
-            HelloProfile::Ios,
             HelloProfile::Edge,
-            HelloProfile::ChromeFresh,
-            HelloProfile::FirefoxFresh,
-            HelloProfile::SafariFresh,
-            HelloProfile::EdgeFresh,
-            HelloProfile::XrayChrome,
-            HelloProfile::XrayFirefox,
         ];
         let suites = [
             TLS_AES_128_GCM_SHA256,
@@ -3470,6 +3442,190 @@ mod tests {
         }
     }
 
+    /// A REALITY server (as the in-tree tests model it): authenticates the
+    /// ClientHello, answers with a ServerHello + certificate flight and
+    /// echoes `ping` -> `pong`. Panics on any protocol violation.
+    async fn mini_reality_server<S>(
+        mut server_io: S,
+        reality_private: [u8; 32],
+        short_id: [u8; 8],
+        suite: u16,
+        hybrid: bool,
+        pick_hybrid: bool,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let client_hello = read_record(&mut server_io)
+            .await
+            .expect("read ClientHello")
+            .expect("ClientHello present")
+            .payload;
+        let client_public =
+            extract_client_key_share(&client_hello).expect("client X25519 key share");
+
+        // Authenticate like a REALITY server: AuthKey from the static
+        // key and the client's share, session_id opened with the hello
+        // (session_id zeroed) as AAD.
+        let shared = x25519(&reality_private, &client_public).expect("auth ECDH");
+        let auth_key = hkdf_sha256(&shared[..], &client_hello[6..26], b"REALITY", 32);
+        let mut aad = client_hello.clone();
+        aad[39..71].fill(0);
+        let (sealed, tag) = client_hello[39..71].split_at(16);
+        let mut plain = sealed.to_vec();
+        Aes256Gcm::new_from_slice(&auth_key)
+            .unwrap()
+            .decrypt_in_place_detached(
+                Nonce::from_slice(&client_hello[26..38]),
+                &aad,
+                &mut plain,
+                Tag::from_slice(tag),
+            )
+            .expect("session_id must open with the shaped hello as AAD");
+        assert_eq!(&plain[8..16], &short_id);
+
+        let mut eph_private = rand::random::<[u8; 32]>();
+        clamp_x25519_private(&mut eph_private);
+        let x_secret = x25519(&eph_private, &client_public).expect("ECDH");
+        let eph_public = x25519_public_from_private(&eph_private);
+        let shares = client_key_shares(&client_hello).expect("parse ClientHello key shares");
+        let hybrid_at = shares.iter().position(|(g, _)| *g == GROUP_X25519_MLKEM768);
+        let x25519_at = shares.iter().position(|(g, _)| *g == GROUP_X25519);
+        if hybrid {
+            let groups = client_extension(&client_hello, 10)
+                .expect("parse ClientHello extensions")
+                .expect("supported_groups");
+            let groups: Vec<u16> = groups[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
+                .filter(|g| g & 0x0f0f != 0x0a0a)
+                .collect();
+            assert_eq!(
+                &groups[..2],
+                &[GROUP_X25519_MLKEM768, GROUP_X25519],
+                "hybrid group first, then X25519"
+            );
+        }
+        let (shared_secret, server_hello) = if pick_hybrid {
+            // Xray REALITY rejects a hello without the hybrid share
+            // ahead of X25519.
+            let hybrid_at = hybrid_at.expect("hybrid key share offered");
+            assert!(hybrid_at < x25519_at.unwrap(), "hybrid share before X25519");
+            let data = &shares[hybrid_at].1;
+            assert_eq!(data.len(), 1184 + 32, "ML-KEM-768 ek || X25519");
+            assert_ne!(
+                &data[data.len() - 32..],
+                &client_public,
+                "the hybrid has an X25519 key of its own"
+            );
+            let ek = boring::mlkem::MlKemPublicKey::from_slice(
+                boring::mlkem::Algorithm::MlKem768,
+                &data[..data.len() - 32],
+            )
+            .expect("ML-KEM-768 encapsulation key");
+            let (ct, pq_secret) = ek.encapsulate().expect("encapsulate");
+            let mut share = ct;
+            share.extend_from_slice(&eph_public);
+            let mut secret = pq_secret.to_vec();
+            let mut hybrid_x = [0u8; 32];
+            hybrid_x.copy_from_slice(&data[data.len() - 32..]);
+            secret.extend_from_slice(&x25519(&eph_private, &hybrid_x).expect("ECDH")[..]);
+            (
+                secret,
+                build_fake_server_hello_group(
+                    &client_hello[39..71],
+                    GROUP_X25519_MLKEM768,
+                    &share,
+                    suite,
+                ),
+            )
+        } else {
+            assert_eq!(hybrid_at.is_some(), hybrid, "hybrid share iff enabled");
+            (
+                x_secret.to_vec(),
+                build_fake_server_hello_with(&client_hello[39..71], &eph_public, suite),
+            )
+        };
+        server_io
+            .write_all(&wrap_plain_record(TLS_RECORD_HANDSHAKE, &server_hello).unwrap())
+            .await
+            .unwrap();
+
+        let cipher = CipherSuite::try_from(suite).unwrap();
+        let mut transcript = client_hello.clone();
+        transcript.extend_from_slice(&server_hello);
+        let hs = HandshakeKeys::derive(cipher, &shared_secret, &transcript);
+        let (mut server_hs, mut client_hs) = (hs.server, hs.client);
+
+        let ed_key = boring::pkey::PKey::generate(boring::pkey::Id::ED25519).unwrap();
+        let mut cert_pubkey = [0u8; 32];
+        assert_eq!(ed_key.raw_public_key(&mut cert_pubkey).unwrap().len(), 32);
+        let cert =
+            build_test_ed25519_cert(&cert_pubkey, &reality_cert_hmac(&auth_key, &cert_pubkey));
+        let mut cert_body = vec![0]; // certificate_request_context
+        put_u24(cert.len() + 5, &mut cert_body);
+        put_u24(cert.len(), &mut cert_body);
+        cert_body.extend_from_slice(&cert);
+        cert_body.extend_from_slice(&[0, 0]); // no entry extensions
+
+        let ee = handshake_message(HS_ENCRYPTED_EXTENSIONS, Vec::new()).raw;
+        transcript.extend_from_slice(&ee);
+        let certificate = handshake_message(HS_CERTIFICATE, cert_body).raw;
+        transcript.extend_from_slice(&certificate);
+        let mut signed = vec![0x20; 64];
+        signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+        signed.push(0);
+        signed.extend_from_slice(&cipher.hash().digest(&transcript));
+        let signature = boring::sign::Signer::new_without_digest(&ed_key)
+            .unwrap()
+            .sign_oneshot_to_vec(&signed)
+            .unwrap();
+        let mut cv_body = Vec::with_capacity(4 + signature.len());
+        cv_body.extend_from_slice(&[0x08, 0x07]);
+        put_u16(signature.len() as u16, &mut cv_body);
+        cv_body.extend_from_slice(&signature);
+        let certificate_verify = handshake_message(HS_CERTIFICATE_VERIFY, cv_body).raw;
+        transcript.extend_from_slice(&certificate_verify);
+
+        let mut flight = Vec::new();
+        flight.extend_from_slice(&ee);
+        flight.extend_from_slice(&certificate);
+        flight.extend_from_slice(&certificate_verify);
+        let verify_data = finished_verify_data(cipher.hash(), &hs.server_secret, &transcript);
+        let finished = handshake_message(HS_FINISHED, verify_data[..].to_vec()).raw;
+        flight.extend_from_slice(&finished);
+        transcript.extend_from_slice(&finished);
+        server_io
+            .write_all(&server_hs.seal(TLS_RECORD_HANDSHAKE, &flight).unwrap())
+            .await
+            .unwrap();
+
+        let record = read_record(&mut server_io).await.unwrap().unwrap();
+        let (typ, client_finished) = client_hs.open(&record.header, &record.payload).unwrap();
+        assert_eq!(typ, TLS_RECORD_HANDSHAKE);
+        assert_eq!(
+            client_finished[4..],
+            finished_verify_data(cipher.hash(), &hs.client_secret, &transcript)[..]
+        );
+
+        let mut app = ApplicationKeys::derive(cipher, &hs.master_secret, &transcript);
+        let record = read_record(&mut server_io).await.unwrap().unwrap();
+        let (typ, ping) = app.client.open(&record.header, &record.payload).unwrap();
+        assert_eq!(
+            (typ, ping.as_slice()),
+            (TLS_RECORD_APPLICATION_DATA, &b"ping"[..])
+        );
+        server_io
+            .write_all(
+                &app.server
+                    .seal(TLS_RECORD_APPLICATION_DATA, b"pong")
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
     /// `hybrid`: the client offers X25519MLKEM768 and the server picks it
     /// (an Xray REALITY server mirroring a PQ-capable dest).
     async fn full_handshake_round_trip(
@@ -3478,7 +3634,7 @@ mod tests {
         hybrid: bool,
         pick_hybrid: bool,
     ) {
-        let (client_io, mut server_io) = tokio::io::duplex(1024 * 1024);
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
 
         let mut reality_private = [0x5au8; 32];
         clamp_x25519_private(&mut reality_private);
@@ -3490,177 +3646,14 @@ mod tests {
             protocol_clock: None,
         };
 
-        let server_task = tokio::spawn(async move {
-            let client_hello = read_record(&mut server_io)
-                .await
-                .expect("read ClientHello")
-                .expect("ClientHello present")
-                .payload;
-            let client_public =
-                extract_client_key_share(&client_hello).expect("client X25519 key share");
-
-            // Authenticate like a REALITY server: AuthKey from the static
-            // key and the client's share, session_id opened with the hello
-            // (session_id zeroed) as AAD.
-            let shared = x25519(&reality_private, &client_public).expect("auth ECDH");
-            let auth_key = hkdf_sha256(&shared[..], &client_hello[6..26], b"REALITY", 32);
-            let mut aad = client_hello.clone();
-            aad[39..71].fill(0);
-            let (sealed, tag) = client_hello[39..71].split_at(16);
-            let mut plain = sealed.to_vec();
-            Aes256Gcm::new_from_slice(&auth_key)
-                .unwrap()
-                .decrypt_in_place_detached(
-                    Nonce::from_slice(&client_hello[26..38]),
-                    &aad,
-                    &mut plain,
-                    Tag::from_slice(tag),
-                )
-                .expect("session_id must open with the shaped hello as AAD");
-            assert_eq!(&plain[8..16], &short_id);
-
-            let mut eph_private = rand::random::<[u8; 32]>();
-            clamp_x25519_private(&mut eph_private);
-            let x_secret = x25519(&eph_private, &client_public).expect("ECDH");
-            let eph_public = x25519_public_from_private(&eph_private);
-            let shares = client_key_shares(&client_hello).expect("parse ClientHello key shares");
-            let hybrid_at = shares.iter().position(|(g, _)| *g == GROUP_X25519_MLKEM768);
-            let x25519_at = shares.iter().position(|(g, _)| *g == GROUP_X25519);
-            if hybrid {
-                let groups = client_extension(&client_hello, 10)
-                    .expect("parse ClientHello extensions")
-                    .expect("supported_groups");
-                let groups: Vec<u16> = groups[2..]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_be_bytes(*c))
-                    .filter(|g| g & 0x0f0f != 0x0a0a)
-                    .collect();
-                assert_eq!(
-                    &groups[..2],
-                    &[GROUP_X25519_MLKEM768, GROUP_X25519],
-                    "hybrid group first, then X25519"
-                );
-            }
-            let (shared_secret, server_hello) = if pick_hybrid {
-                // Xray REALITY rejects a hello without the hybrid share
-                // ahead of X25519.
-                let hybrid_at = hybrid_at.expect("hybrid key share offered");
-                assert!(hybrid_at < x25519_at.unwrap(), "hybrid share before X25519");
-                let data = &shares[hybrid_at].1;
-                assert_eq!(data.len(), 1184 + 32, "ML-KEM-768 ek || X25519");
-                assert_ne!(
-                    &data[data.len() - 32..],
-                    &client_public,
-                    "the hybrid has an X25519 key of its own"
-                );
-                let ek = boring::mlkem::MlKemPublicKey::from_slice(
-                    boring::mlkem::Algorithm::MlKem768,
-                    &data[..data.len() - 32],
-                )
-                .expect("ML-KEM-768 encapsulation key");
-                let (ct, pq_secret) = ek.encapsulate().expect("encapsulate");
-                let mut share = ct;
-                share.extend_from_slice(&eph_public);
-                let mut secret = pq_secret.to_vec();
-                let mut hybrid_x = [0u8; 32];
-                hybrid_x.copy_from_slice(&data[data.len() - 32..]);
-                secret.extend_from_slice(&x25519(&eph_private, &hybrid_x).expect("ECDH")[..]);
-                (
-                    secret,
-                    build_fake_server_hello_group(
-                        &client_hello[39..71],
-                        GROUP_X25519_MLKEM768,
-                        &share,
-                        suite,
-                    ),
-                )
-            } else {
-                assert_eq!(hybrid_at.is_some(), hybrid, "hybrid share iff enabled");
-                (
-                    x_secret.to_vec(),
-                    build_fake_server_hello_with(&client_hello[39..71], &eph_public, suite),
-                )
-            };
-            server_io
-                .write_all(&wrap_plain_record(TLS_RECORD_HANDSHAKE, &server_hello).unwrap())
-                .await
-                .unwrap();
-
-            let cipher = CipherSuite::try_from(suite).unwrap();
-            let mut transcript = client_hello.clone();
-            transcript.extend_from_slice(&server_hello);
-            let hs = HandshakeKeys::derive(cipher, &shared_secret, &transcript);
-            let (mut server_hs, mut client_hs) = (hs.server, hs.client);
-
-            let ed_key = boring::pkey::PKey::generate(boring::pkey::Id::ED25519).unwrap();
-            let mut cert_pubkey = [0u8; 32];
-            assert_eq!(ed_key.raw_public_key(&mut cert_pubkey).unwrap().len(), 32);
-            let cert =
-                build_test_ed25519_cert(&cert_pubkey, &reality_cert_hmac(&auth_key, &cert_pubkey));
-            let mut cert_body = vec![0]; // certificate_request_context
-            put_u24(cert.len() + 5, &mut cert_body);
-            put_u24(cert.len(), &mut cert_body);
-            cert_body.extend_from_slice(&cert);
-            cert_body.extend_from_slice(&[0, 0]); // no entry extensions
-
-            let ee = handshake_message(HS_ENCRYPTED_EXTENSIONS, Vec::new()).raw;
-            transcript.extend_from_slice(&ee);
-            let certificate = handshake_message(HS_CERTIFICATE, cert_body).raw;
-            transcript.extend_from_slice(&certificate);
-            let mut signed = vec![0x20; 64];
-            signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
-            signed.push(0);
-            signed.extend_from_slice(&cipher.hash().digest(&transcript));
-            let signature = boring::sign::Signer::new_without_digest(&ed_key)
-                .unwrap()
-                .sign_oneshot_to_vec(&signed)
-                .unwrap();
-            let mut cv_body = Vec::with_capacity(4 + signature.len());
-            cv_body.extend_from_slice(&[0x08, 0x07]);
-            put_u16(signature.len() as u16, &mut cv_body);
-            cv_body.extend_from_slice(&signature);
-            let certificate_verify = handshake_message(HS_CERTIFICATE_VERIFY, cv_body).raw;
-            transcript.extend_from_slice(&certificate_verify);
-
-            let mut flight = Vec::new();
-            flight.extend_from_slice(&ee);
-            flight.extend_from_slice(&certificate);
-            flight.extend_from_slice(&certificate_verify);
-            let verify_data = finished_verify_data(cipher.hash(), &hs.server_secret, &transcript);
-            let finished = handshake_message(HS_FINISHED, verify_data[..].to_vec()).raw;
-            flight.extend_from_slice(&finished);
-            transcript.extend_from_slice(&finished);
-            server_io
-                .write_all(&server_hs.seal(TLS_RECORD_HANDSHAKE, &flight).unwrap())
-                .await
-                .unwrap();
-
-            let record = read_record(&mut server_io).await.unwrap().unwrap();
-            let (typ, client_finished) = client_hs.open(&record.header, &record.payload).unwrap();
-            assert_eq!(typ, TLS_RECORD_HANDSHAKE);
-            assert_eq!(
-                client_finished[4..],
-                finished_verify_data(cipher.hash(), &hs.client_secret, &transcript)[..]
-            );
-
-            let mut app = ApplicationKeys::derive(cipher, &hs.master_secret, &transcript);
-            let record = read_record(&mut server_io).await.unwrap().unwrap();
-            let (typ, ping) = app.client.open(&record.header, &record.payload).unwrap();
-            assert_eq!(
-                (typ, ping.as_slice()),
-                (TLS_RECORD_APPLICATION_DATA, &b"ping"[..])
-            );
-            server_io
-                .write_all(
-                    &app.server
-                        .seal(TLS_RECORD_APPLICATION_DATA, b"pong")
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-        });
+        let server_task = tokio::spawn(mini_reality_server(
+            server_io,
+            reality_private,
+            short_id,
+            suite,
+            hybrid,
+            pick_hybrid,
+        ));
 
         let state = tokio::time::timeout(
             Duration::from_secs(10),
@@ -3745,25 +3738,5 @@ mod tests {
         );
 
         server_task.await.expect("server task must not panic");
-    }
-
-    #[test]
-    fn fingerprint_pair_and_fallback_switch() {
-        assert_eq!(
-            HelloProfile::resolve_pair(Some("chrome")),
-            (HelloProfile::ChromeFresh, Some(HelloProfile::XrayChrome))
-        );
-        assert_eq!(
-            HelloProfile::resolve_pair(None),
-            (HelloProfile::ChromeFresh, Some(HelloProfile::XrayChrome))
-        );
-        assert_eq!(
-            HelloProfile::resolve_pair(Some("firefox")),
-            (HelloProfile::FirefoxFresh, Some(HelloProfile::XrayFirefox))
-        );
-        assert_eq!(
-            HelloProfile::resolve_pair(Some("chrome120")),
-            (HelloProfile::Chrome, None)
-        );
     }
 }

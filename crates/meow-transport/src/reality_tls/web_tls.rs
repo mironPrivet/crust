@@ -37,19 +37,18 @@ impl From<std::io::Error> for WebTlsError {
     }
 }
 
-/// Native TLS layer with staged fallback: 0 = Fresh pack, 1 = Xray pack,
-/// 2 = BoringSSL (server not servable natively).
+/// Native TLS layer. `stage` 0 = native path, 2 = BoringSSL (server not
+/// servable natively).
 pub(crate) struct WebTlsLayer {
     server_name: String,
     alpn: Vec<String>,
     skip_verify: bool,
     additional_roots: Vec<Vec<u8>>,
     system_roots: bool,
-    fresh: HelloProfile,
-    xray: Option<HelloProfile>,
+    profile: HelloProfile,
     stage: AtomicU8,
     /// Set when the native path bailed out with `Incompatible`: the next
-    /// `fingerprint_fallback` call reports a retry without moving the pack.
+    /// `fingerprint_fallback` call reports a retry via BoringSSL.
     retry_pending: std::sync::atomic::AtomicBool,
     boring: crate::tls::boring_backend::LazyBoringInner,
 }
@@ -70,15 +69,14 @@ impl WebTlsLayer {
             return None;
         }
         let server_name = config.sni.clone()?;
-        let (fresh, xray) = HelloProfile::resolve_pair(Some(fp));
+        let profile = HelloProfile::resolve(Some(fp));
         Some(Self {
             server_name,
             alpn: config.alpn.clone(),
             skip_verify: config.skip_cert_verify,
             additional_roots: config.additional_roots.clone(),
             system_roots,
-            fresh,
-            xray,
+            profile,
             stage: AtomicU8::new(0),
             retry_pending: Default::default(),
             boring: crate::tls::boring_backend::LazyBoringInner::new(config.clone(), system_roots),
@@ -95,38 +93,22 @@ impl WebTlsLayer {
     }
 
     pub(crate) fn fingerprint_fallback(&self) -> bool {
-        if self.retry_pending.swap(false, Ordering::Relaxed) {
-            return true;
-        }
-        match self.stage.load(Ordering::Relaxed) {
-            0 if self.xray.is_some() => {
-                self.stage.store(1, Ordering::Relaxed);
-                true
-            }
-            2 => self.boring.fingerprint_fallback(),
-            _ => false,
-        }
+        self.retry_pending.swap(false, Ordering::Relaxed)
     }
 }
 
 #[async_trait::async_trait]
 impl crate::Transport for WebTlsLayer {
     async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
-        let stage = self.stage.load(Ordering::Relaxed);
-        if stage == 2 {
+        if self.stage.load(Ordering::Relaxed) == 2 {
             return self.boring.connect(inner).await;
         }
-        let profile = match (stage, self.xray) {
-            (1, Some(x)) => x,
-            _ => self.fresh,
-        };
-        let run = web_tls_handshake(inner, self, profile);
+        let run = web_tls_handshake(inner, self, self.profile);
         match tokio::time::timeout(REALITY_HANDSHAKE_TIMEOUT, run).await {
             Err(_) => Err(TransportError::Tls("TLS handshake timed out".into())),
             Ok(Ok(state)) => Ok(spawn_reality_stream(state)),
             Ok(Err(WebTlsError::Fatal(e))) => Err(e),
             Ok(Err(WebTlsError::Incompatible(why))) => {
-                tracing::debug!("native TLS path not usable ({why}); using BoringSSL");
                 self.stage.store(2, Ordering::Relaxed);
                 self.retry_pending.store(true, Ordering::Relaxed);
                 Err(TransportError::Tls(format!("server needs the BoringSSL path: {why}")))

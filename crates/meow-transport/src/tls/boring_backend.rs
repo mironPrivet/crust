@@ -82,8 +82,7 @@ const CHROME: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha512",
 };
 
-/// Firefox 120 / firefox120 alias.
-/// Reference: u_parrots.go lines ~1197, HelloFirefox_120.
+/// Firefox 161 (no 3DES / SHA-1 / RSA-kex GCM leftovers).
 const FIREFOX: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-RSA-AES128-GCM-SHA256:\
@@ -91,15 +90,10 @@ const FIREFOX: FingerprintParams = FingerprintParams {
                   ECDHE-RSA-CHACHA20-POLY1305:\
                   ECDHE-ECDSA-AES256-GCM-SHA384:\
                   ECDHE-RSA-AES256-GCM-SHA384:\
-                  ECDHE-ECDSA-AES256-SHA:\
-                  ECDHE-ECDSA-AES128-SHA:\
                   ECDHE-RSA-AES128-SHA:\
                   ECDHE-RSA-AES256-SHA:\
-                  AES128-GCM-SHA256:\
-                  AES256-GCM-SHA384:\
                   AES128-SHA:\
-                  AES256-SHA:\
-                  DES-CBC3-SHA",
+                  AES256-SHA",
     curves_list: "X25519:P-256:P-384:P-521",
     grease: false,
     permute_extensions: false,
@@ -114,8 +108,7 @@ const FIREFOX: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha512",
 };
 
-/// Safari 16 / safari16 alias.
-/// Reference: u_parrots.go lines ~1851, HelloSafari_16_0.
+/// Safari 27.2 / iOS 18.7 (no 3DES leftovers).
 const SAFARI: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES256-GCM-SHA384:\
                   ECDHE-ECDSA-AES128-GCM-SHA256:\
@@ -130,10 +123,7 @@ const SAFARI: FingerprintParams = FingerprintParams {
                   AES256-GCM-SHA384:\
                   AES128-GCM-SHA256:\
                   AES256-SHA:\
-                  AES128-SHA:\
-                  ECDHE-ECDSA-3DES-EDE-CBC-SHA:\
-                  ECDHE-RSA-3DES-EDE-CBC-SHA:\
-                  DES-CBC3-SHA",
+                  AES128-SHA",
     curves_list: "X25519:P-256:P-384",
     grease: false,
     permute_extensions: false,
@@ -264,64 +254,13 @@ fn resolve_fingerprint(fp: &str) -> Option<&'static FingerprintParams> {
     resolve_named_fingerprint(fp)
 }
 
-/// Fresh pack for plain TLS (2026 browsers): no 3DES / SHA-1 / RSA-kex GCM
-/// leftovers that current browsers dropped. Chromium keeps its list.
-const FIREFOX_FRESH: FingerprintParams = FingerprintParams {
-    cipher_list: "ECDHE-ECDSA-AES128-GCM-SHA256:\
-                  ECDHE-RSA-AES128-GCM-SHA256:\
-                  ECDHE-ECDSA-CHACHA20-POLY1305:\
-                  ECDHE-RSA-CHACHA20-POLY1305:\
-                  ECDHE-ECDSA-AES256-GCM-SHA384:\
-                  ECDHE-RSA-AES256-GCM-SHA384:\
-                  ECDHE-RSA-AES128-SHA:\
-                  ECDHE-RSA-AES256-SHA:\
-                  AES128-SHA:\
-                  AES256-SHA",
-    ..FIREFOX
-};
-const SAFARI_FRESH: FingerprintParams = FingerprintParams {
-    cipher_list: "ECDHE-ECDSA-AES256-GCM-SHA384:\
-                  ECDHE-ECDSA-AES128-GCM-SHA256:\
-                  ECDHE-ECDSA-CHACHA20-POLY1305:\
-                  ECDHE-RSA-AES256-GCM-SHA384:\
-                  ECDHE-RSA-AES128-GCM-SHA256:\
-                  ECDHE-RSA-CHACHA20-POLY1305:\
-                  ECDHE-ECDSA-AES256-SHA:\
-                  ECDHE-ECDSA-AES128-SHA:\
-                  ECDHE-RSA-AES256-SHA:\
-                  ECDHE-RSA-AES128-SHA:\
-                  AES256-GCM-SHA384:\
-                  AES128-GCM-SHA256:\
-                  AES256-SHA:\
-                  AES128-SHA",
-    ..SAFARI
-};
-
-/// The Fresh-pack name for `fp` and the Xray-pack name to fall back to
-/// (`None` for pinned legacy names such as `chrome120`).
-pub(crate) fn fresh_pair(fp: &str) -> Option<(&'static str, &'static str)> {
-    Some(match fp {
-        "chrome" => ("fresh:chrome", "chrome"),
-        "firefox" => ("fresh:firefox", "firefox"),
-        "safari" => ("fresh:safari", "safari"),
-        "ios" => ("fresh:ios", "ios"),
-        "edge" => ("fresh:edge", "edge"),
-        _ => return None,
-    })
-}
-
 fn resolve_named_fingerprint(fp: &str) -> Option<&'static FingerprintParams> {
     // `boring-<name>` pins the BoringSSL parrot (bypasses the native browser-hello path).
     let fp = fp.strip_prefix("boring-").unwrap_or(fp);
     match fp {
-        "fresh:chrome" => Some(&CHROME),
-        "fresh:edge" => Some(&EDGE),
-        "fresh:firefox" => Some(&FIREFOX_FRESH),
-        "fresh:safari" | "fresh:ios" => Some(&SAFARI_FRESH),
         "chrome" | "chrome120" => Some(&CHROME),
         "firefox" | "firefox120" => Some(&FIREFOX),
-        "safari" | "safari16" => Some(&SAFARI),
-        "ios" => Some(&IOS),
+        "safari" | "safari16" | "ios" => Some(&SAFARI),
         "android" => Some(&ANDROID),
         "edge" => Some(&EDGE),
         _ => None,
@@ -1203,9 +1142,6 @@ pub(crate) struct LazyBoringInner {
     /// having passed (e.g. BoringSSL out of memory); surfaced as
     /// `TransportError::Config` on every connect rather than panicking.
     inner: OnceLock<std::result::Result<BoringInner, String>>,
-    /// Xray-pack connector, built only after the server rejected the Fresh one.
-    fallback_inner: OnceLock<std::result::Result<BoringInner, String>>,
-    use_fallback: std::sync::atomic::AtomicBool,
 }
 
 impl LazyBoringInner {
@@ -1214,40 +1150,17 @@ impl LazyBoringInner {
             config,
             include_system_roots,
             inner: OnceLock::new(),
-            fallback_inner: OnceLock::new(),
-            use_fallback: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    fn pair(&self) -> Option<(&'static str, &'static str)> {
-        self.config.fingerprint.as_deref().and_then(fresh_pair)
-    }
-
-    /// Switch to the Xray pack; `true` only on the first switch.
-    pub(crate) fn fingerprint_fallback(&self) -> bool {
-        self.pair().is_some()
-            && !self
-                .use_fallback
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-    }
-
     fn get_or_init(&self) -> Result<&BoringInner> {
-        let fallback = self.use_fallback.load(std::sync::atomic::Ordering::Relaxed);
-        let (cell, name) = match (self.pair(), fallback) {
-            (Some((_, xray)), true) => (&self.fallback_inner, Some(xray)),
-            (Some((fresh, _)), false) => (&self.inner, Some(fresh)),
-            (None, _) => (&self.inner, None),
-        };
-        cell.get_or_init(|| {
-            let mut config = self.config.clone();
-            if let Some(name) = name {
-                config.fingerprint = Some(name.to_owned());
-            }
-            BoringInner::new_with_system_roots(&config, self.include_system_roots)
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(|e| TransportError::Config(format!("boring TLS init: {e}")))
+        self.inner
+            .get_or_init(|| {
+                BoringInner::new_with_system_roots(&self.config, self.include_system_roots)
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| TransportError::Config(format!("boring TLS init: {e}")))
     }
 
     pub(crate) async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
@@ -2656,33 +2569,6 @@ mod tests {
             us(ts[N * 99 / 100]),
             us(ts.iter().sum::<std::time::Duration>()) / N as u128
         );
-    }
-}
-
-#[cfg(test)]
-mod fingerprint_fallback_tests {
-    use super::*;
-
-    fn lazy(fp: &str) -> LazyBoringInner {
-        let mut cfg = TlsConfig::new("example.com");
-        cfg.fingerprint = Some(fp.into());
-        LazyBoringInner::new(cfg, false)
-    }
-
-    #[test]
-    fn fallback_switches_once_for_fresh_names() {
-        let l = lazy("chrome");
-        assert!(l.get_or_init().is_ok());
-        assert!(l.fingerprint_fallback());
-        assert!(!l.fingerprint_fallback());
-        assert!(l.get_or_init().is_ok());
-        assert!(l.fallback_inner.get().is_some());
-    }
-
-    #[test]
-    fn pinned_legacy_names_have_no_fallback() {
-        assert!(!lazy("chrome120").fingerprint_fallback());
-        assert!(!lazy("android").fingerprint_fallback());
     }
 }
 

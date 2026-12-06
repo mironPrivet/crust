@@ -223,10 +223,9 @@ pub trait Transport: Send + Sync {
     /// Wrap `inner` with this transport layer and return the upgraded stream.
     async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>>;
 
-    /// The server rejected this layer's ClientHello: switch it from the
-    /// Fresh fingerprint pack to the Xray pack until the core restarts.
-    /// `true` when the switch happened (a retry on a new connection is
-    /// worthwhile), `false` when there is nothing to fall back to.
+    /// `true` when the last TLS handshake requires a one-shot redial on a
+    /// fallback TLS backend (e.g. TLS 1.2-only server switching from the
+    /// native TLS 1.3 path to BoringSSL).
     fn fingerprint_fallback(&self) -> bool {
         false
     }

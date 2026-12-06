@@ -468,10 +468,8 @@ impl Transport for TlsLayer {
     fn fingerprint_fallback(&self) -> bool {
         match &self.backend {
             #[cfg(feature = "reality")]
-            TlsBackend::Reality(r) => r.fingerprint_fallback(),
-            #[cfg(feature = "reality")]
             TlsBackend::Native(n) => n.fingerprint_fallback(),
-            TlsBackend::Boring(lazy) => lazy.fingerprint_fallback(),
+            _ => false,
         }
     }
 

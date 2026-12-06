@@ -77,8 +77,8 @@ impl TransportChain {
             .map_err(crate::transport_to_proxy_err)
     }
 
-    /// Switch every layer that has one to its Xray fingerprint pack;
-    /// `true` if any layer switched.
+    /// Returns `true` if any layer requests a one-shot redial on a fallback
+    /// TLS backend (e.g. TLS 1.2-only server switching to BoringSSL).
     pub fn fingerprint_fallback(&self) -> bool {
         self.layers
             .iter()

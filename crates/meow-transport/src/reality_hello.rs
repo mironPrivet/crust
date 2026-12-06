@@ -72,8 +72,6 @@ enum Ext {
     SupportedVersions(&'static [u16]),
     /// `compress_certificate` advertising one algorithm.
     CompressCertificate(u16),
-    /// Chrome's ALPS (`application_settings`, 17513) for `h2`.
-    ApplicationSettings,
     /// ALPS with the codepoint Chrome ≥ 133 uses (0x44cd).
     ApplicationSettingsNew,
     /// `compress_certificate` advertising several algorithms in order.
@@ -105,186 +103,19 @@ struct Spec {
     shuffle: bool,
 }
 
-const CHROME_SIGALGS: &[u16] = &[
-    0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
-];
-
-/// Chrome's TLS 1.3 + TLS 1.2 suites (shared by Chrome 120 and Edge 85).
+/// Chrome's TLS 1.3 + TLS 1.2 suites.
 const CHROME_CIPHERS: &[u16] = &[
     GREASE, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014,
     0x009c, 0x009d, 0x002f, 0x0035,
 ];
 
-/// `HelloChrome_120`.
-const CHROME: Spec = Spec {
-    cipher_suites: CHROME_CIPHERS,
-    extensions: &[
-        Ext::Grease,
-        Ext::ServerName,
-        Ext::ExtendedMasterSecret,
-        Ext::RenegotiationInfo,
-        Ext::SupportedGroups(&[GREASE, GROUP_X25519, GROUP_P256, 0x0018]),
-        Ext::PointFormats,
-        Ext::SessionTicket,
-        Ext::Alpn,
-        Ext::StatusRequest,
-        Ext::SignatureAlgorithms(CHROME_SIGALGS),
-        Ext::Sct,
-        Ext::KeyShare {
-            grease: true,
-            p256: false,
-        },
-        Ext::PskModes,
-        Ext::SupportedVersions(&[GREASE, 0x0304, 0x0303]),
-        Ext::CompressCertificate(2), // brotli
-        Ext::ApplicationSettings,
-        Ext::GreaseEch {
-            aeads: &[HPKE_AEAD_AES_128_GCM],
-            payload_lens: &[144, 176, 208, 240],
-        },
-        Ext::Grease,
-        Ext::Padding,
-    ],
-    shuffle: true,
-};
-
-/// `HelloEdge_85` (Chrome 83 base: no shuffle, no ALPS / ECH GREASE).
-const EDGE: Spec = Spec {
-    cipher_suites: CHROME_CIPHERS,
-    extensions: &[
-        Ext::Grease,
-        Ext::ServerName,
-        Ext::ExtendedMasterSecret,
-        Ext::RenegotiationInfo,
-        Ext::SupportedGroups(&[GREASE, GROUP_X25519, GROUP_P256, 0x0018]),
-        Ext::PointFormats,
-        Ext::SessionTicket,
-        Ext::Alpn,
-        Ext::StatusRequest,
-        Ext::SignatureAlgorithms(CHROME_SIGALGS),
-        Ext::Sct,
-        Ext::KeyShare {
-            grease: true,
-            p256: false,
-        },
-        Ext::PskModes,
-        Ext::SupportedVersions(&[GREASE, 0x0304, 0x0303, 0x0302, 0x0301]),
-        Ext::CompressCertificate(2), // brotli
-        Ext::Grease,
-        Ext::Padding,
-    ],
-    shuffle: false,
-};
-
-/// `HelloFirefox_120`.
-const FIREFOX: Spec = Spec {
-    cipher_suites: &[
-        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
-        0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
-    ],
-    extensions: &[
-        Ext::ServerName,
-        Ext::ExtendedMasterSecret,
-        Ext::RenegotiationInfo,
-        Ext::SupportedGroups(&[GROUP_X25519, GROUP_P256, 0x0018, 0x0019, 0x0100, 0x0101]),
-        Ext::PointFormats,
-        Ext::SessionTicket,
-        Ext::Alpn,
-        Ext::StatusRequest,
-        Ext::DelegatedCredentials(&[0x0403, 0x0503, 0x0603, 0x0203]),
-        Ext::KeyShare {
-            grease: false,
-            p256: true,
-        },
-        Ext::SupportedVersions(&[0x0304, 0x0303]),
-        Ext::SignatureAlgorithms(&[
-            0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
-        ]),
-        Ext::PskModes,
-        Ext::RecordSizeLimit(0x4001),
-        Ext::GreaseEch {
-            aeads: &[HPKE_AEAD_AES_128_GCM, HPKE_AEAD_CHACHA20_POLY1305],
-            payload_lens: &[239],
-        },
-    ],
-    shuffle: false,
-};
-
-/// Apple's signature algorithms (the duplicated `0x0805` is in the real
-/// hello and in uTLS's table).
-const APPLE_SIGALGS: &[u16] = &[
-    0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
-];
-
 const APPLE_GROUPS: &[u16] = &[GREASE, GROUP_X25519, GROUP_P256, 0x0018, 0x0019];
 
-const APPLE_VERSIONS: &[u16] = &[GREASE, 0x0304, 0x0303, 0x0302, 0x0301];
-
-/// `HelloSafari_16_0`.
-const SAFARI: Spec = Spec {
-    cipher_suites: &[
-        GREASE, 0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a,
-        0xc009, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
-    ],
-    extensions: &[
-        Ext::Grease,
-        Ext::ServerName,
-        Ext::ExtendedMasterSecret,
-        Ext::RenegotiationInfo,
-        Ext::SupportedGroups(APPLE_GROUPS),
-        Ext::PointFormats,
-        Ext::Alpn,
-        Ext::StatusRequest,
-        Ext::SignatureAlgorithms(APPLE_SIGALGS),
-        Ext::Sct,
-        Ext::KeyShare {
-            grease: true,
-            p256: false,
-        },
-        Ext::PskModes,
-        Ext::SupportedVersions(APPLE_VERSIONS),
-        Ext::CompressCertificate(1), // zlib
-        Ext::Grease,
-        Ext::Padding,
-    ],
-    shuffle: false,
-};
-
-/// `HelloIOS_14`.
-const IOS: Spec = Spec {
-    cipher_suites: &[
-        GREASE, 0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc024,
-        0xc023, 0xc00a, 0xc009, 0xc028, 0xc027, 0xc014, 0xc013, 0x009d, 0x009c, 0x003d, 0x003c,
-        0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
-    ],
-    extensions: &[
-        Ext::Grease,
-        Ext::ServerName,
-        Ext::ExtendedMasterSecret,
-        Ext::RenegotiationInfo,
-        Ext::SupportedGroups(APPLE_GROUPS),
-        Ext::PointFormats,
-        Ext::Alpn,
-        Ext::StatusRequest,
-        Ext::SignatureAlgorithms(APPLE_SIGALGS),
-        Ext::Sct,
-        Ext::KeyShare {
-            grease: true,
-            p256: false,
-        },
-        Ext::PskModes,
-        Ext::SupportedVersions(APPLE_VERSIONS),
-        Ext::Grease,
-        Ext::Padding,
-    ],
-    shuffle: false,
-};
-
-/// Chrome ≥ 133 signature algorithms with the ML-DSA entries.
-const CHROME_NEW_SIGALGS: &[u16] = &[
+/// Chrome / Edge signature algorithms with ML-DSA entries.
+const EDGE_SIGALGS: &[u16] = &[
     0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
 ];
-const CHROME_FRESH_SIGALGS: &[u16] = &[
+const CHROME_SIGALGS: &[u16] = &[
     GREASE, 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
 ];
 const CHROMIUM_GROUPS: &[u16] = &[GREASE, GROUP_X25519, GROUP_P256, 0x0018];
@@ -325,21 +156,18 @@ macro_rules! chromium_spec {
     };
 }
 
-/// Fresh pack — live Chrome 156 (GREASE sig_alg, ML-DSA, ALPS 0x44cd,
-/// GREASE ECH 176 B, permuted extensions).
-const CHROME_FRESH: Spec = chromium_spec!(CHROME_FRESH_SIGALGS, &[176]);
-/// Fresh pack — live Chromium/Edge 156 (as Chrome, no GREASE sig_alg).
-const EDGE_FRESH: Spec = chromium_spec!(CHROME_NEW_SIGALGS, &[176]);
-/// Xray pack — utls `HelloChrome_Auto` (Chrome 133 shape).
-const XRAY_CHROME: Spec = chromium_spec!(CHROME_NEW_SIGALGS, &[144, 176, 208, 240]);
+/// Live Chrome 156 (GREASE sig_alg, ML-DSA, ALPS 0x44cd, GREASE ECH 176 B, permuted extensions).
+const CHROME: Spec = chromium_spec!(CHROME_SIGALGS, &[176]);
+/// Live Chromium/Edge 156 (as Chrome, no GREASE sig_alg).
+const EDGE: Spec = chromium_spec!(EDGE_SIGALGS, &[176]);
 
 const FIREFOX_SIGALGS: &[u16] = &[
     0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
 ];
 
-/// Fresh pack — live Firefox 161 (15 suites, session_ticket, 3 key shares,
-/// delegated credentials, record size limit, GREASE ECH 240 B).
-const FIREFOX_FRESH: Spec = Spec {
+/// Live Firefox 161 (15 suites, session_ticket, 3 key shares, delegated credentials,
+/// record size limit, GREASE ECH 240 B).
+const FIREFOX: Spec = Spec {
     cipher_suites: &[
         0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
         0xc013, 0xc014, 0x002f, 0x0035,
@@ -372,42 +200,8 @@ const FIREFOX_FRESH: Spec = Spec {
     shuffle: false,
 };
 
-/// Xray pack — utls Firefox 148 (9 suites, no session_ticket).
-const XRAY_FIREFOX: Spec = Spec {
-    cipher_suites: &[
-        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030,
-    ],
-    extensions: &[
-        Ext::ServerName,
-        Ext::ExtendedMasterSecret,
-        Ext::RenegotiationInfo,
-        Ext::SupportedGroups(&[GROUP_X25519, GROUP_P256, 0x0018, 0x0019, 0x0100, 0x0101]),
-        Ext::PointFormats,
-        Ext::Alpn,
-        Ext::StatusRequest,
-        Ext::DelegatedCredentials(&[0x0403, 0x0503, 0x0603, 0x0203]),
-        Ext::Sct,
-        Ext::KeyShare {
-            grease: false,
-            p256: true,
-        },
-        Ext::SupportedVersions(&[0x0304, 0x0303]),
-        Ext::SignatureAlgorithms(&[
-            0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
-        ]),
-        Ext::PskModes,
-        Ext::RecordSizeLimit(0x4001),
-        Ext::CompressCertificates(&[1, 2, 3]),
-        Ext::GreaseEch {
-            aeads: &[HPKE_AEAD_AES_128_GCM, HPKE_AEAD_CHACHA20_POLY1305],
-            payload_lens: &[239],
-        },
-    ],
-    shuffle: false,
-};
-
-/// Fresh pack — live iOS 18.7 / Safari 27.2 (Apple suite order, zlib).
-const SAFARI_FRESH: Spec = Spec {
+/// Live iOS 18.7 / Safari 27.2 (Apple suite order, zlib).
+const SAFARI: Spec = Spec {
     cipher_suites: &[
         GREASE, 0x1302, 0x1303, 0x1301, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a,
         0xc009, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
@@ -438,45 +232,30 @@ const SAFARI_FRESH: Spec = Spec {
     shuffle: false,
 };
 
-/// The browser a REALITY ClientHello imitates.
+/// The browser a REALITY / native TLS ClientHello imitates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelloProfile {
     Chrome,
     Firefox,
     Safari,
-    Ios,
     Edge,
-    /// Fresh pack (live 2026 captures).
-    ChromeFresh,
-    FirefoxFresh,
-    SafariFresh,
-    EdgeFresh,
-    /// Xray pack (what current Xray servers accept).
-    XrayChrome,
-    XrayFirefox,
 }
 
 impl HelloProfile {
     /// Resolve a `client-fingerprint` value.
-    ///
-    /// `random` picks once, with the same weights as the BoringSSL backend
-    /// (chrome 6 / safari 3 / ios 2 / firefox 1).  A REALITY hello that is
-    /// not browser-shaped defeats the transport, so every other value —
-    /// unset, `none`, a profile this build has no table for, or one that
-    /// cannot speak TLS 1.3 (`android` is OkHttp's TLS 1.2 hello) — falls
-    /// back to `chrome`, with a warning when a named profile was requested.
     pub(crate) fn resolve(fingerprint: Option<&str>) -> Self {
         match fingerprint {
-            Some("chrome" | "chrome120") | None => Self::Chrome,
+            None | Some("chrome" | "chrome120" | "android" | "360" | "qq" | "xrust") => {
+                Self::Chrome
+            }
             Some("firefox" | "firefox120") => Self::Firefox,
-            Some("safari" | "safari16") => Self::Safari,
-            Some("ios") => Self::Ios,
+            Some("safari" | "safari16" | "ios") => Self::Safari,
             Some("edge") => Self::Edge,
-            Some("random") => match rand::random::<u8>() % 12 {
-                0..=5 => Self::Chrome,
-                6..=8 => Self::Safari,
-                9..=10 => Self::Ios,
-                _ => Self::Firefox,
+            Some("random") => match rand::random::<u8>() % 4 {
+                0 => Self::Chrome,
+                1 => Self::Firefox,
+                2 => Self::Safari,
+                _ => Self::Edge,
             },
             Some(other) => {
                 tracing::warn!(
@@ -488,53 +267,12 @@ impl HelloProfile {
         }
     }
 
-    /// Resolve `client-fingerprint` into the profile tried first (Fresh
-    /// pack) and the Xray-pack profile to fall back to when the server
-    /// rejects it. Explicit legacy names (`chrome120`, `safari16`, …) are
-    /// pinned and have no fallback.
-    pub(crate) fn resolve_pair(fingerprint: Option<&str>) -> (Self, Option<Self>) {
-        let fresh = |p: Self, f: Self| (p, Some(f));
-        match fingerprint {
-            Some("chrome120" | "firefox120" | "safari16") => (Self::resolve(fingerprint), None),
-            Some("firefox" | "firefox_fresh") => fresh(Self::FirefoxFresh, Self::XrayFirefox),
-            Some("safari" | "ios" | "safari_fresh") => fresh(Self::SafariFresh, Self::Safari),
-            Some("edge" | "edge_fresh") => fresh(Self::EdgeFresh, Self::Edge),
-            Some("random") => match rand::random::<u8>() % 4 {
-                0 => fresh(Self::ChromeFresh, Self::XrayChrome),
-                1 => fresh(Self::FirefoxFresh, Self::XrayFirefox),
-                2 => fresh(Self::SafariFresh, Self::Safari),
-                _ => fresh(Self::EdgeFresh, Self::Edge),
-            },
-            // chrome / android / 360 / qq / fresh / xrust / unset / unknown.
-            Some(other)
-                if !matches!(
-                    other,
-                    "chrome" | "android" | "360" | "qq" | "fresh" | "xrust" | "chrome_fresh"
-                ) =>
-            {
-                tracing::warn!(
-                    "client-fingerprint=\"{other}\" has no TLS 1.3 profile for Reality TLS; \
-                     using \"chrome\""
-                );
-                fresh(Self::ChromeFresh, Self::XrayChrome)
-            }
-            _ => fresh(Self::ChromeFresh, Self::XrayChrome),
-        }
-    }
-
     fn spec(self) -> &'static Spec {
         match self {
             Self::Chrome => &CHROME,
             Self::Firefox => &FIREFOX,
             Self::Safari => &SAFARI,
-            Self::Ios => &IOS,
             Self::Edge => &EDGE,
-            Self::ChromeFresh => &CHROME_FRESH,
-            Self::FirefoxFresh => &FIREFOX_FRESH,
-            Self::SafariFresh => &SAFARI_FRESH,
-            Self::EdgeFresh => &EDGE_FRESH,
-            Self::XrayChrome => &XRAY_CHROME,
-            Self::XrayFirefox => &XRAY_FIREFOX,
         }
     }
 }
@@ -823,7 +561,6 @@ pub(crate) fn build_client_hello(
                 let alg = alg.to_be_bytes();
                 (27, vec![2, alg[0], alg[1]])
             }
-            Ext::ApplicationSettings => (17513, vec![0, 3, 2, b'h', b'2']),
             Ext::ApplicationSettingsNew => (0x44cd, vec![0, 3, 2, b'h', b'2']),
             Ext::CompressCertificates(algs) => {
                 let mut data = vec![(algs.len() * 2) as u8];
@@ -986,7 +723,7 @@ mod tests {
     /// the wire order must be the uTLS table's order.
     #[test]
     fn fixed_profiles_emit_reference_extension_order() {
-        let cases: [(HelloProfile, &[u16]); 4] = [
+        let cases: [(HelloProfile, &[u16]); 2] = [
             (
                 HelloProfile::Firefox,
                 &[
@@ -999,11 +736,13 @@ mod tests {
                     16,
                     5,
                     34,
+                    18,
                     EXT_KEY_SHARE,
                     43,
                     13,
                     45,
                     28,
+                    27,
                     0xfe0d,
                 ],
             ),
@@ -1016,48 +755,6 @@ mod tests {
                     0xff01,
                     10,
                     11,
-                    16,
-                    5,
-                    13,
-                    18,
-                    EXT_KEY_SHARE,
-                    45,
-                    43,
-                    27,
-                    GREASE,
-                    21,
-                ],
-            ),
-            (
-                HelloProfile::Ios,
-                &[
-                    GREASE,
-                    0,
-                    23,
-                    0xff01,
-                    10,
-                    11,
-                    16,
-                    5,
-                    13,
-                    18,
-                    EXT_KEY_SHARE,
-                    45,
-                    43,
-                    GREASE,
-                    21,
-                ],
-            ),
-            (
-                HelloProfile::Edge,
-                &[
-                    GREASE,
-                    0,
-                    23,
-                    0xff01,
-                    10,
-                    11,
-                    35,
                     16,
                     5,
                     13,
@@ -1132,7 +829,7 @@ mod tests {
             45,
             43,
             27,
-            17513,
+            0x44cd,
             0xfe0d,
             GREASE,
         ];
@@ -1160,17 +857,17 @@ mod tests {
     /// rule pads it, so a Chrome hello is never shorter.
     #[test]
     fn padding_rounds_short_hellos_up_to_512_bytes() {
-        for profile in [HelloProfile::Safari, HelloProfile::Ios, HelloProfile::Edge] {
-            let hello = build(profile, &[]);
-            assert_eq!(hello.len(), 512, "{profile:?}");
-            let parsed = parse(&hello);
-            assert!(ext(&parsed, EXT_PADDING).iter().all(|b| *b == 0));
-        }
-        for _ in 0..64 {
-            let chrome = build(HelloProfile::Chrome, &[]);
-            assert!(chrome.len() >= 512);
-            let padded = ext_ids(&parse(&chrome)).contains(&EXT_PADDING);
-            assert_eq!(padded, chrome.len() == 512);
+        let hello = build(HelloProfile::Safari, &[]);
+        assert_eq!(hello.len(), 512);
+        let parsed = parse(&hello);
+        assert!(ext(&parsed, EXT_PADDING).iter().all(|b| *b == 0));
+        for profile in [HelloProfile::Chrome, HelloProfile::Edge] {
+            for _ in 0..16 {
+                let h = build(profile, &[]);
+                assert!(h.len() >= 512, "{profile:?}");
+                let padded = ext_ids(&parse(&h)).contains(&EXT_PADDING);
+                assert_eq!(padded, h.len() == 512);
+            }
         }
     }
 
@@ -1254,11 +951,11 @@ mod tests {
             );
             assert_eq!(u16_at(ech, 6), 32);
             let payload_len = u16_at(ech, 40);
-            assert!([144, 176, 208, 240].contains(&payload_len));
+            assert_eq!(payload_len, 176);
             assert_eq!(ech.len(), 42 + usize::from(payload_len));
         }
         let parsed = parse(&build(HelloProfile::Firefox, &[]));
-        assert_eq!(u16_at(ext(&parsed, 0xfe0d), 40), 239);
+        assert_eq!(u16_at(ext(&parsed, 0xfe0d), 40), 240);
     }
 
     #[test]
@@ -1270,9 +967,8 @@ mod tests {
             HelloProfile::Firefox
         );
         assert_eq!(HelloProfile::resolve(Some("safari")), HelloProfile::Safari);
-        assert_eq!(HelloProfile::resolve(Some("ios")), HelloProfile::Ios);
+        assert_eq!(HelloProfile::resolve(Some("ios")), HelloProfile::Safari);
         assert_eq!(HelloProfile::resolve(Some("edge")), HelloProfile::Edge);
-        // OkHttp's hello is TLS 1.2-only; REALITY needs TLS 1.3.
         assert_eq!(HelloProfile::resolve(Some("android")), HelloProfile::Chrome);
         assert_eq!(HelloProfile::resolve(Some("qq")), HelloProfile::Chrome);
     }

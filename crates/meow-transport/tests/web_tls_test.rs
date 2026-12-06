@@ -9,7 +9,7 @@ use meow_transport::{
     tls::{TlsConfig, TlsLayer},
     Transport,
 };
-use support::loopback::{gen_cert, install_crypto_provider, spawn_tls_server, ServerOptions};
+use support::loopback::{gen_cert, install_crypto_provider};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -107,18 +107,6 @@ async fn every_browser_profile_verifies_and_echoes() {
         echo(&layer, addr)
             .await
             .unwrap_or_else(|e| panic!("{fp}: {e}"));
-    }
-}
-
-#[tokio::test]
-async fn xray_pack_after_fallback_also_works() {
-    for fp in ["chrome", "firefox", "safari", "edge"] {
-        let (addr, root) = server().await;
-        let layer = TlsLayer::new(&cfg(fp, Some(root), false)).unwrap();
-        assert!(layer.fingerprint_fallback(), "{fp}: no fallback pack");
-        echo(&layer, addr)
-            .await
-            .unwrap_or_else(|e| panic!("{fp} (xray pack): {e}"));
     }
 }
 
