@@ -2121,6 +2121,14 @@ impl ProxyAdapter for ShadowsocksAdapter {
             _ => None,
         }
     }
+
+    fn client_fingerprint_mlkem(&self) -> Option<bool> {
+        match &self.core.plugin {
+            #[cfg(feature = "shadow-tls")]
+            PluginKind::ShadowTls(_, tls) => tls.mlkem_enabled(),
+            _ => None,
+        }
+    }
 }
 
 // ─── Tokio UDP datagram adapter ─────────────────────────────────────────────

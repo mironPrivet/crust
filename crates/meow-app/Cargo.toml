@@ -45,19 +45,7 @@ ss = ["meow-config/ss", "meow-proxy/ss"]
 vless = ["meow-config/vless", "meow-proxy/vless"]
 vless-vision = ["vless", "meow-config/vless-vision", "meow-proxy/vless-vision"]
 vless-encryption = ["vless", "meow-config/vless-encryption", "meow-proxy/vless-encryption"]
-snell = ["meow-config/snell", "meow-proxy/snell"]
-# AnyTLS outbound (issue #377 item 1) — in the `full` bundle so release
-# binaries carry it; excluded from `minimal` (ADR-0007 binary-size caps).
-anytls = ["meow-config/anytls", "meow-proxy/anytls"]
 hysteria2 = ["meow-config/hysteria2", "meow-proxy/hysteria2"]
-# TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
-trusttunnel = ["meow-config/trusttunnel", "meow-proxy/trusttunnel"]
-# `quic: true` for that outbound; see meow-proxy's `trusttunnel-h3`.
-trusttunnel-h3 = [
-    "trusttunnel",
-    "meow-config/trusttunnel-h3",
-    "meow-proxy/trusttunnel-h3",
-]
 ech-tls-tunnel = [
     "ss",
     "meow-config/ech-tls-tunnel",
@@ -68,21 +56,7 @@ mux = ["meow-config/mux", "meow-proxy/mux"]
 # Public-suffix-list eTLD+1 keys for load-balance `consistent-hashing`
 # (~500 KB); `minimal` keys on the last two labels instead (ADR-0007).
 public-suffix = ["meow-proxy/public-suffix"]
-# In-process kcptun SS-plugin client (issue #533) — in `full`; excluded
-# from `minimal` alongside `mux` (ADR-0007 binary-size caps).
-kcptun = ["meow-config/kcptun", "meow-proxy/kcptun"]
-# Built-in SIP003 plugin transports on the `ss` outbound — each implies
-# `ss`; in `full`/`default`. `minimal` carries `ss-obfs` only (the
-# dominant SIP003 transport); the rest stay out (ADR-0007 size caps).
 ss-obfs = ["ss", "meow-config/ss-obfs", "meow-proxy/ss-obfs"]
-ss-v2ray-plugin = ["ss", "meow-config/ss-v2ray-plugin", "meow-proxy/ss-v2ray-plugin"]
-shadow-tls = ["ss", "meow-config/shadow-tls", "meow-proxy/shadow-tls"]
-restls = ["ss", "meow-config/restls", "meow-proxy/restls"]
-jls = ["ss", "meow-config/jls", "meow-proxy/jls"]
-gost-plugin = ["ss", "meow-config/gost-plugin", "meow-proxy/gost-plugin"]
-# WireGuard userspace outbound (issue #899 Phase-1) — vendored ring-free
-# boringtun over smoltcp; in `full` so release binaries carry it,
-# excluded from `minimal` (ADR-0007 binary-size caps).
 wireguard = ["meow-config/wireguard", "meow-proxy/wireguard"]
 
 # DNS
@@ -121,17 +95,7 @@ api-tls = ["meow-api/api-tls"]
 # Not in `minimal`: it would take half the room left under that bundle's
 # 8 MiB aarch64 cap (ADR-0007).
 listener-shadowsocks = ["meow-listener/listener-shadowsocks"]
-# WireGuard *inbound* (`listeners: - type: wireguard`): meow is the WG
-# responder over one UDP socket with a static peer table — semantically
-# a TUN inbound carried over WireGuard. Pulls the whole WG feature set
-# (the `wireguard` feature below carries the config-side self-key check
-# and the outbound adapter with it — the inbound needs the same vendored
-# noise crate either way).
 listener-wireguard = ["meow-listener/listener-wireguard", "wireguard"]
-# AnyTLS server inbound (`listeners: - type: anytls`): BoringSSL TLS
-# termination, multi-user auth, v1/v2 session routing through the tunnel
-# (TCP + UoT v2 UDP). In `full`; `minimal` leaves it out (ADR-0007).
-listener-anytls = ["meow-listener/listener-anytls"]
 # VLESS server inbound (`listeners: - type: vless`) with XTLS Vision:
 # standard TLS 1.3 or REALITY outer termination, UUID auth and TCP tunnel
 # routing. In `full`; `minimal` leaves it out (ADR-0007).
@@ -140,7 +104,7 @@ listener-vless = ["meow-listener/listener-vless"]
 # Convenience bundles
 minimal = ["ss", "ss-obfs", "dns-server", "listener-mixed"]
 full = [
-    # crust protocol set = our xrust: VLESS (REALITY/Vision/TLS/WS/XHTTP/gRPC, mux+XUDP),
+    # crust protocol set = our xrust: VLESS (REALITY/Vision/TLS/WS/HTTPUpgrade/XHTTP/gRPC, mux+XUDP),
     # Shadowsocks, Hysteria2, WireGuard, plus direct/reject/http/socks5. No third-party protocols.
     "ss", "vless", "vless-vision", "hysteria2", "mux", "wireguard",
     "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",

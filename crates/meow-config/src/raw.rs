@@ -988,6 +988,10 @@ pub struct RawConfig {
     /// Explicit `type: direct` proxy blocks are NOT covered by this
     /// global; they accept their own per-proxy `connect-timeout` field.
     pub tcp_connect_timeout: Option<u64>,
+    /// Optional Xray freedom-style TLS/TCP fragmentation for the built-in
+    /// `DIRECT` outbound (`tls-fragment` / `fragment`).
+    #[serde(default, alias = "fragment")]
+    pub tls_fragment: Option<serde_json::Value>,
     /// mihomo's `tcp-concurrent` — the live dial-candidate policy.
     /// `true` (or unset, the meow-rs default — upstream defaults `false`)
     /// keeps the candidate race; explicit `false` dials the filtered,
@@ -1026,6 +1030,9 @@ pub struct RawConfig {
     /// Named listener array. Each entry defines an explicitly-named proxy
     /// listener instance. Merged with the shorthand port fields at parse time.
     pub listeners: Option<Vec<RawListener>>,
+    /// Static TCP/UDP port-forwarding tunnels (`tunnels:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnels: Option<Vec<RawTunnelEntry>>,
     pub authentication: Option<Vec<String>>,
     pub skip_auth_prefixes: Option<Vec<String>>,
     /// mihomo's top-level `lan-allowed-ips`: CIDRs the mixed/HTTP/SOCKS
@@ -1200,6 +1207,37 @@ pub struct RawNtp {
     /// `write-to-system` — parsed for compatibility and always ignored
     /// (with a warning when true): meow never invokes a clock syscall.
     pub write_to_system: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, UnknownYamlValue>,
+}
+
+/// One entry in the top-level `tunnels:` list: either the compact CSV string
+/// form (`network,address,target[,proxy]`) or the structured mapping form.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum RawTunnelEntry {
+    String(String),
+    Map(RawTunnelMap),
+}
+
+/// Network field on a structured `tunnels:` entry: a single string
+/// (`"tcp"`, `"udp"`, `"tcp/udp"`) or a list (`["tcp", "udp"]`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum RawTunnelNetwork {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// Structured mapping entry in `tunnels:`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub struct RawTunnelMap {
+    pub network: RawTunnelNetwork,
+    pub address: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,
 }

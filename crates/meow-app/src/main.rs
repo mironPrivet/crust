@@ -2453,6 +2453,56 @@ async fn run(
         }
     }
 
+    // Start `tunnels:` static TCP/UDP port-forwarding listeners.
+    for (idx, tf) in config.tunnels.iter().enumerate() {
+        let name = format!("tunnel-{idx}");
+        let spec = meow_listener::TunnelForwardListener {
+            tcp: tf.tcp,
+            udp: tf.udp,
+            address: tf.address,
+            target_host: tf.target_host.clone(),
+            target_ip: tf.target_ip,
+            target_port: tf.target_port,
+            proxy: tf.proxy.clone(),
+            name: name.clone(),
+        };
+        if tf.tcp {
+            match tokio::net::TcpListener::bind(tf.address).await {
+                Ok(listener) => {
+                    info!(
+                        "Tunnel TCP listener '{}' on {} -> {}:{} (proxy={:?})",
+                        name, tf.address, tf.target_host, tf.target_port, tf.proxy
+                    );
+                    let t = tunnel.clone();
+                    let s = spec.clone();
+                    tokio::spawn(async move {
+                        s.run_tcp(listener, t).await;
+                    });
+                }
+                Err(e) => {
+                    error!("tunnel '{}' TCP bind {} failed: {e}", name, tf.address);
+                }
+            }
+        }
+        if tf.udp {
+            match tokio::net::UdpSocket::bind(tf.address).await {
+                Ok(socket) => {
+                    info!(
+                        "Tunnel UDP listener '{}' on {} -> {}:{} (proxy={:?})",
+                        name, tf.address, tf.target_host, tf.target_port, tf.proxy
+                    );
+                    let t = tunnel.clone();
+                    tokio::spawn(async move {
+                        spec.run_udp(socket, t).await;
+                    });
+                }
+                Err(e) => {
+                    error!("tunnel '{}' UDP bind {} failed: {e}", name, tf.address);
+                }
+            }
+        }
+    }
+
     // Start REST API if configured. Runs after the listener bind phase so the
     // `GET /listeners` snapshot reports OS-assigned ports for `port: 0`
     // (ephemeral) listeners rather than the configured `0`.

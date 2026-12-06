@@ -561,39 +561,6 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         1,
         "the external-controller-tls listener's dual-stack [::] bind",
     ),
-    // Vendored anytls: its own protect helper and its server side.
-    (
-        "crates/meow-anytls/src/util/socket_protect.rs",
-        "Socket::new(",
-        2,
-        "anytls protect helper (Android); session dials go through meow's \
-         DialBridge (meow-proxy anytls_adapter.rs install_anytls_bridges)",
-    ),
-    (
-        "crates/meow-anytls/src/util/socket_protect.rs",
-        "TcpStream::connect(",
-        1,
-        "fallback only when no TcpDialer is installed; meow installs \
-         DialBridge -> meow_common::connect_tcp_host before any dial",
-    ),
-    (
-        "crates/meow-anytls/src/util/socket_protect.rs",
-        "UdpSocket::bind(",
-        1,
-        "only reached via UdpClient::create_udp_proxy, which meow never calls",
-    ),
-    (
-        "crates/meow-anytls/src/server/handler.rs",
-        "TcpStream::connect(",
-        1,
-        "anytls server side; meow only runs it in tests",
-    ),
-    (
-        "crates/meow-anytls/src/server/udp_proxy.rs",
-        "UdpSocket::bind(",
-        1,
-        "anytls server side; meow only runs it in tests",
-    ),
     // Not outbound: inbound listeners and client-facing reply sockets.
     (
         "crates/meow-dns/src/client.rs",
@@ -664,6 +631,12 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         "libc::socket(",
         1,
         "AF_PACKET ARP frame on an explicit interface; not IP-routed",
+    ),
+    (
+        "crates/meow-app/src/main.rs",
+        "UdpSocket::bind(",
+        1,
+        "inbound `tunnels:` UDP port-forwarding listener socket; never dials",
     ),
     (
         "crates/meow-proxy/src/wireguard/pump.rs",

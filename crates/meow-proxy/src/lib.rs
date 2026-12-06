@@ -4,16 +4,9 @@
 //! WireGuard, HTTP, SOCKS5, Direct, and Reject, plus Selector, URLTest,
 //! Fallback, LoadBalance, and Relay groups.
 
-/// BoringSSL record-layer AEAD shared by Snell, VMess and VLESS encryption.
-#[cfg(any(feature = "snell", feature = "vless-encryption"))]
+/// BoringSSL record-layer AEAD for VLESS encryption.
+#[cfg(feature = "vless-encryption")]
 mod aead;
-#[cfg(any(
-    feature = "gost-plugin",
-    feature = "shadow-tls",
-    feature = "restls",
-    feature = "anytls"
-))]
-mod certificate_pin;
 pub mod dialer;
 pub mod direct;
 pub mod dns_adapter;
@@ -31,56 +24,16 @@ pub mod stream_conn;
 #[cfg(feature = "vless-encryption")]
 pub(crate) mod tasked_duplex;
 pub mod transport_chain;
-#[cfg(feature = "trusttunnel")]
-pub mod trusttunnel;
 pub mod unavailable;
 
 #[cfg(feature = "ech-tls-tunnel")]
 pub mod ech_tls_tunnel;
-#[cfg(feature = "gost-plugin")]
-pub mod gost_plugin;
-#[cfg(feature = "jls")]
-pub mod jls_plugin;
-#[cfg(feature = "kcptun")]
-pub mod kcptun_plugin;
-// The shared SIP003 opts helpers are consumed only by the built-in plugin
-// transports — each an opt-in feature on top of `ss`.
-#[cfg(any(
-    feature = "ss-v2ray-plugin",
-    feature = "gost-plugin",
-    feature = "shadow-tls",
-    feature = "restls",
-    feature = "jls",
-    feature = "kcptun",
-    feature = "ech-tls-tunnel"
-))]
+#[cfg(feature = "ech-tls-tunnel")]
 mod plugin_util;
-#[cfg(feature = "restls")]
-pub mod restls_plugin;
-#[cfg(feature = "shadow-tls")]
-pub mod shadow_tls_plugin;
 #[cfg(feature = "ss")]
 pub mod shadowsocks_adapter;
 #[cfg(feature = "ss")]
 pub mod shadowsocks_fast;
-#[cfg(feature = "ss-v2ray-plugin")]
-pub mod v2ray_plugin;
-
-/// `uot.AddrParser` per-packet address headers — shared by the anytls and
-/// kcptun UDP-over-TCP relays.
-#[cfg(any(feature = "anytls", feature = "kcptun"))]
-mod uot;
-
-
-#[cfg(feature = "snell")]
-pub mod snell;
-#[cfg(feature = "snell")]
-pub use snell::{SnellAdapter, SnellObfs, SnellV6Mode, SnellVersion};
-
-#[cfg(feature = "anytls")]
-pub mod anytls_adapter;
-#[cfg(feature = "anytls")]
-pub use anytls_adapter::{AnytlsAdapter, AnytlsTlsOptions};
 
 #[cfg(feature = "hysteria2")]
 mod hysteria2;
@@ -92,8 +45,7 @@ pub use hysteria2::ReceiveWindows as Hy2ReceiveWindows;
 pub use hysteria2::{DEFAULT_QUIC_CONNECTIONS, MAX_QUIC_CONNECTIONS};
 #[cfg(feature = "hysteria2")]
 pub use hysteria2_adapter::{Hy2Adapter, Hy2HopInterval, Hy2Obfs, Hy2Options};
-/// WireGuard outbound (`type: wireguard`), userspace boringtun + smoltcp —
-/// opt-in feature `wireguard` (issue #899 Phase-1).
+/// WireGuard outbound (`type: wireguard`), userspace boringtun + smoltcp.
 #[cfg(feature = "wireguard")]
 pub mod wireguard;
 #[cfg(feature = "wireguard")]
@@ -103,6 +55,8 @@ pub use wireguard::{WireGuardAdapter, WireGuardConfig};
 pub(crate) mod vless;
 #[cfg(feature = "vless")]
 pub mod vless_adapter;
+#[cfg(all(feature = "vless", feature = "hysteria2"))]
+pub mod xhttp_h3;
 
 
 pub use direct::DirectAdapter;
@@ -125,7 +79,9 @@ pub use transport_chain::TransportChain;
 pub use unavailable::{UnavailableAdapter, UnavailableCause};
 
 #[cfg(feature = "vless")]
-pub use vless_adapter::{VlessAdapter, VlessFlow};
+pub use vless_adapter::{VlessAdapter, VlessFlow, XhttpH2DownloadOpener};
+#[cfg(all(feature = "vless", feature = "hysteria2"))]
+pub use xhttp_h3::XhttpH3Endpoint;
 
 #[cfg(feature = "vless")]
 pub use vless::encryption_format::validate_client_encryption_format as validate_vless_client_encryption_format;
@@ -149,23 +105,13 @@ pub use vless::encryption::{parse_client_encryption, ClientInstance as VlessEncr
 /// leaves the peer parsing garbage, so either way the only safe recovery
 /// is to fail fast and let the tunnel tear the session down and re-dial
 /// (issue #514).
-#[cfg(any(
-    feature = "vless",
-    feature = "anytls",
-    feature = "kcptun",
-    feature = "snell",
-))]
+#[cfg(feature = "vless")]
 pub(crate) struct PoisonOnIncomplete<'a> {
     flag: &'a std::sync::atomic::AtomicBool,
     pub(crate) complete: bool,
 }
 
-#[cfg(any(
-    feature = "vless",
-    feature = "anytls",
-    feature = "kcptun",
-    feature = "snell",
-))]
+#[cfg(feature = "vless")]
 impl<'a> PoisonOnIncomplete<'a> {
     pub(crate) fn new(flag: &'a std::sync::atomic::AtomicBool) -> Self {
         Self {
@@ -175,12 +121,7 @@ impl<'a> PoisonOnIncomplete<'a> {
     }
 }
 
-#[cfg(any(
-    feature = "vless",
-    feature = "anytls",
-    feature = "kcptun",
-    feature = "snell",
-))]
+#[cfg(feature = "vless")]
 impl Drop for PoisonOnIncomplete<'_> {
     fn drop(&mut self) {
         if !self.complete {
@@ -189,18 +130,8 @@ impl Drop for PoisonOnIncomplete<'_> {
     }
 }
 
-/// Fail-fast check shared by the stream-framed packet conns. Every consumer
-/// calls it at `read_packet`/`write_packet` entry; consumers whose parked
-/// operations could otherwise miss the poison re-check after acquiring the
-/// direction lock. Consumers that cannot tear their direction's framing
-/// skip the re-check deliberately (e.g. snell/vless reads — the codec keeps
-/// mid-frame state internally; see call sites).
-#[cfg(any(
-    feature = "vless",
-    feature = "anytls",
-    feature = "kcptun",
-    feature = "snell",
-))]
+/// Fail-fast check shared by the stream-framed packet conns.
+#[cfg(feature = "vless")]
 pub(crate) fn check_not_desynced(
     flag: &std::sync::atomic::AtomicBool,
 ) -> Result<(), meow_common::MeowError> {

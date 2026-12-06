@@ -94,6 +94,9 @@ pub struct VlessAdapter {
     /// VLESS header exchange once per dial. `None` for plain VLESS.
     #[cfg(feature = "vless-encryption")]
     encryption: Option<Arc<ClientInstance>>,
+    /// Optional XHTTP-over-HTTP/3 (QUIC) endpoint when ALPN selects `h3`.
+    #[cfg(feature = "hysteria2")]
+    xhttp_h3: Option<Arc<crate::xhttp_h3::XhttpH3Endpoint>>,
     health: ProxyHealth,
 }
 
@@ -133,8 +136,18 @@ impl VlessAdapter {
             vision_udp_bare_warned: AtomicBool::new(false),
             #[cfg(feature = "vless-encryption")]
             encryption: None,
+            #[cfg(feature = "hysteria2")]
+            xhttp_h3: None,
             health: ProxyHealth::new(),
         }
+    }
+
+    /// Attach an XHTTP-over-HTTP/3 (QUIC) endpoint so dials run over HTTP/3
+    /// instead of TCP + HTTP/2.
+    #[cfg(feature = "hysteria2")]
+    pub fn with_xhttp_h3(mut self, endpoint: Arc<crate::xhttp_h3::XhttpH3Endpoint>) -> Self {
+        self.xhttp_h3 = Some(endpoint);
+        self
     }
 
     /// Enable connection multiplexing.  Two wire protocols share one
@@ -309,6 +322,17 @@ impl VlessAdapter {
         internal: bool,
     ) -> Result<(Box<dyn meow_transport::Stream>, DialPhases)> {
         let mut phases = DialPhases::default();
+        #[cfg(feature = "hysteria2")]
+        if let Some(h3) = &self.xhttp_h3 {
+            let t = Instant::now();
+            let stream = h3
+                .open_stream()
+                .await
+                .map_err(|e| MeowError::Proxy(format!("vless xhttp h3: {e}")))?;
+            let stream = self.encrypt(stream).await?;
+            phases.transport_ms = t.elapsed().as_secs_f64() * 1000.0;
+            return Ok((stream, phases));
+        }
         // A user dial straight to the server shares a multiplexed
         // (gRPC/xhttp) connection; probes and `dialer-proxy` chains keep
         // their own.
@@ -654,6 +678,10 @@ impl ProxyAdapter for VlessAdapter {
         if let Some(mux) = &self.mux {
             mux.reset();
         }
+        #[cfg(feature = "hysteria2")]
+        if let Some(h3) = &self.xhttp_h3 {
+            h3.reset();
+        }
         self.transport.reset();
     }
 
@@ -663,6 +691,67 @@ impl ProxyAdapter for VlessAdapter {
 
     fn client_fingerprint(&self) -> Option<&str> {
         self.transport.tls_fingerprint()
+    }
+
+    fn client_fingerprint_mlkem(&self) -> Option<bool> {
+        self.transport.tls_fingerprint_mlkem()
+    }
+}
+
+/// Separate download-side XHTTP HTTP/2 opener (`download-settings` /
+/// `downloadSettings`) that dials a dedicated server/port/TLS/REALITY chain
+/// and opens `GET <path>/<sid>` on its own `xmux` pool.
+pub struct XhttpH2DownloadOpener {
+    server: SmolStr,
+    port: u16,
+    dialer: Arc<dyn crate::dialer::TcpDialer>,
+    prefix_chain: TransportChain,
+    xhttp: meow_transport::xhttp::XhttpLayer,
+}
+
+impl XhttpH2DownloadOpener {
+    pub fn new(
+        server: impl Into<SmolStr>,
+        port: u16,
+        dialer: Arc<dyn crate::dialer::TcpDialer>,
+        prefix_chain: TransportChain,
+        xhttp: meow_transport::xhttp::XhttpLayer,
+    ) -> Self {
+        Self {
+            server: server.into(),
+            port,
+            dialer,
+            prefix_chain,
+            xhttp,
+        }
+    }
+}
+
+#[async_trait]
+impl meow_transport::xhttp::XhttpDownloadOpener for XhttpH2DownloadOpener {
+    async fn open_download(
+        &self,
+        sid: &str,
+    ) -> meow_transport::Result<Box<dyn meow_transport::Stream>> {
+        if let Some(stream) = self.xhttp.reuse_download(sid).await {
+            return Ok(stream);
+        }
+        let raw = self
+            .dialer
+            .dial(&self.server, self.port, false)
+            .await
+            .map_err(meow_transport::TransportError::Io)?;
+        let wrapped = self
+            .prefix_chain
+            .connect(raw)
+            .await
+            .map_err(|e| meow_transport::TransportError::Xhttp(e.to_string()))?;
+        self.xhttp.connect_download(wrapped, sid).await
+    }
+
+    fn reset(&self) {
+        self.prefix_chain.reset();
+        meow_transport::Transport::reset(&self.xhttp);
     }
 }
 

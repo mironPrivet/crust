@@ -429,6 +429,14 @@ pub struct ConnectionInfo {
     /// Renamed so the derived JSON matches the REST API's camelCase field.
     #[serde(rename = "rulePayload")]
     pub rule_payload: SmolStr,
+    /// Resolved uTLS `client-fingerprint` of the leaf outbound proxy, when
+    /// shaped (omitted when unset for Clash API backward compatibility).
+    #[serde(rename = "clientFingerprint", skip_serializing_if = "Option::is_none")]
+    pub client_fingerprint: Option<SmolStr>,
+    /// Whether the leaf outbound's TLS fingerprint offers post-quantum
+    /// `X25519MLKEM768` (omitted when unset).
+    #[serde(rename = "fingerprintMlKem", skip_serializing_if = "Option::is_none")]
+    pub fingerprint_mlkem: Option<bool>,
 }
 
 /// Values exposed by the mihomo `/traffic` stream, captured together under
@@ -733,8 +741,37 @@ impl Statistics {
         rule_payload: SmolStr,
         chains: SmallVec<[Arc<str>; 1]>,
     ) -> Uuid {
-        self.track_connection_with_counters(metadata, rule, rule_payload, chains, None, || None)
-            .0
+        self.track_connection_with_counters(
+            metadata,
+            rule,
+            rule_payload,
+            chains,
+            None,
+            (None, None),
+            || None,
+        )
+        .0
+    }
+
+    pub fn track_connection_with_fingerprint(
+        &self,
+        metadata: Metadata,
+        rule: SmolStr,
+        rule_payload: SmolStr,
+        chains: SmallVec<[Arc<str>; 1]>,
+        client_fingerprint: Option<SmolStr>,
+        fingerprint_mlkem: Option<bool>,
+    ) -> Uuid {
+        self.track_connection_with_counters(
+            metadata,
+            rule,
+            rule_payload,
+            chains,
+            None,
+            (client_fingerprint, fingerprint_mlkem),
+            || None,
+        )
+        .0
     }
 
     pub(crate) fn track_connection_with_counters(
@@ -744,6 +781,7 @@ impl Statistics {
         rule_payload: SmolStr,
         chains: SmallVec<[Arc<str>; 1]>,
         notes: Option<ConnNotes>,
+        fingerprint: (Option<SmolStr>, Option<bool>),
         via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
     ) -> (Uuid, Arc<ConnCounters>) {
         let uuid = Uuid::new_v4();
@@ -755,6 +793,7 @@ impl Statistics {
             || Some(self.route(Arc::clone(chains.first()?), via())),
             &self.process_policy(),
         );
+        let (client_fingerprint, fingerprint_mlkem) = fingerprint;
         let info = ConnectionInfo {
             id: uuid,
             metadata: Arc::new(metadata),
@@ -763,6 +802,8 @@ impl Statistics {
             chains,
             rule,
             rule_payload,
+            client_fingerprint,
+            fingerprint_mlkem,
         };
         self.connections.insert(uuid, info);
         (uuid, counters)
@@ -1367,6 +1408,7 @@ mod ledger_tests {
             "".into(),
             chains,
             None,
+            (None, None),
             || None,
         );
         stats.record_upload(&counters, 100);
@@ -1433,6 +1475,7 @@ mod ledger_tests {
             "".into(),
             chains,
             None,
+            (None, None),
             || Some(Arc::clone(&front)),
         );
         stats.record_upload(&counters, 10);
@@ -1576,6 +1619,7 @@ mod ledger_tests {
                 "".into(),
                 chains,
                 None,
+                (None, None),
                 || None,
             );
             stats.record_upload(&counters, 5);

@@ -745,4 +745,85 @@ mod tests {
         assert!(ports.contains(8445));
         assert!(!ports.contains(8446));
     }
+
+    #[test]
+    fn hop_state_rotates_ports_and_normalizes_source() {
+        let canonical: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let mut state = HopState::new(canonical, "20000-30000,40000", 5, 5)
+            .unwrap()
+            .unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let out = state.outgoing();
+            assert_eq!(out.ip(), canonical.ip());
+            assert!((20000..=30000).contains(&out.port()) || out.port() == 40000);
+            seen.insert(out.port());
+            // Reply from any hop port normalizes back to canonical server_addr.
+            assert_eq!(state.normalize_source(out), canonical);
+            // Force next rotation.
+            state.rotate(Instant::now());
+        }
+        assert!(seen.len() > 1, "port hopping must rotate across configured ports");
+        // Unrelated port is not rewritten.
+        let other: SocketAddr = "198.51.100.10:12345".parse().unwrap();
+        assert_eq!(state.normalize_source(other), other);
+    }
+
+    #[test]
+    fn gecko_wire_compat_with_xrust_udpmask() {
+        use blake2::{Blake2b, Digest, digest::consts::U32};
+
+        let password = b"xrust-interop-secret";
+        let peer: SocketAddr = PEER.parse().unwrap();
+        let payload = handshake_packet(1232);
+
+        // 1) Encode in xrust udpmask.rs format (8-byte salt + Blake2b<U32>(pw||salt) XOR
+        //    over [0x80, id, (idx<<4)|total, pad_be16, pad..., chunk]) and decode with crust Gecko.
+        let xrust_seal = |frame: &[u8], salt: [u8; 8]| -> Vec<u8> {
+            let mut h = Blake2b::<U32>::new_with_prefix(password);
+            Digest::update(&mut h, salt);
+            let key: [u8; 32] = h.finalize().into();
+            let mut out = Vec::with_capacity(8 + frame.len());
+            out.extend_from_slice(&salt);
+            out.extend(frame.iter().enumerate().map(|(i, b)| b ^ key[i % 32]));
+            out
+        };
+
+        let mut crust_rx = Gecko::new(password, 512, 1200);
+        let total = 3u8;
+        let part = payload.len() / usize::from(total);
+        let mut decoded = None;
+        for idx in 0..total {
+            let start = usize::from(idx) * part;
+            let end = if idx + 1 == total { payload.len() } else { start + part };
+            let mut frame = vec![0x80, 42, (idx << 4) | total, 0, 16];
+            frame.extend_from_slice(&[0xaa; 16]);
+            frame.extend_from_slice(&payload[start..end]);
+            let wire = xrust_seal(&frame, [idx; 8]);
+            decoded = crust_rx.decode(&wire, peer, Instant::now());
+        }
+        assert_eq!(decoded.as_deref(), Some(payload.as_slice()));
+
+        // 2) Encode with crust Gecko and decode with xrust udpmask.rs algorithm.
+        let mut crust_tx = Gecko::new(password, 512, 1200);
+        let Wire::Fragments(dgrams) = crust_tx.encode(&payload) else {
+            panic!("expected gecko fragments");
+        };
+        let mut chunks: Vec<Option<Vec<u8>>> = vec![None; dgrams.len()];
+        for wire in &dgrams {
+            let (salt, ct) = wire.split_at(8);
+            let mut h = Blake2b::<U32>::new_with_prefix(password);
+            Digest::update(&mut h, salt);
+            let key: [u8; 32] = h.finalize().into();
+            let plain: Vec<u8> = ct.iter().enumerate().map(|(i, b)| b ^ key[i % 32]).collect();
+            assert_eq!(plain[0], 0x80);
+            let idx = usize::from(plain[2] >> 4);
+            let cnt = usize::from(plain[2] & 0x0f);
+            assert_eq!(cnt, dgrams.len());
+            let pad = usize::from(u16::from_be_bytes([plain[3], plain[4]]));
+            chunks[idx] = Some(plain[5 + pad..].to_vec());
+        }
+        let reassembled: Vec<u8> = chunks.into_iter().flatten().flatten().collect();
+        assert_eq!(reassembled, payload);
+    }
 }

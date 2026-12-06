@@ -171,8 +171,8 @@ const FIREFOX_SIGALGS: &[u16] = &[
 /// record size limit, GREASE ECH 240 B).
 const FIREFOX: Spec = Spec {
     cipher_suites: &[
-        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
-        0xc013, 0xc014, 0x002f, 0x0035,
+        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc013, 0xc014,
+        0x009c, 0x009d, 0x002f, 0x0035,
     ],
     extensions: &[
         Ext::ServerName,
@@ -193,7 +193,7 @@ const FIREFOX: Spec = Spec {
         Ext::SignatureAlgorithms(FIREFOX_SIGALGS),
         Ext::PskModes,
         Ext::RecordSizeLimit(0x4001),
-        Ext::CompressCertificates(&[1, 2]), // zlib, brotli
+        Ext::CompressCertificates(&[1, 2, 3]), // zlib, brotli, zstd
         Ext::GreaseEch {
             aeads: &[HPKE_AEAD_AES_128_GCM, HPKE_AEAD_CHACHA20_POLY1305],
             payload_lens: &[240],
@@ -602,11 +602,12 @@ struct GreaseValues {
     extension1: u16,
     extension2: u16,
     version: u16,
+    sigalg: u16,
 }
 
 impl GreaseValues {
     fn random() -> Self {
-        let seed: [u8; 5] = rand::random();
+        let seed: [u8; 6] = rand::random();
         let value = |b: u8| u16::from((b & 0xf0) | 0x0a) * 0x0101;
         let extension1 = value(seed[2]);
         let mut extension2 = value(seed[3]);
@@ -619,6 +620,7 @@ impl GreaseValues {
             extension1,
             extension2,
             version: value(seed[4]),
+            sigalg: value(seed[5]),
         }
     }
 }
@@ -815,7 +817,7 @@ pub(crate) fn build_client_hello(
             Ext::StatusRequest => (5, vec![1, 0, 0, 0, 0]),
             Ext::SignatureAlgorithms(algs) => {
                 let mut data = Vec::with_capacity(2 + algs.len() * 2);
-                put_u16_list(algs, GREASE, &mut data);
+                put_u16_list(algs, grease.sigalg, &mut data);
                 (13, data)
             }
             Ext::Sct => (18, Vec::new()),

@@ -36,6 +36,8 @@ pub const MAX_EXTRA_HEADERS: usize = 64;
 
 mod error;
 
+pub mod fragment;
+
 #[cfg(feature = "tls")]
 pub mod tls;
 
@@ -69,51 +71,16 @@ pub mod httpupgrade;
 #[cfg(feature = "xhttp")]
 pub mod xhttp;
 
-/// Shared TLS-record assembly / outbox machinery for the record-framed
-/// SIP003 transports (`shadow_tls`, `restls`, `jls`).
-#[cfg(any(feature = "shadow-tls", feature = "restls", feature = "jls"))]
-mod record_io;
-
-/// shadow-tls client transport (v1/v2/v3) — real cover TLS handshake over
-/// a sniffer/patcher shim, then record-framed data.  Used by the
-/// `shadow-tls` Shadowsocks plugin in `meow-proxy`.
-#[cfg(feature = "shadow-tls")]
-pub mod shadow_tls;
-
-/// restls client transport — a record-level TLS client whose session_id
-/// authenticates the restls relay; post-handshake data rides tagged
-/// records shaped by the record script.  Used by the `restls`
-/// Shadowsocks plugin in `meow-proxy`.
-#[cfg(feature = "restls")]
-pub mod restls;
-
-/// jls client transport — a record-level TLS 1.3 client whose
-/// ClientHello/ServerHello `random` fields carry sealed credential blobs;
-/// post-handshake data is plain TLS application records.  Used by the
-/// `jls` Shadowsocks plugin in meow-proxy. Built on `restls`'s shared
-/// tls13 driver.
-#[cfg(feature = "jls")]
-pub mod jls;
-
-/// SIP004 simple-obfs HTTP/TLS obfuscation codec (client +, later, server).
+/// SIP004 simple-obfs HTTP/TLS obfuscation codec (client + server).
 /// Gated by the `simple-obfs` feature; see [`simple_obfs::client`] for the
-/// outbound (proxy-client) wrappers used by the SS / Snell adapters.
+/// outbound (proxy-client) wrappers used by the SS adapter and listener.
 #[cfg(feature = "simple-obfs")]
 pub mod simple_obfs;
 
 /// `SocketIo` — the connected-datagram endpoint abstraction shared by the
-/// QUIC/UDP transports: `kcptun`'s KCP stream and `meow-proxy`'s hysteria2 /
-/// trusttunnel-h3 QUIC drivers. Gated by the `datagram` feature (kcptun
-/// implies it) so the QUIC drivers need none of kcptun's crypto deps.
+/// QUIC/UDP transports (`meow-proxy`'s hysteria2 QUIC driver).
 #[cfg(feature = "datagram")]
 pub mod datagram;
-
-/// kcptun SS-plugin transport (issue #533): a kcp-go wire-compatible
-/// KCP-over-UDP stream plus the crypt/FEC/snappy packet layers.
-/// Gated by the `kcptun` feature; the smux session and client pool live
-/// in `meow-proxy`.
-#[cfg(feature = "kcptun")]
-pub mod kcptun;
 
 /// A duplex byte stream — the currency passed between transport layers.
 ///

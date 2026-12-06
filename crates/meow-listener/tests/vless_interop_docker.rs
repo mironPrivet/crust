@@ -547,7 +547,7 @@ fn build_linux_artifacts() -> Result<LinuxArtifacts, String> {
             "--features",
             "listener-vless",
             "--bin",
-            "meow",
+            "crust",
         ])?;
         cargo_output(&[
             "build",
@@ -560,7 +560,7 @@ fn build_linux_artifacts() -> Result<LinuxArtifacts, String> {
             "vless-docker-target",
         ])?;
         Ok(LinuxArtifacts {
-            meow: target_dir.join("debug/meow"),
+            meow: target_dir.join("debug/crust"),
             target: target_dir.join("debug/examples/vless-docker-target"),
         })
     } else {
@@ -578,7 +578,7 @@ fn build_linux_artifacts() -> Result<LinuxArtifacts, String> {
             "--features",
             "listener-vless",
             "--bin",
-            "meow",
+            "crust",
             "--target",
             triple,
         ])?;
@@ -595,7 +595,7 @@ fn build_linux_artifacts() -> Result<LinuxArtifacts, String> {
             triple,
         ])?;
         Ok(LinuxArtifacts {
-            meow: target_dir.join(format!("{triple}/debug/meow")),
+            meow: target_dir.join(format!("{triple}/debug/crust")),
             target: target_dir.join(format!("{triple}/debug/examples/vless-docker-target")),
         })
     }

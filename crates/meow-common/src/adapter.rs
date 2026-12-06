@@ -315,6 +315,12 @@ pub trait ProxyAdapter: Send + Sync {
     fn client_fingerprint(&self) -> Option<&str> {
         None
     }
+    /// Whether the adapter's resolved TLS fingerprint offers post-quantum
+    /// `X25519MLKEM768` (`None` when the adapter has no shaped TLS handshake).
+    #[doc(hidden)]
+    fn client_fingerprint_mlkem(&self) -> Option<bool> {
+        None
+    }
     /// The re-entry this adapter applies when a routing scan selects it:
     /// `Some` only for `type: rematch` control outbounds (issue #974);
     /// every transport answers `None`. The tunnel's match probe reads it

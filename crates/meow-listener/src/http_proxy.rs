@@ -204,6 +204,7 @@ async fn handle_http_inner(
             in_name: in_name.into(),
             in_port,
             in_user: in_user.as_deref().map(Into::into),
+            dscp: Some(0),
             ..Default::default()
         };
         // The named listener's `proxy:`/`rule:` override stamps before the
@@ -289,6 +290,7 @@ async fn handle_http_inner(
             in_name: in_name.into(),
             in_port,
             in_user: in_user.as_deref().map(Into::into),
+            dscp: Some(0),
             ..Default::default()
         };
         // The named listener's `proxy:`/`rule:` override stamps before the

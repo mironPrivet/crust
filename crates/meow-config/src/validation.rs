@@ -26,7 +26,6 @@ const UNSUPPORTED_KEYS: &[(&str, Option<u32>, &str)] = &[
         Some(974),
         "controller listener SO_MARK not implemented",
     ),
-    ("tunnels", Some(974), "inbound tunnels not implemented"),
     ("udp-over-tcp", None, "UDP-over-TCP not implemented"),
     ("udp-over-tcp-version", None, "UDP-over-TCP not implemented"),
     (
@@ -211,6 +210,9 @@ const SS_NODE_KEYS: &[&str] = &[
     "plugin",
     "plugin-opts",
     "client-fingerprint",
+    "tls-fragment",
+    "fragment",
+    "finalmask",
     "smux",
     "mux",
 ];
@@ -237,6 +239,9 @@ const VLESS_NODE_KEYS: &[&str] = &[
     "h2-opts",
     "http-upgrade-opts",
     "xhttp-opts",
+    "tls-fragment",
+    "fragment",
+    "finalmask",
     "smux",
     "mux",
 ];
@@ -261,7 +266,14 @@ const SOCKS5_NODE_KEYS: &[&str] = &[
     "udp",
 ];
 
-const DIRECT_NODE_KEYS: &[&str] = &["connect-timeout", "dns", "udp"];
+const DIRECT_NODE_KEYS: &[&str] = &[
+    "connect-timeout",
+    "dns",
+    "udp",
+    "tls-fragment",
+    "fragment",
+    "finalmask",
+];
 
 /// `type: rematch` (issue #974) — a control outbound: no `server`/`port`,
 /// no `udp` (the transition preempts the capability check, so `udp: false`

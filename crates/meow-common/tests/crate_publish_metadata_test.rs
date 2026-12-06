@@ -15,7 +15,6 @@ const EXPECTED_HOMEPAGE: &str = "https://meow-rs.github.io/meow-rs/";
 const PUBLISHABLE: &[&str] = &[
     "meow-common",
     "meow-trie",
-    "meow-anytls",
     "meow-lwip",
     "meow-wireguard",
     "meow-wgstack",

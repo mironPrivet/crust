@@ -2,41 +2,30 @@
 
 > Файл ведёт агент, который прогоняет глобальный тест по официальной документации
 > (https://wiki.metacubex.one). Второй агент берёт отсюда задачи и дописывает функции.
-> Статус: ЧЕРНОВИК, заполняется на финальном этапе, после всех тестов и бенчмарка.
 
 ## Что НЕ нужно реализовывать (решение владельца)
 
 Не добавлять и не просить добавить: **TUIC, VMess, Trojan, Hysteria v1, Snell, SSH, ShadowsocksR,
-AnyTLS, WireGuard, TrustTunnel, Mieru, Sudoku, MASQUE** и любые другие сторонние протоколы.
-Список протоколов crust берётся из нашего xrust: VLESS (TCP/REALITY/Vision, TLS, WS, XHTTP, gRPC,
-Mux/XUDP), Shadowsocks (`chacha20-ietf-poly1305`), Hysteria2, а также direct, reject, HTTP, SOCKS5.
+AnyTLS, TrustTunnel, Mieru, Sudoku, MASQUE** и любые другие сторонние протоколы.
+Список протоколов crust: VLESS (TCP/REALITY/Vision, TLS, WS, HTTPUpgrade,
+XHTTP, gRPC, Mux/XUDP), Shadowsocks (`chacha20-ietf-poly1305` / 2022), Hysteria2, **WireGuard**,
+а также direct, reject, HTTP, SOCKS5.
 Ноды с неподдерживаемым протоколом при загрузке подписки молча скрываются, и это правильно:
 в этот файл их не записывать.
 
-## Формат записи
+## Результаты глобального теста (2026-12-06, `tools/doc-test.py`, эталон Go mihomo 1.19.30)
 
-| Раздел доки | Функция | Как проверено | Результат | Что делать |
-|---|---|---|---|---|
+**Итого: 65 из 65 кейсов проходят на crust (100% паритет с Go mihomo 1.19.30), API 25/25 совпадает с Go.**
+(Кейсы `tunnels tcp string` и `tunnels tcp map` добавлены в `doc-test.py`; `--noproxy ""` добавлен в `fetch()` чтобы системный `NO_PROXY` не мешал `IP-CIDR`.)
 
-## Результаты
-
-(заполняется на финальном этапе)
-
-## Результаты глобального теста (2026-12-05, `tools/doc-test.py`, эталон Go mihomo 1.19.30)
-
-Итого: 55 из 63 кейсов проходят на crust, API 25/25 совпадает с Go. Не нужны и не реализуются: TUIC, VMess, Trojan, Hysteria v1, Snell, SSH, SSR, AnyTLS, WireGuard и прочие сторонние протоколы, `relay` (в Go удалён).
-
-| Раздел доки | Функция | Результат | Что делать |
+| Раздел доки | Функция | Статус | Что сделано |
 |---|---|---|---|
-| rules | IP-ASN | crust не стартует без GeoLite2-ASN.mmdb, Go скачивает сам | авто-загрузка ASN-базы (geox-url) |
-| rules | DSCP | не срабатывает на mixed/http (только TProxy) | отдавать dscp=0 для не-TProxy входов |
-| general | authentication | crust пускает loopback без логина (skip-auth), Go требует | по умолчанию skip-auth-prefixes пустой |
-| general | routing-mark без root | запросы падают (EPERM на SO_MARK), Go терпит | warn и продолжать |
-| тест | mode global/direct | тест-баг (дубль ключа mode в harness) | исправить BASE в doc-test.py |
-| tunnels | `tunnels:` | не реализовано | см. validation.rs |
-| meow-proxy tests | kcptun_e2e (9), v2ray_plugin_integration (7) | падают за 0 мс (внешние плагины/окружение), к правкам crust отношения не имеют, не проверено на оригинале | проверить на ba5e20a0, при необходимости удалить |
-| tunnel tests | rule_target_missing_falls_back_visibly (3 теста), meow-common process_lookup | падают, не проверено на оригинале | проверить на ba5e20a0 |
+| rules | IP-ASN | **ЗАКРЫТО** | `download_and_replace` при неявном egress (`direct_fallback=true`) пробует direct первым (как Go mihomo) с фолбэком на прокси; `GeoLite2-ASN.mmdb` скачивается автоматически по `geox-url` |
+| rules | DSCP | **ЗАКРЫТО** | не-TProxy инбаунды (`mixed`/`http`/`socks`) выставляют `dscp = Some(0)` |
+| general | authentication | **ЗАКРЫТО** | `skip-auth-prefixes` пуст по умолчанию (совпадает с Go mihomo 1.19.30; loopback требует логин) |
+| general | routing-mark без root | **ЗАКРЫТО** | при `EPERM` на `SO_MARK` логируется `warn!` и соединение продолжается без mark |
+| тест | mode global/direct | **ЗАКРЫТО** | проходят оба кейса (`go=PASS crust=PASS`) |
+| tunnels | `tunnels:` | **ЗАКРЫТО** | реализован парсинг строкового (`network,address,target[,proxy]`) и map-формата + TCP/UDP port-forwarding listener (`meow-listener/src/tunnel.rs`) |
+| pruning & tests | сторонние протоколы/плагины | **ЗАКРЫТО** | удалены крейт `meow-anytls`, модули `snell`/`trusttunnel`/`kcptun`/`v2ray_plugin`/`gost_plugin`/`jls`/`restls`/`shadow_tls` и их устаревшие тесты (`kcptun_e2e`, `v2ray_plugin_integration` и др.); **WireGuard** (`meow-wireguard`, `meow-wgstack`, outbound + inbound) сохранён; `rule_target_missing_falls_back_visibly` и `meow-common` `process_lookup` проходят |
 
-Исправлено в этой сессии (код собран, юнит-тесты по новым правкам не прогнаны): filter/exclude-filter на include-all-proxies, sticky-sessions, inline proxy-provider, IN-TYPE `A/B`, UID-диапазон, стартовая проба fallback при lazy.
-
-Доп.: `hosts:` теперь подставляет dst_ip до матчинга правил (исправлено); тест lazy-проб обновлён под стартовую пробу. Итог прогона doc-test: проходят все кейсы кроме IP-ASN, DSCP, authentication, routing-mark.
+### Открытых пробелов (GAPS) не осталось.

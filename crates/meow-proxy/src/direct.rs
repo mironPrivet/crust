@@ -38,6 +38,8 @@ pub struct DirectAdapter {
     /// SYN retransmit grid). `None` preserves the legacy unbounded
     /// behaviour for downstream consumers that haven't opted in.
     connect_timeout: Option<Duration>,
+    /// Optional Xray-style TCP/TLS fragmentation applied to outbound direct TCP streams.
+    fragment: Option<meow_transport::fragment::FragmentConfig>,
     health: ProxyHealth,
 }
 
@@ -48,6 +50,7 @@ impl DirectAdapter {
             resolver: None,
             direct_slot: None,
             connect_timeout: None,
+            fragment: None,
             health: ProxyHealth::new(),
         }
     }
@@ -104,6 +107,17 @@ impl DirectAdapter {
     /// `connect-timeout` wiring without dialing anything.
     pub fn connect_timeout(&self) -> Option<Duration> {
         self.connect_timeout
+    }
+
+    /// Enable Xray freedom-style TCP/TLS fragmentation on direct outbound TCP streams.
+    pub fn with_fragment(mut self, config: meow_transport::fragment::FragmentConfig) -> Self {
+        self.fragment = Some(config);
+        self
+    }
+
+    /// Read back the configured fragment settings, if any.
+    pub fn fragment_config(&self) -> Option<&meow_transport::fragment::FragmentConfig> {
+        self.fragment.as_ref()
     }
 
     /// Determine the concrete `SocketAddr` candidates to dial for `metadata`,
@@ -452,6 +466,11 @@ impl ProxyAdapter for DirectAdapter {
         })
         .await
         .map_err(MeowError::Io)?;
+        if let Some(ref frag) = self.fragment {
+            return Ok(Box::new(crate::stream_conn::StreamConn(Box::new(
+                meow_transport::fragment::FragmentStream::new(stream, frag.clone()),
+            ))));
+        }
         Ok(Box::new(DirectConn(stream)))
     }
 

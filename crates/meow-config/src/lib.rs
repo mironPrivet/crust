@@ -140,6 +140,8 @@ pub struct Config {
     /// this (issue #974).
     pub ntp: NtpConfig,
     pub listeners: ListenerConfig,
+    /// Parsed `tunnels:` port-forwarding listeners.
+    pub tunnels: Vec<TunnelForwardConfig>,
     pub tun: TunConfig,
     pub api: ApiConfig,
     pub sniffer: SnifferConfig,
@@ -152,6 +154,140 @@ pub struct Config {
     /// and does not track later `PUT /configs` changes (same freeze as the
     /// rebuild path's own geo-download semantics).
     pub geo_needs: GeoDataNeeds,
+}
+
+/// A single parsed entry from the top-level `tunnels:` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelForwardConfig {
+    pub tcp: bool,
+    pub udp: bool,
+    pub address: std::net::SocketAddr,
+    pub target_host: String,
+    pub target_ip: Option<std::net::IpAddr>,
+    pub target_port: u16,
+    pub proxy: Option<String>,
+}
+
+fn parse_tunnel_address(addr: &str) -> anyhow::Result<std::net::SocketAddr> {
+    let trimmed = addr.trim();
+    if let Some(port_str) = trimmed.strip_prefix(':') {
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("tunnels: invalid listen address '{trimmed}'"))?;
+        return Ok(std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            port,
+        ));
+    }
+    trimmed
+        .parse::<std::net::SocketAddr>()
+        .map_err(|e| anyhow::anyhow!("tunnels: invalid listen address '{trimmed}': {e}"))
+}
+
+fn parse_tunnel_target(target: &str) -> anyhow::Result<(String, Option<std::net::IpAddr>, u16)> {
+    let trimmed = target.trim();
+    let (host_part, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (h, p) = rest
+            .split_once("]:")
+            .ok_or_else(|| anyhow::anyhow!("tunnels: invalid IPv6 target '{trimmed}'"))?;
+        (h, p)
+    } else {
+        trimmed
+            .rsplit_once(':')
+            .ok_or_else(|| anyhow::anyhow!("tunnels: target '{trimmed}' must be host:port"))?
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("tunnels: invalid target port in '{trimmed}'"))?;
+    if host_part.is_empty() {
+        anyhow::bail!("tunnels: empty target host in '{trimmed}'");
+    }
+    let ip = host_part.parse::<std::net::IpAddr>().ok();
+    Ok((host_part.to_string(), ip, port))
+}
+
+fn parse_tunnel_networks<'a>(
+    tokens: impl IntoIterator<Item = &'a str>,
+) -> anyhow::Result<(bool, bool)> {
+    let mut tcp = false;
+    let mut udp = false;
+    for raw_tok in tokens {
+        for part in raw_tok.split('/') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "tcp" => tcp = true,
+                "udp" => udp = true,
+                "" => {}
+                other => anyhow::bail!("tunnels: unknown network '{other}' (expected tcp or udp)"),
+            }
+        }
+    }
+    if !tcp && !udp {
+        anyhow::bail!("tunnels: network must include tcp and/or udp");
+    }
+    Ok((tcp, udp))
+}
+
+/// Parse the top-level `tunnels:` section into [`TunnelForwardConfig`] entries.
+pub fn parse_tunnels(raw: &raw::RawConfig) -> anyhow::Result<Vec<TunnelForwardConfig>> {
+    let Some(entries) = raw.tunnels.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            raw::RawTunnelEntry::String(s) => {
+                let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+                if parts.len() < 3 || parts.len() > 4 {
+                    anyhow::bail!(
+                        "tunnels: invalid entry '{s}' — expected 'network,address,target[,proxy]'"
+                    );
+                }
+                let (tcp, udp) = parse_tunnel_networks([parts[0]])?;
+                let address = parse_tunnel_address(parts[1])?;
+                let (target_host, target_ip, target_port) = parse_tunnel_target(parts[2])?;
+                let proxy = parts
+                    .get(3)
+                    .copied()
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string);
+                out.push(TunnelForwardConfig {
+                    tcp,
+                    udp,
+                    address,
+                    target_host,
+                    target_ip,
+                    target_port,
+                    proxy,
+                });
+            }
+            raw::RawTunnelEntry::Map(m) => {
+                let (tcp, udp) = match &m.network {
+                    raw::RawTunnelNetwork::One(s) => parse_tunnel_networks([s.as_str()])?,
+                    raw::RawTunnelNetwork::Many(v) => {
+                        parse_tunnel_networks(v.iter().map(String::as_str))?
+                    }
+                };
+                let address = parse_tunnel_address(&m.address)?;
+                let (target_host, target_ip, target_port) = parse_tunnel_target(&m.target)?;
+                let proxy = m
+                    .proxy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string);
+                out.push(TunnelForwardConfig {
+                    tcp,
+                    udp,
+                    address,
+                    target_host,
+                    target_ip,
+                    target_port,
+                    proxy,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub struct GeneralConfig {
@@ -3911,6 +4047,11 @@ fn build_proxy_layer(
             meow_common::MAX_DURATION_SECS
         );
     }
+    let global_direct_fragment = match raw.tls_fragment.as_ref() {
+        Some(v) => proxy_parser::parse_fragment_value(v)
+            .map_err(|e| anyhow::anyhow!("tls-fragment: {e}"))?,
+        None => None,
+    };
     // Built-in proxies — upstream registers DIRECT, REJECT, REJECT-DROP,
     // COMPATIBLE, PASS, PASS-RULE (`config.go` ~line 891).
     let make_direct = |compatible: bool| {
@@ -3924,6 +4065,9 @@ fn build_proxy_layer(
         }
         if let Some(secs) = raw.tcp_connect_timeout {
             direct = direct.with_connect_timeout(std::time::Duration::from_secs(secs));
+        }
+        if let Some(ref frag) = global_direct_fragment {
+            direct = direct.with_fragment(frag.clone());
         }
         direct
     };
@@ -10321,6 +10465,8 @@ async fn build_config_inner(
     // the same no-op on a throwaway backing — memory only, no fs.
     selection_backing.commit(resolved_profile.store_selected);
 
+    let tunnels = parse_tunnels(&raw)?;
+
     Ok(Config {
         general,
         dns: dns_config,
@@ -10336,6 +10482,7 @@ async fn build_config_inner(
         selection: selection_backing,
         ntp: ntp_resolved_for_config,
         listeners,
+        tunnels,
         tun,
         api,
         sniffer,

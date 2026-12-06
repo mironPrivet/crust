@@ -11997,31 +11997,6 @@ async fn put_config_yaml(state: &Arc<AppState>, yaml: &str, force: bool) -> Stat
     put_config_yaml_response(state, yaml, force).await.status()
 }
 
-/// The strict PUT response is an operator/API diagnostic surface too: a
-/// SIP003 string-form private key must not be echoed through the plugin
-/// loader's path-oriented error (codex r2).
-#[tokio::test]
-async fn put_configs_never_leaks_sip003_string_private_key() {
-    const PRIVATE_KEY: &str = "pk7A9f2Qm8Zx4Lw1Vc6N3y";
-    let _globals_lane = process_globals_lane().await;
-    let state = test_state(test_raw_config());
-    let yaml = format!(
-        "strict: true\nproxies:\n  - name: gost-mtls\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;tls=true;private-key={PRIVATE_KEY};certificate=missing-cert\"\nrules: ['MATCH,gost-mtls']\n"
-    );
-    let response = put_config_yaml_response(&state, &yaml, false).await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = body_json(response).await.to_string();
-    assert!(body.contains("private-key"), "{body}");
-    assert!(!body.contains(PRIVATE_KEY), "{body}");
-    for window in PRIVATE_KEY.as_bytes().windows(4) {
-        let fragment = std::str::from_utf8(window).unwrap();
-        assert!(
-            !body.contains(fragment),
-            "the API response leaks fragment {fragment:?}: {body}"
-        );
-    }
-}
-
 /// The directory that backs `test_state`'s `config_path` — `file:`/`http:`
 /// provider `path:` entries resolve inside it.
 fn backing_dir(state: &Arc<AppState>) -> std::path::PathBuf {
@@ -13692,4 +13667,93 @@ async fn rematch_member_group_delay_reports_failed_probe() {
     let history = rematch.delay_history();
     assert_eq!(history.len(), 1, "the failed probe is still recorded");
     assert_eq!(history[0].delay, 0, "recorded as down");
+}
+
+#[tokio::test]
+async fn proxies_expose_client_fingerprint_and_mlkem_diagnostics() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let resp = put_configs_payload(
+        &state,
+        "mode: rule\n\
+         proxies:\n  \
+         - {name: rl-modern, type: vless, server: 198.51.100.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, tls: true, servername: example.com, client-fingerprint: chrome, reality-opts: {public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo, short-id: \"01020304\", support-x25519mlkem768: true}}\n  \
+         - {name: rl-legacy, type: vless, server: 198.51.100.2, port: 443, uuid: 11111111-1111-1111-1111-111111111111, tls: true, servername: example.com, client-fingerprint: chrome120, reality-opts: {public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo, short-id: \"01020304\", support-x25519mlkem768: true}}\n\
+         rules:\n  \
+         - MATCH,DIRECT\n",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let (status, modern) = get_json(&state, "/proxies/rl-modern").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(modern["clientFingerprint"], "chrome");
+    assert_eq!(modern["fingerprintMlKem"], true);
+
+    let (status, legacy) = get_json(&state, "/proxies/rl-legacy").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy["clientFingerprint"], "chrome120");
+    assert_eq!(legacy["fingerprintMlKem"], false);
+
+    let (status, all) = get_json(&state, "/proxies").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(all["proxies"]["rl-modern"]["clientFingerprint"], "chrome");
+    assert_eq!(all["proxies"]["rl-modern"]["fingerprintMlKem"], true);
+    assert_eq!(all["proxies"]["rl-legacy"]["clientFingerprint"], "chrome120");
+    assert_eq!(all["proxies"]["rl-legacy"]["fingerprintMlKem"], false);
+    // DIRECT has no fingerprint — diagnostic fields are omitted for compatibility.
+    assert!(all["proxies"]["DIRECT"].get("clientFingerprint").is_none());
+    assert!(all["proxies"]["DIRECT"].get("fingerprintMlKem").is_none());
+}
+
+#[tokio::test]
+async fn connections_expose_client_fingerprint_and_mlkem_diagnostics() {
+    let state = test_state(test_raw_config());
+    let stats = state.tunnel.statistics();
+    let id_fp = stats.track_connection_with_fingerprint(
+        meow_common::Metadata {
+            network: meow_common::Network::Tcp,
+            conn_type: meow_common::ConnType::Http,
+            host: "example.com".into(),
+            dst_port: 443,
+            ..Default::default()
+        },
+        "MATCH".into(),
+        "".into(),
+        smallvec::smallvec![Arc::from("rl-modern")],
+        Some("chrome".into()),
+        Some(true),
+    );
+    let id_plain = stats.track_connection(
+        meow_common::Metadata {
+            network: meow_common::Network::Tcp,
+            conn_type: meow_common::ConnType::Http,
+            host: "plain.example".into(),
+            dst_port: 80,
+            ..Default::default()
+        },
+        "MATCH".into(),
+        "".into(),
+        smallvec::smallvec![Arc::from("DIRECT")],
+    );
+
+    let (status, json) = get_json(&state, "/connections").await;
+    assert_eq!(status, StatusCode::OK);
+    let conns = json["connections"].as_array().expect("connections array");
+
+    let fp_conn = conns
+        .iter()
+        .find(|c| c["id"] == id_fp.to_string())
+        .expect("fingerprinted conn present");
+    assert_eq!(fp_conn["clientFingerprint"], "chrome");
+    assert_eq!(fp_conn["fingerprintMlKem"], true);
+    assert_eq!(fp_conn["metadata"]["host"], "example.com");
+
+    let plain_conn = conns
+        .iter()
+        .find(|c| c["id"] == id_plain.to_string())
+        .expect("plain conn present");
+    assert!(plain_conn.get("clientFingerprint").is_none());
+    assert!(plain_conn.get("fingerprintMlKem").is_none());
 }

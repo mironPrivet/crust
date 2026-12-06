@@ -229,6 +229,7 @@ pub async fn fetch_response(
 ///
 /// Deliberately NOT used by provider/subscription fetches: an explicit
 /// `proxy:` there loud-fails instead of degrading to direct (issue #625).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn fetch_or_direct(
     url: &str,
     proxy: Option<&Arc<dyn Proxy>>,

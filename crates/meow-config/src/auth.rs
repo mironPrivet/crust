@@ -6,8 +6,9 @@ use std::sync::Arc;
 use tracing::warn;
 
 /// Parse `authentication:` and `skip-auth-prefixes:` from raw config values
-/// into an `AuthConfig`. Loopback prefixes (127.0.0.1/32 and ::1/128) are
-/// always included in the skip list regardless of configuration.
+/// into an `AuthConfig`. `skip-auth-prefixes` is empty by default (matching
+/// Go mihomo 1.19.30, where loopback requires authentication when
+/// `authentication` is configured unless explicitly exempted).
 pub fn parse_auth_config(
     authentication: Option<&[String]>,
     skip_auth_prefixes: Option<&[String]>,
@@ -56,11 +57,8 @@ pub fn parse_auth_config(
         }
     }
 
-    // Build skip prefixes: start with loopbacks (always present), then add configured entries.
-    let mut skip_prefixes: Vec<IpNet> = vec![
-        IpNet::from_str("127.0.0.1/32").unwrap(),
-        IpNet::from_str("::1/128").unwrap(),
-    ];
+    // Build skip prefixes: empty by default (matching Go mihomo 1.19.30).
+    let mut skip_prefixes: Vec<IpNet> = Vec::new();
     for cidr in skip_auth_prefixes.unwrap_or(&[]) {
         match IpNet::from_str(cidr) {
             Ok(net) => skip_prefixes.push(net),
@@ -119,11 +117,11 @@ mod tests {
     }
 
     #[test]
-    fn skip_prefixes_loopback_always_skipped() {
-        // No skip-auth-prefixes configured — loopback is still skipped.
+    fn skip_prefixes_empty_by_default() {
+        // No skip-auth-prefixes configured — loopback is NOT skipped by default.
         let cfg = parse_auth_config(Some(&["alice:pass".to_string()]), None).unwrap();
-        assert!(cfg.should_skip(&"127.0.0.1".parse().unwrap()));
-        assert!(cfg.should_skip(&"::1".parse().unwrap()));
+        assert!(!cfg.should_skip(&"127.0.0.1".parse().unwrap()));
+        assert!(!cfg.should_skip(&"::1".parse().unwrap()));
         assert!(!cfg.should_skip(&"192.168.1.1".parse().unwrap()));
     }
 

@@ -120,6 +120,10 @@ pub(crate) struct RealityTlsLayer {
 }
 
 impl RealityTlsLayer {
+    pub(crate) fn mlkem_enabled(&self) -> bool {
+        self.reality.support_x25519_mlkem768 && self.profile.offers_mlkem()
+    }
+
     pub(crate) fn new(config: &TlsConfig) -> Result<Self> {
         let server_name = config.sni.clone().ok_or_else(|| {
             TransportError::Config(

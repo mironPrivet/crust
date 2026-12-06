@@ -1044,7 +1044,17 @@ async fn connect_tcp_with_opts(addr: SocketAddr, opts: &DialerOpts) -> io::Resul
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(protocol))?;
     #[cfg(target_os = "linux")]
     if let Some(mark) = opts.routing_mark {
-        socket.set_mark(mark)?;
+        if let Err(e) = socket.set_mark(mark) {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                tracing::warn!(
+                    mark,
+                    error = %e,
+                    "SO_MARK failed with EPERM (requires CAP_NET_ADMIN); continuing without routing-mark"
+                );
+            } else {
+                return Err(e);
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     if opts.tfo {
@@ -1897,7 +1907,17 @@ fn bind_udp_with_opts(local: SocketAddr, peer: IpAddr, opts: &DialerOpts) -> io:
     let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     #[cfg(target_os = "linux")]
     if let Some(mark) = opts.routing_mark {
-        socket.set_mark(mark)?;
+        if let Err(e) = socket.set_mark(mark) {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                tracing::warn!(
+                    mark,
+                    error = %e,
+                    "SO_MARK failed with EPERM (requires CAP_NET_ADMIN); continuing without routing-mark"
+                );
+            } else {
+                return Err(e);
+            }
+        }
     }
     warn_linux_only_skipped(opts, false);
     apply_interface_binding(&socket, domain, peer, opts)?;

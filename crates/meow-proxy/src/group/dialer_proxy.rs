@@ -327,6 +327,10 @@ impl ProxyAdapter for DialerProxyAdapter {
         self.inner.client_fingerprint()
     }
 
+    fn client_fingerprint_mlkem(&self) -> Option<bool> {
+        self.inner.client_fingerprint_mlkem()
+    }
+
     /// Transparent like the rest of this wrapper — a rematch leaf must
     /// keep reporting its action to the match-time probe even wrapped,
     /// or the chain silently reads as an ordinary dialable target

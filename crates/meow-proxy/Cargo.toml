@@ -9,36 +9,18 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["ss", "ss-obfs", "ss-v2ray-plugin", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "snell", "hysteria2", "mux", "kcptun", "public-suffix", "shadow-tls", "restls", "jls", "gost-plugin"]
+default = ["ss", "ss-obfs", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "hysteria2", "mux", "public-suffix"]
 # The embedded public-suffix list (`psl`) behind load-balance
 # `consistent-hashing`'s eTLD+1 key — about 500 KB of lookup tables, so it
 # is in the app `full` profile and kept out of `minimal` (ADR-0007
 # binary-size caps), where the key falls back to the last two labels.
 public-suffix = ["dep:psl"]
 ss = ["dep:shadowsocks"]
-# Built-in SIP003 plugin transports on the `ss` adapter — each an opt-in
-# feature implying `ss`; all are re-bundled into `default`/`full` so
-# release binaries are unchanged, while `minimal` carries `ss-obfs` only
-# (ADR-0007 binary-size caps). A `plugin:` line naming a compiled-out
-# built-in fails at parse with a "not compiled" error naming the feature
-# (`obfs`/`simple-obfs` → `ss-obfs`, `v2ray-plugin` → `ss-v2ray-plugin`);
-# the SIP003 name `obfs-local` errors the same way without `ss-obfs` but
-# keeps its external-subprocess spawn wherever the feature is compiled
-# in. `gost-plugin` also pulls `mux` because its `mux:` option defaults
-# to true.
 ss-obfs = ["ss", "meow-transport/simple-obfs"]
-ss-v2ray-plugin = ["ss"]
-shadow-tls = ["ss", "meow-transport/shadow-tls"]
-restls = ["ss", "meow-transport/restls"]
-jls = ["ss", "meow-transport/jls"]
-gost-plugin = ["ss", "mux"]
-vless = []
+vless = ["meow-transport/xhttp"]
 vless-vision = ["vless"]
 # VLESS post-quantum Encryption layer (`encryption: mlkem768x25519plus...`),
-# the ML-KEM-768 + X25519 hybrid handshake used by Xray-core / mihomo. Adds the
-# BLAKE3 / ML-KEM / X25519 / AES-CTR crypto stack, so it is opt-in (bundled into
-# the app `full` profile, kept out of `minimal` — ADR-0007 binary-size caps).
-# The record AEAD is BoringSSL's (`src/aead.rs`).
+# the ML-KEM-768 + X25519 hybrid handshake used by Xray-core / mihomo.
 vless-encryption = [
     "vless",
     "dep:blake3",
@@ -48,56 +30,14 @@ vless-encryption = [
     "dep:aes",
     "dep:boring",
 ]
-# Snell v3/v4/v5/v6 outbound — argon2id KDF + AES-128-GCM AEAD frames
-# (BoringSSL's, see `src/aead.rs`), optional http/tls obfs (reused from
-# the SS simple-obfs module), UDP-over-TCP, and an opt-in v4–v6 reuse pool
-# (CommandConnectV2). v6's PSK-derived traffic-shaping profile is seeded
-# with BLAKE2b.
-snell = ["dep:argon2", "dep:boring", "dep:blake2", "meow-transport/simple-obfs"]
-# Opt-in anytls outbound (uses the vendored `meow-anytls` crate, lib name
-# `anytls_rs`). The client's TLS is supplied by meow-transport's BoringSSL
-# TlsLayer through anytls-rs's `TlsConnect` hook, so no second TLS stack.
-anytls = ["dep:meow-anytls"]
 # Hysteria2 outbound implemented in-tree on top of quiche (BoringSSL-native
 # QUIC + HTTP/3), so it links no rustls and no second crypto library.
-# `meow-transport/datagram` provides `SocketIo` — the injected
-# `dialer-proxy` UDP endpoint the QUIC driver can run on.
 hysteria2 = ["dep:quiche", "dep:boring", "dep:blake2", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
-# TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
-trusttunnel = ["dep:h2", "dep:tokio-util"]
-# The HTTP/3 transport for that outbound (`quic: true`). Rides quiche on the
-# same vendored BoringSSL as `hysteria2`, so it links no second crypto
-# library — but quiche is not in an H2-only build's graph at all, so this is
-# opt-in on top of `trusttunnel` (ADR-0007 binary-size caps).
-trusttunnel-h3 = [
-    "trusttunnel",
-    "dep:quiche",
-    "dep:boring",
-    "meow-transport/tls",
-    "meow-transport/datagram",
-]
-# sing-mux connection multiplexing for VLESS/Trojan/Shadowsocks/VMess. Pulls h2 + yamux +
-# tokio-util/compat — opt-out in `minimal` builds (ADR-0007 binary-size caps).
+# sing-mux connection multiplexing for VLESS/Shadowsocks.
 mux = ["dep:h2", "dep:yamux", "dep:tokio-util", "meow-transport/h2"]
-# Native client for the `ech-tls-tunnel` SIP003 plugin
-# (https://github.com/shadowsocks/ech-tls-tunnel). ECH is native to the
-# BoringSSL TlsLayer, so no extra TLS deps.
+# Native client for the `ech-tls-tunnel` SIP003 plugin.
 ech-tls-tunnel = ["ss"]
-# In-process kcptun SIP003 plugin client (issue #533): the KCP-over-UDP
-# stream with crypt/FEC/snappy lives in `meow-transport`; this crate adds
-# the smux session pool (lazy expiry, round-robin) and UDP-over-TCP
-# relay on top. In the
-# `full` bundle; excluded from `minimal` (ADR-0007 — the cipher suite,
-# reed-solomon and snappy deps are only reachable via `plugin: kcptun`).
-kcptun = ["ss", "mux", "dep:tokio-util", "meow-transport/kcptun"]
-# WireGuard outbound (issue #899): the vendored, ring-free boringtun noise
-# module (`meow-wireguard`) encrypts packets for a smoltcp userspace TCP/IP
-# stack running on a dedicated actor thread. Opt-in — the app `full`
-# bundle is expected to enable it; keep it out of `minimal` (ADR-0007
-# binary-size caps). `meow-wireguard/wireguard-boring` moves the session
-# data-path AEAD onto the BoringSSL `boring` already in this crate's
-# graph — no new build surface — and is the ~5x faster path for the
-# per-packet ChaCha20-Poly1305.
+# WireGuard outbound (`type: wireguard`), userspace boringtun + smoltcp.
 wireguard = [
     "dep:meow-wireguard",
     "meow-wireguard/wireguard-boring",
@@ -114,13 +54,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true, optional = true }
 yamux = { workspace = true, optional = true }
 h2 = { version = "0.4", optional = true }
-meow-anytls = { workspace = true, optional = true }
-# Vendored boringtun 0.7.1 noise module with ring replaced by RustCrypto
-# (`meow-wireguard`), and the smoltcp userspace stack it encrypts for —
-# both pulled in only by the `wireguard` feature.
 meow-wireguard = { workspace = true, optional = true }
-# Shared smoltcp/tokio plumbing the pump drives — same optional gate as
-# meow-wireguard above it.
 meow-wgstack = { workspace = true, optional = true }
 smoltcp = { workspace = true, optional = true }
 ipnet = { workspace = true, optional = true }
@@ -133,7 +67,6 @@ quiche = { workspace = true, optional = true }
 boring = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
 shadowsocks = { workspace = true, optional = true }
-argon2 = { workspace = true, optional = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 async-trait = { workspace = true }
@@ -167,8 +100,6 @@ psl = { version = "=2.1.232", optional = true }
 tokio = { workspace = true, features = ["test-util"] }
 # The logbook tests record into a real logbook.
 meow-common = { workspace = true, features = ["logbook"] }
-# Loopback anytls *server* for the integration tests (rustls-based, test-only).
-meow-anytls = { workspace = true, features = ["server"] }
 meow-trie = { workspace = true }
 # `reality`: the REALITY leg of `xray_server_docker_integration`.
 meow-transport = { workspace = true, features = ["xhttp", "reality"] }

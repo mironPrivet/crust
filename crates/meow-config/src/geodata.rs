@@ -341,18 +341,30 @@ pub async fn download_and_replace(
             proxy,
             direct_fallback,
         } => {
-            info!(
-                "auto-update: downloading {} from {} via proxy '{}'",
-                dest.display(),
-                url,
-                proxy.name()
-            );
             if *direct_fallback {
-                // A failed proxy dial retries direct — see
-                // `internal_http::fetch_or_direct` for the
-                // connect-phase-only contract.
-                internal_http::fetch_or_direct(url, Some(proxy), &[]).await
+                // Match Go mihomo: try direct first for implied geodata egress
+                // (when neither explicit `geodata.proxy` nor a `dialer-proxy`
+                // chain requires routing through a proxy), and fall back to the
+                // implied proxy if direct fails (e.g. GFW-blocked CDN).
+                info!("auto-update: downloading {} from {}", dest.display(), url);
+                match internal_http::fetch(url, None, &[]).await {
+                    Ok(bytes) => Ok(bytes),
+                    Err(direct_err) => {
+                        warn!(
+                            "auto-update: direct download of {} failed ({direct_err:#}); retrying via proxy '{}'",
+                            dest.display(),
+                            proxy.name()
+                        );
+                        internal_http::fetch(url, Some(proxy), &[]).await
+                    }
+                }
             } else {
+                info!(
+                    "auto-update: downloading {} from {} via proxy '{}'",
+                    dest.display(),
+                    url,
+                    proxy.name()
+                );
                 internal_http::fetch(url, Some(proxy), &[]).await
             }
         }

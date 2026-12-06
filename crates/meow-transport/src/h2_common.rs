@@ -133,6 +133,17 @@ impl RecvState {
         }
     }
 
+    /// A closed receive half for write-only split H2 streams (reads are served
+    /// by a separate download stream).
+    pub fn closed() -> Self {
+        Self {
+            inner: RecvInner::Failed,
+            timeout: None,
+            status: StatusPolicy::Success,
+            label: "xhttp",
+        }
+    }
+
     fn accepts(&self, status: StatusCode) -> bool {
         match self.status {
             StatusPolicy::Success => status.is_success(),
@@ -411,6 +422,36 @@ impl SharedH2 {
     /// Whether the peer's concurrent-stream limit leaves room for one more.
     fn has_room(&self) -> bool {
         self.open.load(std::sync::atomic::Ordering::Relaxed) < self.h2.current_max_send_streams()
+    }
+
+    /// Number of currently open stream leases on this connection.
+    #[cfg(feature = "xhttp")]
+    pub(crate) fn open_streams(&self) -> usize {
+        self.open.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Elapsed time since this HTTP/2 connection was established.
+    #[cfg(feature = "xhttp")]
+    pub(crate) fn age(&self) -> Duration {
+        self.born.elapsed()
+    }
+
+    /// Whether the connection is still alive (public within crate for xmux).
+    #[cfg(feature = "xhttp")]
+    pub(crate) async fn is_alive(&self) -> bool {
+        self.alive().await
+    }
+
+    /// Shared ping-pong handle for optional xmux keep-alive pings.
+    #[cfg(feature = "xhttp")]
+    pub(crate) fn ping_handle(&self) -> Arc<tokio::sync::Mutex<Option<h2::PingPong>>> {
+        Arc::clone(&self.ping)
+    }
+
+    /// Whether the connection driver task has already exited.
+    #[cfg(feature = "xhttp")]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.driver.is_finished()
     }
 
     /// Open a request stream. `wait` — a fresh connection's first stream —

@@ -110,4 +110,16 @@ impl TransportChain {
                 .fingerprint()
         })
     }
+
+    /// Whether the chain's TLS layer offers a post-quantum `X25519MLKEM768`
+    /// key share; `None` when the chain has no shaped TLS layer.
+    #[doc(hidden)]
+    pub fn tls_fingerprint_mlkem(&self) -> Option<bool> {
+        self.layers.iter().find_map(|layer| {
+            layer
+                .as_any()?
+                .downcast_ref::<meow_transport::tls::TlsLayer>()?
+                .mlkem_enabled()
+        })
+    }
 }

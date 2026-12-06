@@ -295,6 +295,7 @@ fn handle_client_datagram(
         // the handshake's inbound tag by the caller, carried here so the
         // association's flows route through it too.
         special_route: inbound.special_route.clone(),
+        dscp: Some(0),
         ..Default::default()
     };
 

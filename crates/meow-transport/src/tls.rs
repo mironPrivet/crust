@@ -377,6 +377,22 @@ impl TlsLayer {
         self.fingerprint.as_deref()
     }
 
+    /// Whether this TLS layer offers a post-quantum `X25519MLKEM768` key share.
+    /// Returns `None` when no TLS fingerprint is configured on a non-REALITY
+    /// BoringSSL backend.
+    pub fn mlkem_enabled(&self) -> Option<bool> {
+        match &self.backend {
+            #[cfg(feature = "reality")]
+            TlsBackend::Reality(r) => Some(r.mlkem_enabled()),
+            #[cfg(feature = "reality")]
+            TlsBackend::Native(_) => Some(
+                crate::reality_hello::HelloProfile::resolve(self.fingerprint.as_deref())
+                    .offers_mlkem(),
+            ),
+            TlsBackend::Boring(_) => self.fingerprint.as_ref().map(|_| false),
+        }
+    }
+
     /// Handshake over a caller-owned stream type, returning the concrete
     /// `SslStream<S>` so the inner stream can be recovered afterwards via
     /// `SslStream::get_mut` — used by shadow-tls, which discards the TLS

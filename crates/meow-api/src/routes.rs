@@ -771,6 +771,12 @@ struct ProxyInfo {
     /// Group-only: the group's `icon:` key, `""` when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     icon: Option<String>,
+    /// Resolved uTLS `client-fingerprint` profile configured on this proxy, if any.
+    #[serde(rename = "clientFingerprint", skip_serializing_if = "Option::is_none")]
+    client_fingerprint: Option<String>,
+    /// Whether the proxy's TLS fingerprint offers post-quantum `X25519MLKEM768`.
+    #[serde(rename = "fingerprintMlKem", skip_serializing_if = "Option::is_none")]
+    fingerprint_mlkem: Option<bool>,
 }
 
 impl ProxyInfo {
@@ -809,6 +815,8 @@ impl ProxyInfo {
             provider_name: provider.to_string(),
             hidden: display.as_ref().map(|d| d.hidden),
             icon: display.map(|d| d.icon.into_string()),
+            client_fingerprint: proxy.client_fingerprint().map(str::to_string),
+            fingerprint_mlkem: proxy.client_fingerprint_mlkem(),
         }
     }
 }

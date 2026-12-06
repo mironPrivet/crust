@@ -254,6 +254,70 @@ pub trait TcpDialer: Send + Sync {
 /// SocketProtector-aware (Android `VpnService.protect(fd)` etc.).
 pub struct DirectDialer;
 
+/// Wraps any [`TcpDialer`] so every dialed TCP stream passes through a
+/// [`meow_transport::fragment::FragmentStream`], preserving `dialer-proxy`
+/// chaining and UDP delegation on the inner dialer.
+pub struct FragmentDialer {
+    inner: Arc<dyn TcpDialer>,
+    config: meow_transport::fragment::FragmentConfig,
+}
+
+impl FragmentDialer {
+    pub fn new(
+        inner: Arc<dyn TcpDialer>,
+        config: meow_transport::fragment::FragmentConfig,
+    ) -> Self {
+        Self { inner, config }
+    }
+}
+
+#[async_trait]
+impl TcpDialer for FragmentDialer {
+    async fn dial(&self, host: &str, port: u16, internal: bool) -> io::Result<Box<dyn Stream>> {
+        let stream = self.inner.dial(host, port, internal).await?;
+        Ok(Box::new(meow_transport::fragment::FragmentStream::new(
+            stream,
+            self.config.clone(),
+        )))
+    }
+
+    async fn dial_addr(&self, addr: SocketAddr, internal: bool) -> io::Result<Box<dyn Stream>> {
+        let stream = self.inner.dial_addr(addr, internal).await?;
+        Ok(Box::new(meow_transport::fragment::FragmentStream::new(
+            stream,
+            self.config.clone(),
+        )))
+    }
+
+    fn is_proxy(&self) -> bool {
+        self.inner.is_proxy()
+    }
+
+    fn front_hop(&self, host: &str, port: u16, network: Network) -> Option<Arc<dyn Proxy>> {
+        self.inner.front_hop(host, port, network)
+    }
+
+    async fn dial_udp_conn(
+        &self,
+        remote: UdpTarget,
+        internal: bool,
+    ) -> io::Result<Arc<dyn ProxyPacketConn>> {
+        self.inner.dial_udp_conn(remote, internal).await
+    }
+
+    fn supports_udp(&self) -> bool {
+        self.inner.supports_udp()
+    }
+
+    #[cfg(feature = "kcptun")]
+    async fn dial_udp_endpoint(
+        &self,
+        remote: SocketAddr,
+    ) -> io::Result<Box<dyn meow_transport::kcptun::SocketIo>> {
+        self.inner.dial_udp_endpoint(remote).await
+    }
+}
+
 #[async_trait]
 impl TcpDialer for DirectDialer {
     async fn dial(&self, host: &str, port: u16, _internal: bool) -> io::Result<Box<dyn Stream>> {

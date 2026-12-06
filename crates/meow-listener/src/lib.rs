@@ -12,24 +12,22 @@ pub mod sniffer;
     feature = "listener-mixed",
     feature = "listener-tproxy",
     feature = "listener-shadowsocks",
-    feature = "listener-anytls",
     feature = "listener-vless"
 ))]
 mod tcp_posture;
 
-#[cfg(any(feature = "listener-anytls", feature = "listener-vless"))]
+#[cfg(feature = "listener-vless")]
 mod pem;
 
 pub const DEFAULT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Process-wide monotonic timestamp in milliseconds. Used by UDP flow tables
-/// (SOCKS5-UDP, the shadowsocks listener, AnyTLS UoT and VLESS XUDP) for
+/// (SOCKS5-UDP, the shadowsocks listener, and VLESS XUDP) for
 /// idle eviction. The `START` instant is lazily initialized on the first
 /// call and never changes.
 #[cfg(any(
     feature = "listener-socks5",
     feature = "listener-shadowsocks",
-    feature = "listener-anytls",
     feature = "listener-vless"
 ))]
 pub(crate) fn monotonic_ms() -> u64 {
@@ -40,10 +38,6 @@ pub(crate) fn monotonic_ms() -> u64 {
         .as_millis() as u64
 }
 
-#[cfg(feature = "listener-anytls")]
-pub mod anytls;
-#[cfg(feature = "listener-anytls")]
-pub(crate) mod anytls_uot;
 #[cfg(feature = "listener-http")]
 pub mod http_proxy;
 #[cfg(feature = "listener-mixed")]
@@ -58,6 +52,7 @@ mod socks5_udp;
 pub mod tproxy;
 #[cfg(feature = "listener-tun")]
 pub mod tun;
+pub mod tunnel;
 #[cfg(feature = "listener-vless")]
 pub mod vless;
 #[cfg(feature = "listener-vless")]
@@ -68,13 +63,10 @@ pub(crate) mod vless_xudp;
 pub mod wireguard;
 
 /// First-payload sniff window shared by the userspace-stack inbounds
-/// (TUN lwIP, WireGuard smoltcp): the client's opening bytes double as
-/// the relay prefix after a TLS/HTTP sniff pass.
+/// (TUN lwIP, WireGuard smoltcp).
 #[cfg(any(feature = "listener-tun", feature = "listener-wireguard"))]
 pub(crate) mod stream_sniff;
 
-#[cfg(feature = "listener-anytls")]
-pub use anytls::{validate_listener_spec, AnytlsListener, AnytlsListenerSpec};
 #[cfg(feature = "listener-mixed")]
 pub use mixed::MixedListener;
 #[cfg(feature = "listener-shadowsocks")]
@@ -86,6 +78,7 @@ pub(crate) mod sniffer_quic;
 pub use tproxy::TProxyListener;
 #[cfg(feature = "listener-tun")]
 pub use tun::{OutboundBinding, TunListener, TunListenerConfig, TunReady, TunRouteScope, TunStack};
+pub use tunnel::TunnelForwardListener;
 #[cfg(feature = "listener-vless")]
 pub use vless::{
     validate_security_spec as validate_vless_security_spec, VlessFallbackLimit, VlessListener,

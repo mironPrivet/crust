@@ -231,6 +231,10 @@ impl ProxyAdapter for WrappedProxy {
     fn client_fingerprint(&self) -> Option<&str> {
         self.adapter.client_fingerprint()
     }
+
+    fn client_fingerprint_mlkem(&self) -> Option<bool> {
+        self.adapter.client_fingerprint_mlkem()
+    }
 }
 
 impl Proxy for WrappedProxy {
@@ -362,6 +366,10 @@ impl ProxyAdapter for ChainedProxy {
     /// Transparent marker — the baked fingerprint is the leaf's.
     fn client_fingerprint(&self) -> Option<&str> {
         self.inner.client_fingerprint()
+    }
+
+    fn client_fingerprint_mlkem(&self) -> Option<bool> {
+        self.inner.client_fingerprint_mlkem()
     }
 }
 
@@ -1061,6 +1069,16 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
                 plugin
             };
 
+            let ss_dialer: Arc<dyn meow_proxy::dialer::TcpDialer> =
+                if let Some(frag_cfg) = parse_fragment_opts(config)? {
+                    Arc::new(meow_proxy::dialer::FragmentDialer::new(
+                        Arc::clone(dialer),
+                        frag_cfg,
+                    ))
+                } else {
+                    Arc::clone(dialer)
+                };
+
             #[cfg_attr(not(feature = "mux"), allow(unused_mut))]
             let mut adapter = ShadowsocksAdapter::new(
                 name,
@@ -1072,7 +1090,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
                 plugin,
                 plugin_opts_str.as_deref(),
                 client_fingerprint.as_deref(),
-                Arc::clone(dialer),
+                ss_dialer,
             )
             .map_err(|e| format!("ss: {e}"))?;
             #[cfg(feature = "mux")]
@@ -1917,6 +1935,10 @@ fn parse_direct(
     } else if let Some(slot) = direct_slot {
         // No per-proxy `dns:` override — follow `dns.direct-nameserver`.
         adapter = adapter.with_direct_resolver_slot(Arc::clone(slot));
+    }
+
+    if let Some(frag_cfg) = parse_fragment_opts(config)? {
+        adapter = adapter.with_fragment(frag_cfg);
     }
 
     Ok(adapter)
@@ -3475,6 +3497,14 @@ fn parse_vless(
     // ── Build transport chain ──────────────────────────────────────────────
     let mut chain = TransportChain::empty();
 
+    if let Some(frag_cfg) = parse_fragment_opts(config)? {
+        let frag_layer = meow_transport::fragment::FragmentLayer::new(frag_cfg)
+            .map_err(|e| format!("vless: fragment layer error: {e}"))?;
+        chain.push(Box::new(frag_layer));
+    }
+
+    let alpn_wants_h3 = alpn.iter().any(|a| a.eq_ignore_ascii_case("h3"));
+
     if tls {
         use meow_transport::tls::{TlsConfig, TlsLayer};
         let sni = if servername.is_empty() {
@@ -3518,6 +3548,9 @@ fn parse_vless(
             TlsLayer::new(&tls_cfg).map_err(|e| format!("vless: TLS layer error: {e}"))?;
         chain.push(Box::new(tls_layer));
     }
+
+    #[cfg(feature = "hysteria2")]
+    let mut xhttp_h3_endpoint: Option<Arc<meow_proxy::XhttpH3Endpoint>> = None;
 
     match network {
         "tcp" => {} // no extra layer
@@ -3661,8 +3694,55 @@ fn parse_vless(
             chain.push(Box::new(HttpUpgradeLayer::new(hu_cfg)));
         }
         "xhttp" => {
-            let xhttp_cfg = parse_vless_xhttp_config(config, server, &servername, tls)?;
-            chain.push(Box::new(meow_transport::xhttp::XhttpLayer::new(xhttp_cfg)));
+            let mut xhttp_cfg = parse_vless_xhttp_config(config, server, &servername, tls)?;
+            if alpn_wants_h3 {
+                xhttp_cfg.h3 = true;
+            }
+            let download_opener = parse_vless_xhttp_download_opener(
+                name,
+                config,
+                server,
+                port,
+                &servername,
+                tls,
+                skip_cert_verify,
+                global_client_fingerprint,
+                dialer,
+            )?;
+            #[cfg(feature = "hysteria2")]
+            if xhttp_cfg.h3 && tls && !config.contains_key("reality-opts") {
+                let sni = if servername.is_empty() {
+                    server.to_string()
+                } else {
+                    servername.clone()
+                };
+                let mut ep = meow_proxy::XhttpH3Endpoint::new(
+                    server.to_string(),
+                    port,
+                    sni,
+                    skip_cert_verify,
+                    xhttp_cfg,
+                    Arc::clone(dialer),
+                );
+                if let Some(dl) = download_opener {
+                    ep = ep.with_download_opener(dl);
+                }
+                xhttp_h3_endpoint = Some(Arc::new(ep));
+            } else {
+                let mut layer = meow_transport::xhttp::XhttpLayer::new(xhttp_cfg);
+                if let Some(dl) = download_opener {
+                    layer = layer.with_download_opener(dl);
+                }
+                chain.push(Box::new(layer));
+            }
+            #[cfg(not(feature = "hysteria2"))]
+            {
+                let mut layer = meow_transport::xhttp::XhttpLayer::new(xhttp_cfg);
+                if let Some(dl) = download_opener {
+                    layer = layer.with_download_opener(dl);
+                }
+                chain.push(Box::new(layer));
+            }
         }
         _other => {
             return Err(
@@ -3685,6 +3765,10 @@ fn parse_vless(
     );
     #[cfg(feature = "vless-encryption")]
     adapter.set_encryption(vless_encryption);
+    #[cfg(feature = "hysteria2")]
+    if let Some(h3) = xhttp_h3_endpoint {
+        adapter = adapter.with_xhttp_h3(h3);
+    }
 
     #[cfg(feature = "mux")]
     if let Some(mux_options) = parse_mux_options(name, config)? {
@@ -4163,6 +4247,116 @@ pub fn check_mux_shape(
     Ok(())
 }
 
+/// Extract an `extra` object from `xhttp-opts`: accepts either an inline
+/// YAML/JSON object or a JSON-encoded string (as Remnawave / Xray links emit).
+#[cfg(feature = "vless")]
+fn parse_xhttp_extra(
+    xhttp_opts: Option<&serde_json::Value>,
+) -> std::result::Result<Option<serde_json::Value>, String> {
+    let Some(extra_val) = xhttp_opts.and_then(|o| o.get("extra")) else {
+        return Ok(None);
+    };
+    if extra_val.is_null() {
+        return Ok(None);
+    }
+    if extra_val.is_object() {
+        return Ok(Some(extra_val.clone()));
+    }
+    if let Some(s) = extra_val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let parsed: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("vless: invalid xhttp-opts.extra JSON: {e}"))?;
+        if !parsed.is_object() {
+            return Err("vless: xhttp-opts.extra JSON must be an object".into());
+        }
+        return Ok(Some(parsed));
+    }
+    Err("vless: xhttp-opts.extra must be an object or JSON string".into())
+}
+
+/// Look up a field across `xhttp-opts` and `xhttp-opts.extra` trying all `keys`.
+#[cfg(feature = "vless")]
+fn xhttp_lookup<'a>(
+    xhttp_opts: Option<&'a serde_json::Value>,
+    extra: Option<&'a serde_json::Value>,
+    keys: &[&str],
+) -> Option<&'a serde_json::Value> {
+    for source in [xhttp_opts, extra].into_iter().flatten() {
+        for &k in keys {
+            if let Some(v) = source.get(k) {
+                if !v.is_null() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "vless")]
+fn parse_xhttp_xmux(
+    xhttp_opts: Option<&serde_json::Value>,
+    extra: Option<&serde_json::Value>,
+) -> std::result::Result<meow_transport::xhttp::XmuxConfig, String> {
+    use meow_transport::xhttp::XmuxConfig;
+
+    let Some(xmux_val) = xhttp_lookup(xhttp_opts, extra, &["xmux"]) else {
+        return Ok(XmuxConfig::default());
+    };
+    let Some(obj) = xmux_val.as_object() else {
+        return Err("vless: xhttp-opts.xmux must be a mapping".into());
+    };
+    let get = |keys: &[&str]| -> Option<&serde_json::Value> {
+        keys.iter().find_map(|k| obj.get(*k)).filter(|v| !v.is_null())
+    };
+    let parse_usize_range = |keys: &[&str], label: &str| -> std::result::Result<(usize, usize), String> {
+        let Some(v) = get(keys) else {
+            return Ok((0, 0));
+        };
+        let (lo, hi) = parse_xhttp_range(v, label)?;
+        Ok((
+            usize::try_from(lo).map_err(|_| format!("vless: {label} too large"))?,
+            usize::try_from(hi).map_err(|_| format!("vless: {label} too large"))?,
+        ))
+    };
+    let max_concurrency =
+        parse_usize_range(&["max-concurrency", "maxConcurrency"], "xmux.max-concurrency")?;
+    let max_connections =
+        parse_usize_range(&["max-connections", "maxConnections"], "xmux.max-connections")?;
+    let c_max_reuse_times = parse_usize_range(
+        &["c-max-reuse-times", "cMaxReuseTimes"],
+        "xmux.c-max-reuse-times",
+    )?;
+    let h_max_request_times = parse_usize_range(
+        &["h-max-request-times", "hMaxRequestTimes"],
+        "xmux.h-max-request-times",
+    )?;
+    let h_max_reusable_secs = match get(&["h-max-reusable-secs", "hMaxReusableSecs"]) {
+        None => (0, 0),
+        Some(v) => parse_xhttp_range(v, "xmux.h-max-reusable-secs")?,
+    };
+    let h_keep_alive_period = match get(&["h-keep-alive-period", "hKeepAlivePeriod"]) {
+        None => 0,
+        Some(v) => v
+            .as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            .ok_or_else(|| "vless: invalid xmux.h-keep-alive-period".to_string())?,
+    };
+    let cfg = XmuxConfig {
+        max_concurrency,
+        max_connections,
+        c_max_reuse_times,
+        h_max_request_times,
+        h_max_reusable_secs,
+        h_keep_alive_period,
+    };
+    cfg.validate().map_err(|e| format!("vless: {e}"))?;
+    Ok(cfg)
+}
+
 #[cfg(feature = "vless")]
 fn parse_vless_xhttp_config(
     config: &HashMap<String, serde_json::Value>,
@@ -4173,8 +4367,10 @@ fn parse_vless_xhttp_config(
     use meow_transport::xhttp::{XhttpConfig, MAX_EXTRA_HEADERS, MAX_X_PADDING_BYTES};
 
     let xhttp_opts = config.get("xhttp-opts");
-    let path = xhttp_opts
-        .and_then(|o| o.get("path"))
+    let extra = parse_xhttp_extra(xhttp_opts)?;
+    let extra_ref = extra.as_ref();
+
+    let path = xhttp_lookup(xhttp_opts, extra_ref, &["path"])
         .and_then(|v| v.as_str())
         .unwrap_or("/")
         .to_string();
@@ -4183,7 +4379,7 @@ fn parse_vless_xhttp_config(
     } else {
         servername
     };
-    let hosts: Vec<String> = match xhttp_opts.and_then(|o| o.get("host")) {
+    let hosts: Vec<String> = match xhttp_lookup(xhttp_opts, extra_ref, &["host"]) {
         None => vec![fallback_host.to_string()],
         Some(value) if value.is_string() => {
             vec![value.as_str().expect("checked string").to_string()]
@@ -4207,27 +4403,25 @@ fn parse_vless_xhttp_config(
     }
     // An absent `mode` keeps the historical stream-one default — most
     // existing xhttp nodes (non-REALITY included) carry no mode key.
-    let mut mode: &str = xhttp_opts
-        .and_then(|o| o.get("mode"))
+    let mut mode: &str = xhttp_lookup(xhttp_opts, extra_ref, &["mode"])
         .and_then(|v| v.as_str())
         .unwrap_or("stream-one");
-    // A separate download endpoint (`download-settings`) is not implemented.
-    let split = xhttp_opts.is_some_and(|o| {
-        ["download-settings", "downloadSettings"]
-            .into_iter()
-            .any(|k| o.get(k).is_some_and(|v| !v.is_null()))
-    });
-    if split {
-        return Err("vless: xhttp download-settings is not implemented".into());
-    }
+    let has_download_settings = xhttp_lookup(
+        xhttp_opts,
+        extra_ref,
+        &["download-settings", "downloadSettings"],
+    )
+    .is_some();
     // Xray treats an empty mode as auto (splithttp/dialer.go): REALITY
-    // resolves to stream-one, everything else to packet-up.
-    //
-    // Caller contract: parse_vless already ran parse_vless_reality_opts
-    // upstream, so a present `reality-opts` key here is usable REALITY.
+    // resolves to stream-one (or stream-up when downloadSettings splits
+    // upload/download), everything else to packet-up.
     if mode.is_empty() || mode.eq_ignore_ascii_case("auto") {
         mode = if config.contains_key("reality-opts") {
-            "stream-one"
+            if has_download_settings {
+                "stream-up"
+            } else {
+                "stream-one"
+            }
         } else {
             "packet-up"
         };
@@ -4240,9 +4434,11 @@ fn parse_vless_xhttp_config(
             "vless: unsupported xhttp mode '{mode}'; expected auto, stream-one, stream-up or packet-up"
         ));
     }
-    let sc_max_each_post_bytes = match xhttp_opts
-        .and_then(|o| o.get("sc-max-each-post-bytes").or_else(|| o.get("scMaxEachPostBytes")))
-    {
+    let sc_max_each_post_bytes = match xhttp_lookup(
+        xhttp_opts,
+        extra_ref,
+        &["sc-max-each-post-bytes", "scMaxEachPostBytes"],
+    ) {
         None => (1_000_000usize, 1_000_000usize),
         Some(v) => {
             let (lo, hi) = parse_xhttp_range(v, "sc-max-each-post-bytes")?;
@@ -4255,21 +4451,37 @@ fn parse_vless_xhttp_config(
     if sc_max_each_post_bytes.0 == 0 || sc_max_each_post_bytes.1 > 64 * 1024 * 1024 {
         return Err("vless: sc-max-each-post-bytes must be within 1..=67108864".into());
     }
-    let sc_min_posts_interval_ms = match xhttp_opts.and_then(|o| {
-        o.get("sc-min-posts-interval-ms")
-            .or_else(|| o.get("scMinPostsIntervalMs"))
-    }) {
+    let sc_min_posts_interval_ms = match xhttp_lookup(
+        xhttp_opts,
+        extra_ref,
+        &["sc-min-posts-interval-ms", "scMinPostsIntervalMs"],
+    ) {
         None => (30u64, 30u64),
         Some(v) => parse_xhttp_range(v, "sc-min-posts-interval-ms")?,
     };
-    let extra_headers: Vec<(String, String)> = match xhttp_opts
-        .and_then(|o| o.get("headers"))
-        .and_then(|h| h.as_object())
+    let sc_max_buffered_posts = match xhttp_lookup(
+        xhttp_opts,
+        extra_ref,
+        &["sc-max-buffered-posts", "scMaxBufferedPosts"],
+    ) {
+        None => 30usize,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                .ok_or_else(|| "vless: invalid sc-max-buffered-posts".to_string())?;
+            usize::try_from(n)
+                .map_err(|_| "vless: sc-max-buffered-posts too large".to_string())?
+        }
+    };
+    let extra_headers: Vec<(String, String)> = match xhttp_lookup(
+        xhttp_opts,
+        extra_ref,
+        &["headers"],
+    )
+    .and_then(|h| h.as_object())
     {
         Some(m) => {
-            // Bound remotely-supplied header lists — the padding cap below
-            // covers the worst case, but a giant `headers` map is still
-            // attacker-chosen process memory (issue #648).
             if m.len() > MAX_EXTRA_HEADERS {
                 return Err(format!(
                     "vless: xhttp-opts.headers has {} entries (max {MAX_EXTRA_HEADERS})",
@@ -4286,13 +4498,25 @@ fn parse_vless_xhttp_config(
         }
         None => Vec::new(),
     };
-    let no_grpc_header = xhttp_opts
-        .and_then(|o| o.get("no-grpc-header"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let x_padding_bytes = if let Some(padding_val) =
-        xhttp_opts.and_then(|o| o.get("x-padding-bytes"))
-    {
+    let no_grpc_header = xhttp_lookup(
+        xhttp_opts,
+        extra_ref,
+        &["no-grpc-header", "noGRPCHeader"],
+    )
+    .and_then(serde_json::Value::as_bool)
+    .unwrap_or(false);
+    let no_sse_header = xhttp_lookup(
+        xhttp_opts,
+        extra_ref,
+        &["no-sse-header", "noSSEHeader", "noSseHeader"],
+    )
+    .and_then(serde_json::Value::as_bool)
+    .unwrap_or(false);
+    let x_padding_bytes = if let Some(padding_val) = xhttp_lookup(
+        xhttp_opts,
+        extra_ref,
+        &["x-padding-bytes", "xPaddingBytes"],
+    ) {
         if let Some(s) = padding_val.as_str() {
             let parts: Vec<&str> = s.split('-').collect();
             if parts.len() != 2 {
@@ -4316,8 +4540,6 @@ fn parse_vless_xhttp_config(
             if seq.len() != 2 {
                 return Err("vless: x-padding-bytes array must have 2 elements".into());
             }
-            // `try_from`, not `as usize` — on 32-bit targets a u64 that
-            // exceeds usize::MAX would wrap under the cap check.
             let min = usize::try_from(
                 seq[0]
                     .as_u64()
@@ -4345,9 +4567,6 @@ fn parse_vless_xhttp_config(
     } else {
         Some((100, 1000))
     };
-    // The padding becomes a `String` of `pad_len` bytes on every connect —
-    // unbounded, a provider/subscription node could abort the process via a
-    // remote health check or any routed dial (issue #648).
     if let Some((_, max)) = x_padding_bytes {
         if max > MAX_X_PADDING_BYTES {
             return Err(format!(
@@ -4355,6 +4574,7 @@ fn parse_vless_xhttp_config(
             ));
         }
     }
+    let xmux = parse_xhttp_xmux(xhttp_opts, extra_ref)?;
 
     Ok(XhttpConfig {
         path,
@@ -4364,9 +4584,165 @@ fn parse_vless_xhttp_config(
         mode: mode.to_ascii_lowercase(),
         sc_max_each_post_bytes,
         sc_min_posts_interval_ms,
+        sc_max_buffered_posts,
         no_grpc_header,
+        no_sse_header,
         x_padding_bytes,
+        xmux,
+        h3: false,
     })
+}
+
+/// Build an optional [`meow_transport::xhttp::XhttpDownloadOpener`] from
+/// `xhttp-opts.download-settings` / `xhttp-opts.downloadSettings` (or inside
+/// `xhttp-opts.extra`).
+#[cfg(feature = "vless")]
+#[allow(clippy::too_many_arguments)]
+fn parse_vless_xhttp_download_opener(
+    name: &str,
+    config: &HashMap<String, serde_json::Value>,
+    primary_server: &str,
+    primary_port: u16,
+    primary_servername: &str,
+    primary_tls: bool,
+    primary_skip_cert_verify: bool,
+    global_client_fingerprint: Option<&str>,
+    dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Option<Arc<dyn meow_transport::xhttp::XhttpDownloadOpener>>, String> {
+    let xhttp_opts = config.get("xhttp-opts");
+    let extra = parse_xhttp_extra(xhttp_opts)?;
+    let Some(dl_val) = xhttp_lookup(
+        xhttp_opts,
+        extra.as_ref(),
+        &["download-settings", "downloadSettings"],
+    ) else {
+        return Ok(None);
+    };
+    let Some(dl_obj) = dl_val.as_object() else {
+        return Err("vless: xhttp download-settings must be a mapping".into());
+    };
+
+    let dl_server = dl_obj
+        .get("server")
+        .or_else(|| dl_obj.get("address"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(primary_server);
+    let dl_port = dl_obj
+        .get("port")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(primary_port);
+    let dl_tls = match dl_obj.get("tls") {
+        Some(v) => v.as_bool().unwrap_or(primary_tls),
+        None => match dl_obj.get("security").and_then(|v| v.as_str()) {
+            Some("tls" | "reality") => true,
+            Some("none") => false,
+            _ => primary_tls,
+        },
+    };
+    let dl_servername = dl_obj
+        .get("servername")
+        .or_else(|| dl_obj.get("sni"))
+        .or_else(|| {
+            dl_obj
+                .get("tlsSettings")
+                .or_else(|| dl_obj.get("realitySettings"))
+                .and_then(|s| s.get("serverName").or_else(|| s.get("servername")))
+        })
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if primary_servername.is_empty() {
+            dl_server
+        } else {
+            primary_servername
+        });
+    let dl_skip_verify = dl_obj
+        .get("skip-cert-verify")
+        .or_else(|| dl_obj.get("allowInsecure"))
+        .or_else(|| dl_obj.get("tlsSettings").and_then(|s| s.get("allowInsecure")))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(primary_skip_cert_verify);
+    let dl_alpn: Vec<String> = dl_obj
+        .get("alpn")
+        .or_else(|| dl_obj.get("tlsSettings").and_then(|s| s.get("alpn")))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Build synthetic config map for reusing parse_vless_xhttp_config & reality parsing.
+    let mut dl_map: HashMap<String, serde_json::Value> = HashMap::new();
+    for (k, v) in dl_obj {
+        dl_map.insert(k.clone(), v.clone());
+    }
+    if let Some(ro) = dl_obj.get("realitySettings") {
+        dl_map.entry("reality-opts".to_string()).or_insert_with(|| ro.clone());
+    }
+    if let Some(xo) = dl_obj.get("xhttp-opts").or_else(|| dl_obj.get("xhttpSettings")) {
+        dl_map.insert("xhttp-opts".to_string(), xo.clone());
+    } else {
+        dl_map.insert("xhttp-opts".to_string(), dl_val.clone());
+    }
+
+    let dl_reality = parse_vless_reality_opts(name, &dl_map)?;
+    let dl_fp = resolve_node_client_fingerprint(
+        &dl_map,
+        "vless",
+        global_client_fingerprint,
+        dl_reality.is_some(),
+    )?;
+    let mut dl_xhttp_cfg = parse_vless_xhttp_config(&dl_map, dl_server, dl_servername, dl_tls)?;
+    let dl_use_h3 = dl_alpn.iter().any(|a| a.eq_ignore_ascii_case("h3"));
+    if dl_use_h3 {
+        dl_xhttp_cfg.h3 = true;
+    }
+
+    #[cfg(feature = "hysteria2")]
+    if dl_xhttp_cfg.h3 && dl_tls && dl_reality.is_none() {
+        let ep = meow_proxy::XhttpH3Endpoint::new(
+            dl_server.to_string(),
+            dl_port,
+            dl_servername.to_string(),
+            dl_skip_verify,
+            dl_xhttp_cfg,
+            Arc::clone(dialer),
+        );
+        return Ok(Some(Arc::new(ep)));
+    }
+
+    let mut prefix_chain = TransportChain::empty();
+    if let Some(frag_cfg) = parse_fragment_opts(&dl_map)? {
+        let frag_layer = meow_transport::fragment::FragmentLayer::new(frag_cfg)
+            .map_err(|e| format!("vless: download-settings fragment error: {e}"))?;
+        prefix_chain.push(Box::new(frag_layer));
+    }
+    if dl_tls {
+        use meow_transport::tls::{TlsConfig, TlsLayer};
+        let mut tls_cfg = TlsConfig::new(dl_servername);
+        tls_cfg.skip_cert_verify = dl_skip_verify;
+        tls_cfg.alpn = if dl_alpn.is_empty() {
+            vec!["h2".to_string()]
+        } else {
+            dl_alpn
+        };
+        tls_cfg.fingerprint = dl_fp;
+        tls_cfg.reality = dl_reality;
+        let tls_layer = TlsLayer::new(&tls_cfg)
+            .map_err(|e| format!("vless: download-settings TLS error: {e}"))?;
+        prefix_chain.push(Box::new(tls_layer));
+    }
+    let dl_layer = meow_transport::xhttp::XhttpLayer::new(dl_xhttp_cfg);
+    Ok(Some(Arc::new(meow_proxy::XhttpH2DownloadOpener::new(
+        dl_server,
+        dl_port,
+        Arc::clone(dialer),
+        prefix_chain,
+        dl_layer,
+    ))))
 }
 
 /// Parse an Xray-style range: an integer, `"min-max"`, or `[min, max]`.
@@ -4468,6 +4844,146 @@ fn default_transport_alpn(network: &str, alpn: Vec<String>) -> Vec<String> {
         "grpc" | "h2" | "xhttp" => vec!["h2".to_string()],
         _ => alpn,
     }
+}
+
+/// Parse a single `tls-fragment` / `fragment` YAML/JSON value (boolean or mapping).
+pub(crate) fn parse_fragment_value(
+    v: &serde_json::Value,
+) -> std::result::Result<Option<meow_transport::fragment::FragmentConfig>, String> {
+    use meow_transport::fragment::{FragmentConfig, FragmentPackets, FragmentRange};
+
+    if v.is_null() || v.as_bool() == Some(false) {
+        return Ok(None);
+    }
+    if v.as_bool() == Some(true) {
+        return Ok(Some(FragmentConfig::new(
+            FragmentPackets::TlsHello,
+            FragmentRange::new(10, 50),
+            FragmentRange::new(1, 5),
+            FragmentRange::default(),
+        )));
+    }
+    parse_fragment_mapping(v)
+}
+
+fn parse_fragment_mapping(
+    val: &serde_json::Value,
+) -> std::result::Result<Option<meow_transport::fragment::FragmentConfig>, String> {
+    use meow_transport::fragment::{FragmentConfig, FragmentPackets, FragmentRange};
+
+    fn parse_range_val(
+        val: &serde_json::Value,
+        field: &str,
+    ) -> std::result::Result<FragmentRange, String> {
+        match val {
+            serde_json::Value::Null => Ok(FragmentRange::default()),
+            serde_json::Value::Number(n) => {
+                let v = n
+                    .as_u64()
+                    .and_then(|u| u32::try_from(u).ok())
+                    .ok_or_else(|| format!("fragment.{field}: invalid integer"))?;
+                Ok(FragmentRange::new(v, v))
+            }
+            serde_json::Value::String(s) => {
+                FragmentRange::parse(s).map_err(|e| format!("fragment.{field}: {e}"))
+            }
+            _ => Err(format!("fragment.{field} must be a string or integer")),
+        }
+    }
+
+    fn parse_range_list(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        list_keys: &[&str],
+        single_keys: &[&str],
+        default: FragmentRange,
+    ) -> std::result::Result<Vec<FragmentRange>, String> {
+        for list_key in list_keys {
+            if let Some(arr) = obj.get(*list_key).and_then(serde_json::Value::as_array) {
+                if !arr.is_empty() {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        out.push(parse_range_val(item, list_key)?);
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+        for key in single_keys {
+            if let Some(val) = obj.get(*key) {
+                if !val.is_null() {
+                    return Ok(vec![parse_range_val(val, key)?]);
+                }
+            }
+        }
+        Ok(vec![default])
+    }
+
+    let Some(obj) = val.as_object() else {
+        return Err("tls-fragment/fragment must be a boolean or mapping".into());
+    };
+
+    let packets = match obj.get("packets") {
+        None | Some(serde_json::Value::Null) => FragmentPackets::TlsHello,
+        Some(serde_json::Value::String(s)) => {
+            FragmentPackets::parse(s).map_err(|e| format!("fragment.packets: {e}"))?
+        }
+        Some(serde_json::Value::Number(n)) => {
+            let v = n
+                .as_u64()
+                .ok_or_else(|| "fragment.packets: invalid integer".to_string())?;
+            FragmentPackets::parse(&v.to_string()).map_err(|e| format!("fragment.packets: {e}"))?
+        }
+        Some(_) => return Err("fragment.packets must be a string or integer".into()),
+    };
+
+    let lengths = parse_range_list(obj, &["lengths"], &["length"], FragmentRange::new(10, 50))?;
+    let delays = parse_range_list(
+        obj,
+        &["delays", "intervals"],
+        &["interval", "delay"],
+        FragmentRange::new(1, 5),
+    )?;
+    let max_split = match obj.get("max-split").or_else(|| obj.get("maxSplit")) {
+        None | Some(serde_json::Value::Null) => FragmentRange::default(),
+        Some(v) => parse_range_val(v, "max-split")?,
+    };
+
+    let cfg = FragmentConfig {
+        packets,
+        lengths,
+        delays,
+        max_split,
+    };
+    cfg.validate().map_err(|e| format!("fragment: {e}"))?;
+    Ok(Some(cfg))
+}
+
+/// Parse per-proxy TLS/TCP fragmentation config (`tls-fragment`, `fragment`, or
+/// Xray-style `finalmask.tcp[].type == "fragment"`).
+fn parse_fragment_opts(
+    config: &HashMap<String, serde_json::Value>,
+) -> std::result::Result<Option<meow_transport::fragment::FragmentConfig>, String> {
+    if let Some(v) = config
+        .get("tls-fragment")
+        .or_else(|| config.get("fragment"))
+    {
+        return parse_fragment_value(v);
+    }
+    if let Some(fm) = config.get("finalmask") {
+        let Some(tcp) = fm.get("tcp").and_then(serde_json::Value::as_array) else {
+            return Ok(None);
+        };
+        for mask in tcp {
+            let kind = mask
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if kind == "fragment" {
+                return parse_fragment_mapping(mask.get("settings").unwrap_or(mask));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Drop `ech-opts` from a REALITY connection. mihomo's `StreamTLSConn` takes
@@ -5816,11 +6332,10 @@ mod tests {
             "reality-opts:\n  public-key: k\nxhttp-opts:\n  mode: auto\n  download-settings:\n    path: /d\n",
             "reality-opts:\n  public-key: k\nxhttp-opts:\n  mode: auto\n  downloadSettings:\n    path: /d\n",
         ] {
-            assert!(
+            let parsed =
                 parse_vless_xhttp_config(&proxy_config(yaml), "203.0.113.7", "cdn.example.com", true)
-                    .is_err(),
-                "download-settings is not implemented"
-            );
+                    .expect("download-settings with REALITY auto resolves to stream-up");
+            assert_eq!(parsed.mode, "stream-up");
         }
 
         for tls in ["xhttp-opts:\n  mode: auto\n", "xhttp-opts:\n  mode: ''\n"] {
@@ -9013,5 +9528,129 @@ tls: true
             .err()
             .expect("connect_over on a dns leaf must fail");
         assert!(err.to_string().contains("dns"), "{err}");
+    }
+
+    #[test]
+    fn parse_vless_tls_fragment_and_finalmask() {
+        use meow_transport::fragment::{FragmentPackets, FragmentRange};
+
+        let cfg = proxy_config(
+            "tls-fragment:\n  packets: tlshello\n  length: 10-50\n  interval: 1-5\n  max-split: 3-6\n",
+        );
+        let frag = parse_fragment_opts(&cfg).unwrap().unwrap();
+        assert_eq!(frag.packets, FragmentPackets::TlsHello);
+        assert_eq!(frag.lengths, vec![FragmentRange::new(10, 50)]);
+        assert_eq!(frag.delays, vec![FragmentRange::new(1, 5)]);
+        assert_eq!(frag.max_split, FragmentRange::new(3, 6));
+
+        let cfg_bool = proxy_config("tls-fragment: true\n");
+        let frag_bool = parse_fragment_opts(&cfg_bool).unwrap().unwrap();
+        assert_eq!(frag_bool.packets, FragmentPackets::TlsHello);
+
+        let cfg_range = proxy_config("fragment:\n  packets: 1-3\n  length: 20-40\n  delay: 0\n");
+        let frag_range = parse_fragment_opts(&cfg_range).unwrap().unwrap();
+        assert_eq!(frag_range.packets, FragmentPackets::Range { from: 1, to: 3 });
+
+        let cfg_all_zero = proxy_config("fragment:\n  packets: 0\n  lengths: [\"1-3\", \"5-10\", \"20-40\"]\n  intervals: [\"1-2\", \"5-10\"]\n");
+        let frag_all = parse_fragment_opts(&cfg_all_zero).unwrap().unwrap();
+        assert_eq!(frag_all.packets, FragmentPackets::All);
+        assert_eq!(
+            frag_all.lengths,
+            vec![
+                FragmentRange::new(1, 3),
+                FragmentRange::new(5, 10),
+                FragmentRange::new(20, 40),
+            ]
+        );
+        assert_eq!(
+            frag_all.delays,
+            vec![FragmentRange::new(1, 2), FragmentRange::new(5, 10)]
+        );
+
+        let cfg_fm = proxy_config(
+            "finalmask:\n  tcp:\n    - type: fragment\n      settings:\n        packets: tlshello\n        lengths: [\"10-20\", \"100-200\"]\n        delays: [\"1-2\", \"4-8\"]\n        maxSplit: 4\n",
+        );
+        let frag_fm = parse_fragment_opts(&cfg_fm).unwrap().unwrap();
+        assert_eq!(frag_fm.packets, FragmentPackets::TlsHello);
+        assert_eq!(
+            frag_fm.lengths,
+            vec![FragmentRange::new(10, 20), FragmentRange::new(100, 200)]
+        );
+        assert_eq!(
+            frag_fm.delays,
+            vec![FragmentRange::new(1, 2), FragmentRange::new(4, 8)]
+        );
+        assert_eq!(frag_fm.max_split, FragmentRange::new(4, 4));
+    }
+
+    #[test]
+    fn parse_direct_with_fragment_wires_adapter() {
+        use meow_transport::fragment::{FragmentPackets, FragmentRange};
+
+        let cfg = proxy_config(
+            "tls-fragment:\n  packets: tlshello\n  length: 10-30\n  interval: 2-5\n",
+        );
+        let adapter = parse_direct("direct-frag", &cfg, true, None).unwrap();
+        let frag = adapter.fragment_config().expect("direct fragment wired");
+        assert_eq!(frag.packets, FragmentPackets::TlsHello);
+        assert_eq!(frag.lengths, vec![FragmentRange::new(10, 30)]);
+        assert_eq!(frag.delays, vec![FragmentRange::new(2, 5)]);
+
+        let cfg_fm = proxy_config(
+            "finalmask:\n  tcp:\n    - type: fragment\n      settings:\n        packets: \"1-3\"\n        length: 50-100\n        delay: 1-2\n",
+        );
+        let adapter_fm = parse_direct("direct-fm", &cfg_fm, true, None).unwrap();
+        let frag_fm = adapter_fm
+            .fragment_config()
+            .expect("direct finalmask wired");
+        assert_eq!(frag_fm.packets, FragmentPackets::Range { from: 1, to: 3 });
+    }
+
+    #[cfg(feature = "vless")]
+    #[test]
+    fn parse_vless_xhttp_extra_xmux_download_and_h3() {
+        // 1) Remnawave-style `extra` as a JSON string with camelCase fields + xmux.
+        let cfg = proxy_config(
+            "xhttp-opts:\n  path: /split\n  mode: packet-up\n  extra: '{\"xPaddingBytes\":\"120-240\",\"noGRPCHeader\":true,\"noSSEHeader\":true,\"scMaxEachPostBytes\":\"500000-1000000\",\"scMinPostsIntervalMs\":\"10-30\",\"scMaxBufferedPosts\":20,\"xmux\":{\"maxConnections\":\"2-4\",\"hMaxRequestTimes\":\"600-900\",\"hMaxReusableSecs\":\"1800-3000\",\"hKeepAlivePeriod\":30}}'\n",
+        );
+        let parsed = parse_vless_xhttp_config(&cfg, "198.51.100.1", "cdn.example", true)
+            .expect("extra JSON string parses");
+        assert_eq!(parsed.path, "/split");
+        assert_eq!(parsed.mode, "packet-up");
+        assert_eq!(parsed.x_padding_bytes, Some((120, 240)));
+        assert!(parsed.no_grpc_header);
+        assert!(parsed.no_sse_header);
+        assert_eq!(parsed.sc_max_each_post_bytes, (500_000, 1_000_000));
+        assert_eq!(parsed.sc_min_posts_interval_ms, (10, 30));
+        assert_eq!(parsed.sc_max_buffered_posts, 20);
+        assert_eq!(parsed.xmux.max_connections, (2, 4));
+        assert_eq!(parsed.xmux.h_max_request_times, (600, 900));
+        assert_eq!(parsed.xmux.h_max_reusable_secs, (1800, 3000));
+        assert_eq!(parsed.xmux.h_keep_alive_period, 30);
+
+        // 2) Full VLESS XHTTP node with ALPN h3 + separate download-settings.
+        let node = proxy_config(
+            r#"name: vless-xhttp-h3
+type: vless
+server: 198.51.100.1
+port: 443
+uuid: 11111111-1111-1111-1111-111111111111
+tls: true
+servername: up.example.com
+alpn: [h3]
+network: xhttp
+xhttp-opts:
+  path: /up
+  mode: stream-up
+  download-settings:
+    server: 198.51.100.2
+    port: 8443
+    tls: true
+    servername: dl.example.com
+    path: /dl
+"#,
+        );
+        let proxy = parse_proxy(&node).expect("VLESS XHTTP H3 + download-settings parses");
+        assert_eq!(proxy.name(), "vless-xhttp-h3");
     }
 }
