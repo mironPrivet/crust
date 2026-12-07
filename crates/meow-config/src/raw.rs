@@ -1157,7 +1157,7 @@ pub struct RawConfig {
     pub profile: Option<RawProfile>,
     /// `ntp:` — mihomo's protocol-clock sync service ([`RawNtp`]).
     pub ntp: Option<RawNtp>,
-    /// `hints:` — opt-in In-Band Node Overload Hints (TASK-1.5c).
+    /// `hints:` — opt-in In-Band Node Overload Hints.
     /// When absent, VLESS outbounds do NOT advertise hint support (preserving
     /// compatibility with pre-1.5x xrust servers). When present (e.g.
     /// `hints: {}`), defaults to enabled unless `enabled: false`.
@@ -1170,7 +1170,7 @@ pub struct RawConfig {
     pub extra: BTreeMap<String, UnknownYamlValue>,
 }
 
-/// The `hints:` section — opt-in In-Band Node Overload Hints (TASK-1.5c).
+/// The `hints:` section — opt-in In-Band Node Overload Hints.
 ///
 /// Presence of this section enables VLESS client capability advertisement
 /// (`CAP_V1`) unless `enabled: false` (or alias `enable: false`) is set.

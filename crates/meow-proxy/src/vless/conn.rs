@@ -83,7 +83,7 @@ pub struct VlessConn {
     /// before waiting for the server response.
     pub(crate) header_needs_flush: bool,
     /// Optional per-node hint cache slot to record server overload hints
-    /// piggybacked in VLESS response `Addons` (TASK-1.5c).
+    /// piggybacked in VLESS response `Addons`.
     pub(crate) hint_slot: Option<Arc<NodeHintSlot>>,
 }
 

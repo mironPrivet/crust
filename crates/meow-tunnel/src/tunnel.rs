@@ -2389,7 +2389,7 @@ impl Tunnel {
         flush
     }
 
-    /// Fast Rebind (TASK-1.4b): the host moved to another network
+    /// Fast Rebind: the host moved to another network
     /// (`meow_common::net_change`) — Wi-Fi ↔ LTE, another access point, a
     /// new local address or gateway. Every socket opened on the old network
     /// is dead, and waiting for keepalives or QUIC idle timeouts to notice
@@ -4320,7 +4320,7 @@ mod tests {
         );
     }
 
-    /// TASK-1.4b: a network change resets every adapter's sessions,
+    /// Fast Rebind: a network change resets every adapter's sessions,
     /// cancels tracked TCP, closes UDP and clears the DNS answer cache.
     #[tokio::test]
     async fn network_change_flush_tears_down_sessions_and_dns_cache() {

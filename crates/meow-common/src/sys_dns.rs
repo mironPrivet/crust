@@ -1,5 +1,5 @@
 //! OS-level DNS server discovery for `system` and `dhcp://<iface>` upstreams
-//! (TASK-3.3).
+//!.
 //!
 //! - [`discover_system_dns`]: reads the OS system resolvers:
 //!   - Linux: `/etc/resolv.conf`, falling through to

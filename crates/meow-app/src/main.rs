@@ -1888,7 +1888,7 @@ async fn run(
     // start at all over a third-party feed being down.
     meow_config::proxy_provider::spawn_deferred_initial_fetches(&proxy_providers);
 
-    // Fast Rebind (TASK-1.4b): on a network change (OS monitor on Linux,
+    // Fast Rebind: on a network change (OS monitor on Linux,
     // `POST /network/changed` everywhere) tear down every session opened on
     // the old network so traffic recovers at once instead of after
     // keepalive/idle timeouts. Other consumers (system/DHCP DNS refresh)

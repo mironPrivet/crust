@@ -359,7 +359,7 @@ mod tests {
         let meta = Metadata::default();
         assert_eq!(g.unwrap_proxy(&meta, false).unwrap().name(), "a");
 
-        // Server A reports heavy bandwidth + CPU overload via TASK-1.5 hint channel.
+        // Server A reports heavy bandwidth + CPU overload via the hint channel.
         let hot = xcommon::hints::NodeHint::from_metrics(
             Some(0.92),
             0.90,

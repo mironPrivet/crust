@@ -2185,7 +2185,7 @@ async fn flush_dns_cache(State(state): State<Arc<AppState>>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-/// `POST /network/changed` — Fast Rebind hook (TASK-1.4b) for embedders
+/// `POST /network/changed` — Fast Rebind hook for embedders
 /// that learn about network switches from the platform (Android
 /// `ConnectivityManager`, iOS `NWPathMonitor`) or hosts without the Linux
 /// rtnetlink monitor: publishes a `meow_common::net_change` notification

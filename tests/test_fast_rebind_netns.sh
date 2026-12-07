@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast Rebind (TASK-1.4b) end-to-end check: runs the crust binary inside a
+# Fast Rebind end-to-end check: runs the crust binary inside a
 # private network namespace (unshare -rn, no root needed; the host's
 # interfaces, routes and DNS are never touched), opens relays through its
 # mixed port, then simulates Wi-Fi -> LTE, DHCP renumbering, an AP flap and

@@ -91,7 +91,7 @@ pub struct ProxyProvider {
     /// and rebuild the provider rather than reuse stale adapters.
     global_client_fingerprint: Option<String>,
     /// Whether the config's top-level `hints:` section enables VLESS In-Band
-    /// Hints advertisement (TASK-1.5c). Baked into VLESS adapters at parse
+    /// Hints advertisement. Baked into VLESS adapters at parse
     /// time, so flipping it fails `matches_def_with_hints` and rebuilds.
     hints_enabled: bool,
     /// Registry every provider node's `dialer-proxy` resolves against

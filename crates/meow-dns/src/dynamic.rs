@@ -1,5 +1,5 @@
 //! Dynamic DNS upstreams (`system` and `dhcp://<iface>`) with automatic
-//! network-change refresh via `meow_common::net_change` (TASK-3.3).
+//! network-change refresh via `meow_common::net_change`.
 
 use std::future::Future;
 use std::net::SocketAddr;

@@ -1,5 +1,5 @@
 //! Integration and isolated Linux netns tests for `system` and `dhcp://<iface>`
-//! dynamic DNS upstreams and `meow_common::net_change` integration (TASK-3.3).
+//! dynamic DNS upstreams and `meow_common::net_change` integration.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -335,7 +335,7 @@ async fn netns_dhcp_inform_and_interface_switch() {
     )
     .await;
 
-    // Start the real Linux rtnetlink monitor from TASK-1.4b.
+    // Start the real Linux rtnetlink monitor.
     let _monitor = net_change::spawn_monitor().expect("spawn rtnetlink monitor");
     let mut rx = net_change::subscribe();
 

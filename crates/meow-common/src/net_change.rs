@@ -1,4 +1,4 @@
-//! Network-change notifications for Fast Rebind (TASK-1.4b).
+//! Network-change notifications for Fast Rebind.
 //!
 //! When the host moves to another network (Wi-Fi ↔ LTE, one Wi-Fi access
 //! point to another, a new local IP or gateway) every socket opened on the
@@ -20,7 +20,7 @@
 //! let mut rx = meow_common::net_change::subscribe();
 //! while rx.changed().await.is_ok() {
 //!     let change = *rx.borrow_and_update();
-//!     // e.g. re-read the system/DHCP resolvers (TASK-3.3)
+//!     // e.g. re-read the system/DHCP resolvers
 //!     let _ = change.generation;
 //! }
 //! # }

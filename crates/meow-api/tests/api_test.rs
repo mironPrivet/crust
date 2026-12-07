@@ -7611,7 +7611,7 @@ async fn flush_dns_cache_returns_no_content() {
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 }
 
-// ── Fast Rebind hook (TASK-1.4b) ─────────────────────────────────
+// ── Fast Rebind hook ─────────────────────────────────
 
 /// POST /network/changed publishes a network-change notification at once.
 #[tokio::test]
