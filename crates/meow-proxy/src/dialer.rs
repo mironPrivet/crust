@@ -280,10 +280,7 @@ pub struct FinalmaskDialer {
 }
 
 impl FinalmaskDialer {
-    pub fn new(
-        inner: Arc<dyn TcpDialer>,
-        masks: meow_transport::finalmask::TcpMasks,
-    ) -> Self {
+    pub fn new(inner: Arc<dyn TcpDialer>, masks: meow_transport::finalmask::TcpMasks) -> Self {
         Self { inner, masks }
     }
 }

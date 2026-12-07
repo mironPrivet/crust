@@ -644,9 +644,14 @@ mod tests {
             let mut client_qcfg = build_quiche_config(&cfg).expect("build_quiche_config");
 
             let scid = quiche::ConnectionId::from_ref(&[0x11; 8]);
-            let mut client =
-                quiche::connect(Some("hy2.example"), &scid, client_addr, server_addr, &mut client_qcfg)
-                    .expect("quiche connect");
+            let mut client = quiche::connect(
+                Some("hy2.example"),
+                &scid,
+                client_addr,
+                server_addr,
+                &mut client_qcfg,
+            )
+            .expect("quiche connect");
 
             // Feed all client Initial datagrams to a real quiche server and drive
             // one server flight so BoringSSL parses the TLS ClientHello + QUIC
@@ -679,7 +684,11 @@ mod tests {
                     .expect("parse QUIC Initial header");
                 if !saw_initial {
                     assert_eq!(hdr.ty, quiche::Type::Initial);
-                    assert_eq!(hdr.version, spec.version, "profile {:?}: QUIC version", profile);
+                    assert_eq!(
+                        hdr.version, spec.version,
+                        "profile {:?}: QUIC version",
+                        profile
+                    );
                     saw_initial = true;
                 }
                 server
@@ -698,53 +707,53 @@ mod tests {
             let tp = server
                 .peer_transport_params()
                 .expect("server decoded client transport parameters");
-            assert_eq!(tp.max_idle_timeout, spec.max_idle_timeout_ms, "profile {:?}", profile);
-            assert_eq!(tp.initial_max_data, spec.initial_max_data, "profile {:?}", profile);
             assert_eq!(
-                tp.initial_max_stream_data_bidi_local,
-                spec.initial_max_stream_data_bidi_local,
+                tp.max_idle_timeout, spec.max_idle_timeout_ms,
                 "profile {:?}",
                 profile
             );
             assert_eq!(
-                tp.initial_max_stream_data_bidi_remote,
-                spec.initial_max_stream_data_bidi_remote,
+                tp.initial_max_data, spec.initial_max_data,
                 "profile {:?}",
                 profile
             );
             assert_eq!(
-                tp.initial_max_stream_data_uni,
-                spec.initial_max_stream_data_uni,
+                tp.initial_max_stream_data_bidi_local, spec.initial_max_stream_data_bidi_local,
                 "profile {:?}",
                 profile
             );
             assert_eq!(
-                tp.initial_max_streams_bidi,
-                spec.initial_max_streams_bidi,
+                tp.initial_max_stream_data_bidi_remote, spec.initial_max_stream_data_bidi_remote,
                 "profile {:?}",
                 profile
             );
             assert_eq!(
-                tp.initial_max_streams_uni,
-                spec.initial_max_streams_uni,
+                tp.initial_max_stream_data_uni, spec.initial_max_stream_data_uni,
                 "profile {:?}",
                 profile
             );
             assert_eq!(
-                tp.active_conn_id_limit,
-                spec.active_connection_id_limit,
+                tp.initial_max_streams_bidi, spec.initial_max_streams_bidi,
                 "profile {:?}",
                 profile
             );
             assert_eq!(
-                tp.max_udp_payload_size,
-                spec.max_udp_payload_size,
+                tp.initial_max_streams_uni, spec.initial_max_streams_uni,
                 "profile {:?}",
                 profile
             );
             assert_eq!(
-                tp.disable_active_migration,
-                spec.disable_active_migration,
+                tp.active_conn_id_limit, spec.active_connection_id_limit,
+                "profile {:?}",
+                profile
+            );
+            assert_eq!(
+                tp.max_udp_payload_size, spec.max_udp_payload_size,
+                "profile {:?}",
+                profile
+            );
+            assert_eq!(
+                tp.disable_active_migration, spec.disable_active_migration,
                 "profile {:?}",
                 profile
             );

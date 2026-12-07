@@ -148,7 +148,10 @@ impl FinalmaskLayer {
 #[async_trait::async_trait]
 impl Transport for FinalmaskLayer {
     async fn connect(&self, stream: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
-        Ok(Box::new(MaskedStream::new(stream, self.masks.session(false))))
+        Ok(Box::new(MaskedStream::new(
+            stream,
+            self.masks.session(false),
+        )))
     }
 
     fn as_any(&self) -> Option<&dyn Any> {
