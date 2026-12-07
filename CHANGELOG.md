@@ -8,6 +8,23 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-07 (CRUST)
+
+#### Что нового
+- Полный стек `finalmask` (TCP и UDP), общий с xrust крейт `xcommon`.
+- QUIC/HTTP3-отпечатки браузеров.
+- Быстрая смена сети (Fast Rebind), `POST /network/changed`.
+- DNS-апстримы `system` и `dhcp://<iface>`.
+- Реактивные `url-test` / `fallback` / `load-balance` и подсказки о перегрузе от xrust-серверов.
+- `meow-cli doctor` и `GET /doctor`.
+- Доработки инбаундов и TUN.
+- **Исправлено:** в стандартной сборке снова есть VLESS Encryption (в v0.30.0 её не было).
+
+#### Важно
+- **Глубокое ревью (TASK-4.1) ещё не проводилось.**
+- GitHub Actions не запускался (блокировка по оплате): всё проверено локально, сборки под macOS нет.
+- Оптимизации TUN под Windows/macOS не замерялись и на этих системах не запускались.
+
 ### Added
 
 - `dns.respect-rules` — mihomo's key, now honoured: every nameserver entry
