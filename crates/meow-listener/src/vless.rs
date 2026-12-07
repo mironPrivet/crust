@@ -927,6 +927,7 @@ fn build_tcp_metadata(
         in_name: in_name.into(),
         in_port,
         in_user: Some(user.clone()),
+        dscp: Some(0),
         ..Default::default()
     };
     if let Some(ov) = route_override {

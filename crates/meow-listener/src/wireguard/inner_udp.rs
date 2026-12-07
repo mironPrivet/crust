@@ -73,6 +73,8 @@ pub(super) struct FlowArgs {
     /// Inner destination the peer dialed; replies are built *from*
     /// this (the flow answers as the destination the client wrote to).
     pub orig_dst: SocketAddr,
+    /// 6-bit DSCP extracted from the decrypted inner IP packet header.
+    pub dscp: u8,
     pub udp_timeout: Duration,
     pub inner_mtu: usize,
     /// Actor-bound reply queue: `(slot, wire-ready inner IP packet)`.
@@ -94,6 +96,7 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
         slot,
         client,
         orig_dst,
+        dscp,
         udp_timeout,
         inner_mtu,
         inject_tx,
@@ -112,6 +115,7 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
         dst_port: orig_dst.port(),
         in_name: in_name.as_ref().into(),
         in_port,
+        dscp: Some(dscp),
         ..Default::default()
     };
     // The named listener's `proxy:`/`rule:` override stamps before the
@@ -206,8 +210,11 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
             }
         }
     });
+    // Guard `reply_task` so aborting/dropping `run_flow` never leaks the
+    // downstream reader task or its 64 KiB receive buffer.
+    let _reply_guard = crate::AbortOnDrop(reply_task.abort_handle());
 
-    let idle = sleep_until(TokioInstant::now() + udp_timeout);
+    let idle = sleep_until(next_deadline(udp_timeout));
     tokio::pin!(idle);
     let result = loop {
         tokio::select! {
@@ -230,7 +237,7 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
                     };
                     match write_result {
                         Ok(n) if n == data.len() => {
-                            idle.as_mut().reset(TokioInstant::now() + udp_timeout);
+                            idle.as_mut().reset(next_deadline(udp_timeout));
                         }
                         Ok(n) => {
                             break Err(format!(
@@ -253,7 +260,7 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
                     // client. Oversize replies drop inside build_reply.
                     if let Some(pkt) = build_reply(orig_dst, client, &data, inner_mtu) {
                         match inject_tx.try_send((slot, pkt)) {
-                            Ok(()) => idle.as_mut().reset(TokioInstant::now() + udp_timeout),
+                            Ok(()) => idle.as_mut().reset(next_deadline(udp_timeout)),
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 debug!("wg {in_name}: UDP reply inject queue full: dropping reply to {client}");
                             }
@@ -279,6 +286,15 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
     reply_task.abort();
     let _ = conn.close();
     result
+}
+
+/// `Instant + Duration` panics when the deadline leaves the representable
+/// range — clamp absurd `udp-timeout` values to a far-future deadline
+/// instead of crashing the flow task (matches `tproxy/udp.rs`).
+fn next_deadline(udp_timeout: Duration) -> TokioInstant {
+    TokioInstant::now()
+        .checked_add(udp_timeout)
+        .unwrap_or_else(|| TokioInstant::now() + Duration::from_secs(86400 * 30))
 }
 
 /// Wrap `payload` in an inner UDP datagram `from` → `to` (both same

@@ -604,6 +604,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         dst_ip: Some(dst.ip()),
         dst_port: dst.port(),
         in_name: in_name.into(),
+        dscp: Some(0),
         ..Default::default()
     };
     // A named entry's `proxy`/`rule` override stamps before sniffing and

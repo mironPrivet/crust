@@ -1270,6 +1270,7 @@ impl TunListener {
                                 dst_ip: Some(dst.ip()),
                                 dst_port: dst.port(),
                                 in_name: name.as_str().into(),
+                                dscp: Some(0),
                                 ..Default::default()
                             };
                             if let Some(ov) = route_override {
@@ -1649,6 +1650,7 @@ async fn handle_tcp_flow(
         dst_ip: Some(dst.ip()),
         dst_port: dst.port(),
         in_name: in_name.into(),
+        dscp: Some(0),
         ..Default::default()
     };
     // The named entry's `proxy`/`rule` override stamps before sniffing

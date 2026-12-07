@@ -109,6 +109,7 @@ pub(super) mod flow {
             dst_port: orig_dst.port(),
             in_name: in_name.into(),
             in_port,
+            dscp: Some(0),
             ..Default::default()
         };
         // The named listener's `proxy:`/`rule:` override stamps before
@@ -213,6 +214,10 @@ pub(super) mod flow {
                 }
             }
         });
+        // Guard `reply_task` so aborting/dropping `relay_udp_flow` (shutdown
+        // or eviction) never leaks the downstream reader task or its 64 KiB
+        // receive buffer.
+        let _reply_guard = crate::AbortOnDrop(reply_task.abort_handle());
 
         let idle = sleep_until(next_deadline(udp_timeout));
         tokio::pin!(idle);
@@ -351,6 +356,9 @@ mod linux {
     struct FlowEntry {
         tx: mpsc::Sender<Vec<u8>>,
         queued_bytes: Arc<AtomicUsize>,
+        /// Aborts the flow task immediately when the entry is evicted or
+        /// when `FlowDispatch` drops on listener shutdown.
+        _task: crate::AbortOnDrop,
     }
 
     /// The flow table and inbound dispatch, owned by `run_udp`'s loop so no
@@ -496,13 +504,6 @@ mod linux {
             let (tx, rx) = mpsc::channel(FLOW_QUEUE);
             let queued_bytes = Arc::new(AtomicUsize::new(data.len()));
             tx.try_send(data).expect("fresh flow queue has capacity");
-            self.flows.insert(
-                key,
-                FlowEntry {
-                    tx,
-                    queued_bytes: Arc::clone(&queued_bytes),
-                },
-            );
             let ctx = flow::FlowCtx {
                 client: key.0,
                 orig_dst: key.1,
@@ -511,29 +512,46 @@ mod linux {
                 in_port: self.in_port,
                 route_override: self.route_override.clone(),
             };
-            spawn_flow(tunnel.clone(), rx, queued_bytes, self.reply_tx.clone(), ctx);
+            let task = spawn_flow(
+                tunnel.clone(),
+                rx,
+                Arc::clone(&queued_bytes),
+                self.reply_tx.clone(),
+                ctx,
+            );
+            self.flows.insert(
+                key,
+                FlowEntry {
+                    tx,
+                    queued_bytes,
+                    _task: task,
+                },
+            );
             true
         }
     }
 
-    /// Spawn the per-flow task; kept separate so the recv loop stays tiny.
-    /// Dropping the returned `JoinHandle` detaches the task — eviction is
-    /// via the closed channel, not the handle, so no orphan can outlive a
-    /// dead channel entry.
+    /// Spawn the per-flow task; returns an [`crate::AbortOnDrop`] handle
+    /// stored in [`FlowEntry`] so dropping `FlowDispatch` (shutdown) or
+    /// evicting an entry immediately aborts the task instead of detaching it.
     fn spawn_flow(
         tunnel: Tunnel,
         rx: mpsc::Receiver<Vec<u8>>,
         queued_bytes: Arc<AtomicUsize>,
         reply_tx: mpsc::Sender<ReplyMsg>,
         ctx: flow::FlowCtx,
-    ) {
+    ) -> crate::AbortOnDrop {
         let client = ctx.client;
         let orig_dst = ctx.orig_dst;
-        tokio::spawn(async move {
-            if let Err(e) = flow::relay_udp_flow(tunnel, rx, queued_bytes, reply_tx, ctx).await {
-                debug!("tproxy UDP {client} -> {orig_dst}: {e}");
-            }
-        });
+        crate::AbortOnDrop(
+            tokio::spawn(async move {
+                if let Err(e) = flow::relay_udp_flow(tunnel, rx, queued_bytes, reply_tx, ctx).await
+                {
+                    debug!("tproxy UDP {client} -> {orig_dst}: {e}");
+                }
+            })
+            .abort_handle(),
+        )
     }
 
     /// Dispatch client-bound replies through the transparent-reply socket
@@ -1127,18 +1145,7 @@ mod linux {
 
     use super::super::is_safe_orig_dst;
 
-    /// Binds a spawned task's lifetime to a scope: when the owning task's
-    /// frame is dropped (abort/cancellation — `run_udp` itself never
-    /// returns), the guard aborts the reply dispatcher, which otherwise
-    /// lingered until every flow channel closed, up to `udp_timeout`
-    /// (issue #621).
-    struct AbortOnDrop(tokio::task::AbortHandle);
-
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
+    use crate::AbortOnDrop;
 
     /// Per-ingress retry state. Unlike `ErrorBackoff`, the delay is an
     /// absolute deadline recorded before the select loop continues: a
@@ -1870,6 +1877,7 @@ mod linux {
                 FlowEntry {
                     tx,
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    _task: AbortOnDrop(tokio::spawn(async {}).abort_handle()),
                 },
             );
             assert!(d.dispatch(&tunnel, b"a".to_vec(), CLIENT, ORIG_DST));
