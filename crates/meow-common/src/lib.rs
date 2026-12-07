@@ -38,6 +38,7 @@ pub mod home_dir;
 pub mod inbound;
 pub mod logbook;
 pub mod metadata;
+pub mod net_change;
 pub mod network;
 pub mod nftset;
 pub mod outbound_iface;
