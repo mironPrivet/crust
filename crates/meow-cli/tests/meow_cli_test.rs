@@ -648,3 +648,57 @@ rules:
     let stderr = meow.fails(&["chain-health", "nope", "clean"]).await;
     assert!(stderr.contains("no proxy named 'nope'"), "{stderr}");
 }
+
+#[tokio::test]
+async fn doctor_prints_human_and_json_reports_without_secrets() {
+    let config = format!(
+        r#"secret: {SECRET}
+mixed-port: 17890
+global-client-fingerprint: chrome
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  nameserver:
+    - https://u:dnsSecretPass@1.1.1.1/dns-query?token=dnsTok123
+{CONFIG}"#
+    );
+    let meow = Meow::start_with(&config).await;
+
+    // Human-readable output
+    let text = meow.run(&["doctor", "--days", "3", "--top", "5"]).await;
+    assert!(text.contains("meow doctor ("), "{text}");
+    assert!(text.contains("[tls-fingerprints]"), "{text}");
+    assert!(text.contains("global=chrome"), "{text}");
+    assert!(text.contains("[chain-health]"), "{text}");
+    assert!(text.contains("status=healthy"), "{text}");
+    assert!(text.contains("[logbook]"), "{text}");
+    assert!(text.contains("[traffic-ledger]"), "{text}");
+    assert!(text.contains("mixed:17890"), "{text}");
+    for secret in [SECRET, "dnsSecretPass", "dnsTok123"] {
+        assert!(
+            !text.contains(secret),
+            "human doctor leaked '{secret}': {text}"
+        );
+    }
+
+    // JSON output
+    let raw_json = meow
+        .run(&["--json", "doctor", "--days", "3", "--top", "5"])
+        .await;
+    for secret in [SECRET, "dnsSecretPass", "dnsTok123"] {
+        assert!(
+            !raw_json.contains(secret),
+            "json doctor leaked '{secret}': {raw_json}"
+        );
+    }
+    let parsed = json(&raw_json);
+    assert_eq!(parsed["engine"]["mode"], "rule");
+    assert_eq!(
+        parsed["tlsFingerprints"]["globalClientFingerprint"],
+        "chrome"
+    );
+    assert_eq!(parsed["chainHealth"]["healthy"], true);
+    assert_eq!(parsed["dns"]["enabled"], true);
+    assert_eq!(parsed["inbounds"]["ports"][0]["kind"], "mixed");
+    assert_eq!(parsed["inbounds"]["ports"][0]["port"], 17890);
+}

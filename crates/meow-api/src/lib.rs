@@ -4,6 +4,7 @@
 //! plus the built-in web dashboard.
 
 pub mod cors;
+pub mod doctor;
 pub mod endpoint;
 pub mod log_stream;
 mod logbook;

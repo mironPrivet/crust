@@ -9,6 +9,7 @@ mod client;
 mod connections;
 mod controller;
 mod dns;
+mod doctor;
 mod engine;
 mod events;
 mod format;
@@ -53,6 +54,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Compact self-diagnostic report (logbook errors, traffic ledger,
+    /// TLS fingerprints, chain-health, DNS, TUN, inbounds)
+    Doctor(DoctorArgs),
     /// Version, mode, log level, ports and traffic totals
     Status,
     /// Show the routing mode, or switch it
@@ -262,6 +266,24 @@ enum SubscriptionCommand {
 }
 
 #[derive(Args)]
+struct DoctorArgs {
+    /// Local days of traffic-ledger history to summarize (1..=62)
+    #[arg(
+        long,
+        default_value_t = 7,
+        value_parser = clap::value_parser!(u32).range(1..=62)
+    )]
+    days: u32,
+    /// Maximum rows per ranked table (1..=50)
+    #[arg(
+        long,
+        default_value_t = 10,
+        value_parser = clap::value_parser!(u32).range(1..=50)
+    )]
+    top: u32,
+}
+
+#[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
 struct LogbookArgs {
     #[command(subcommand)]
@@ -438,6 +460,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         json: cli.json,
     };
     match cli.command {
+        Command::Doctor(args) => doctor::run(&ctx, &args).await,
         Command::Status => engine::status(&ctx).await,
         Command::Mode { mode } => engine::mode(&ctx, mode).await,
         Command::LogLevel { level } => engine::log_level(&ctx, level).await,

@@ -660,7 +660,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(get_rule_provider).put(refresh_rule_provider),
         )
         // Listeners (read-only list)
-        .route("/listeners", get(get_listeners));
+        .route("/listeners", get(get_listeners))
+        // Self-diagnostics report (meow extension)
+        .route("/doctor", get(crate::doctor::get_doctor))
+        .route("/diagnostics/report", get(crate::doctor::get_doctor));
     let auth_required = state.auth_required();
     let api = if auth_required {
         api.route_layer(middleware::from_fn_with_state(

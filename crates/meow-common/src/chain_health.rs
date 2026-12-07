@@ -261,6 +261,31 @@ fn block_length(level: u8) -> Duration {
     BASE_BLOCK.saturating_mul(1 << doublings).min(MAX_BLOCK)
 }
 
+/// A read-only snapshot of a currently blocked member for a chain target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockedMemberSnapshot {
+    pub member: SmolStr,
+    pub remaining: Duration,
+    pub level: u8,
+    pub reason: &'static str,
+}
+
+/// A read-only snapshot of one target tracked by [`ChainHealth`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainTargetSnapshot {
+    pub target: ChainTarget,
+    pub owners: Vec<SmolStr>,
+    pub carrier: Option<SmolStr>,
+    pub failing: Vec<SmolStr>,
+    pub blocked: Vec<BlockedMemberSnapshot>,
+}
+
+/// A read-only diagnostic snapshot of a group's [`ChainHealth`] table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChainHealthSnapshot {
+    pub targets: Vec<ChainTargetSnapshot>,
+}
+
 /// The verdict table of one automatic group; see the module docs.
 #[derive(Default)]
 pub struct ChainHealth {
@@ -346,6 +371,44 @@ impl ChainHealth {
                     })
                     .collect()
             })
+    }
+
+    /// Read-only diagnostic snapshot of all tracked targets, their carriers,
+    /// failing members, and active member blocks.
+    pub fn snapshot(&self) -> ChainHealthSnapshot {
+        self.snapshot_at(Instant::now())
+    }
+
+    fn snapshot_at(&self, now: Instant) -> ChainHealthSnapshot {
+        let targets = self.targets.read();
+        let mut out: Vec<ChainTargetSnapshot> = targets
+            .iter()
+            .map(|(target, state)| {
+                let mut blocked: Vec<BlockedMemberSnapshot> = state
+                    .members
+                    .iter()
+                    .filter_map(|(name, m)| {
+                        let until = m.blocked_until.filter(|until| *until > now)?;
+                        Some(BlockedMemberSnapshot {
+                            member: name.clone(),
+                            remaining: until - now,
+                            level: m.level,
+                            reason: m.reason,
+                        })
+                    })
+                    .collect();
+                blocked.sort_by(|a, b| a.member.cmp(&b.member));
+                ChainTargetSnapshot {
+                    target: target.clone(),
+                    owners: state.owners.clone(),
+                    carrier: state.carrier.clone(),
+                    failing: state.failing.clone(),
+                    blocked,
+                }
+            })
+            .collect();
+        out.sort_by_key(|t| t.target.to_string());
+        ChainHealthSnapshot { targets: out }
     }
 
     /// A front hop to `target` through `member` worked: forget the member's
@@ -990,5 +1053,35 @@ mod tests {
         assert_eq!(targets.len(), MAX_TARGETS);
         assert!(!targets.contains(&"s0.example.com:8443".to_string()));
         assert!(targets.contains(&"new.example.com:8443".to_string()));
+    }
+
+    #[test]
+    fn snapshot_reports_carriers_failing_and_active_blocks() {
+        let health = ChainHealth::tracking_carriers();
+        let t = target();
+        health.note_owner(&t, "Exit-01");
+        health.record_reached(&t, "JP-01");
+        health.blame(&t, "HK-01");
+        health.record_failed(
+            &t,
+            "HK-01",
+            ChainVerdict::Probe {
+                hold: Duration::from_secs(600),
+            },
+            "eof",
+        );
+
+        let snap = health.snapshot();
+        assert_eq!(snap.targets.len(), 1);
+        let ts = &snap.targets[0];
+        assert_eq!(ts.target, t);
+        assert_eq!(ts.owners, vec![SmolStr::new("Exit-01")]);
+        assert_eq!(ts.carrier.as_deref(), Some("JP-01"));
+        assert_eq!(ts.failing, vec![SmolStr::new("HK-01")]);
+        assert_eq!(ts.blocked.len(), 1);
+        assert_eq!(ts.blocked[0].member, "HK-01");
+        assert_eq!(ts.blocked[0].reason, "eof");
+        assert_eq!(ts.blocked[0].level, 1);
+        assert!(ts.blocked[0].remaining > Duration::from_secs(500));
     }
 }
