@@ -222,13 +222,23 @@ impl LoadBalanceGroup {
             self.eligible(p, udp_only) && !blocked.iter().any(|(name, _)| name == p.name())
         };
         let members = self.member_proxies().unwrap_or_default();
+        // Prefer non-overloaded, non-draining members when at least one
+        // healthy usable alternative exists; if all usable members are
+        // overloaded/draining, keep routing across all of them.
+        let has_healthy = members
+            .iter()
+            .any(|p| usable(p) && !p.health().is_overloaded_or_draining());
+        let preferred = |p: &Arc<dyn Proxy>| {
+            usable(p) && (!has_healthy || !p.health().is_overloaded_or_draining())
+        };
         match self.strategy {
             LbStrategy::RoundRobin => {
                 // Evaluate eligibility once: a health flag can flip between
                 // a count pass and a pick pass, which would shrink the set
                 // under `c % old_len` and yield `None` for a dial that had
                 // live members (issue #621 review).
-                let eligible: Vec<&Arc<dyn Proxy>> = members.iter().filter(|p| usable(p)).collect();
+                let eligible: Vec<&Arc<dyn Proxy>> =
+                    members.iter().filter(|p| preferred(p)).collect();
                 if eligible.is_empty() {
                     return None;
                 }
@@ -260,12 +270,12 @@ impl LoadBalanceGroup {
                 for _ in 0..5 {
                     let idx = jump_hash(key, members.len()) as usize;
                     let p = &members[idx];
-                    if usable(p) {
+                    if preferred(p) {
                         return Some(Arc::clone(p));
                     }
                     key = key.wrapping_add(1);
                 }
-                members.iter().find(|p| usable(p)).map(Arc::clone)
+                members.iter().find(|p| preferred(p)).map(Arc::clone)
             }
         }
     }
@@ -1546,5 +1556,46 @@ mod tests {
         assert!(!g.alive() && !g.alive_for_url("https://x"));
         g.health().record_delay(50);
         assert!(g.alive());
+    }
+
+    #[test]
+    fn hints_prefer_healthy_members_in_round_robin_and_consistent_hashing() {
+        let hot = xcommon::hints::NodeHint::from_metrics(
+            Some(0.95),
+            0.92,
+            0.30,
+            0.20,
+            false,
+            15,
+            1,
+        );
+        let a = MockProxy::new("A");
+        let b = MockProxy::new("B");
+        let rr = LoadBalanceGroup::new(
+            "lb-rr",
+            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            LbStrategy::RoundRobin,
+        );
+        let ch = LoadBalanceGroup::new(
+            "lb-ch",
+            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            LbStrategy::ConsistentHashing,
+        );
+        let meta = Metadata {
+            host: "example.com".into(),
+            ..Default::default()
+        };
+
+        // Mark A overloaded: both strategies must route exclusively to B.
+        a.health().record_hint(hot);
+        for _ in 0..4 {
+            assert_eq!(rr.select(&meta).unwrap().name(), "B");
+            assert_eq!(ch.select(&meta).unwrap().name(), "B");
+        }
+
+        // If both are overloaded, fallback still returns a member (never None).
+        b.health().record_hint(hot);
+        assert!(rr.select(&meta).is_some());
+        assert!(ch.select(&meta).is_some());
     }
 }

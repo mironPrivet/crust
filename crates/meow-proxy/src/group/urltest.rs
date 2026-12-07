@@ -166,10 +166,12 @@ impl UrlTestGroup {
         let current_name: Option<SmolStr> = self.fastest.read().clone();
 
         let mut best_proxy: Option<Arc<dyn Proxy>> = None;
-        let mut best_delay: u16 = u16::MAX;
+        let mut best_delay: u32 = u32::MAX;
         let mut current_proxy: Option<Arc<dyn Proxy>> = None;
-        let mut current_delay: u16 = u16::MAX;
+        let mut current_delay: u32 = u32::MAX;
         let mut current_alive = false;
+        let mut current_overloaded = false;
+        let mut first_healthy_alive: Option<Arc<dyn Proxy>> = None;
         let mut first_any: Option<Arc<dyn Proxy>> = None;
 
         // Inline visit logic to avoid an `FnMut` closure that would conflict
@@ -181,11 +183,16 @@ impl UrlTestGroup {
                     first_any = Some(Arc::clone(p));
                 }
                 if p.alive() {
-                    let d = p.last_delay();
+                    let overloaded = p.health().is_overloaded_or_draining();
+                    if !overloaded && first_healthy_alive.is_none() {
+                        first_healthy_alive = Some(Arc::clone(p));
+                    }
+                    let d = p.health().effective_delay_u32(p.last_delay());
                     if let Some(ref n) = current_name {
                         if p.name() == n.as_str() {
                             current_alive = true;
-                            current_delay = d;
+                            current_delay = if d > 0 { d } else { u32::MAX };
+                            current_overloaded = overloaded;
                             current_proxy = Some(Arc::clone(p));
                         }
                     }
@@ -208,12 +215,14 @@ impl UrlTestGroup {
         }
 
         if let Some(bp) = best_proxy.as_ref() {
-            if best_delay.saturating_add(self.tolerance) < current_delay || !current_alive {
+            if best_delay.saturating_add(u32::from(self.tolerance)) < current_delay
+                || !current_alive
+            {
                 *self.fastest.write() = Some(SmolStr::from(bp.name()));
                 return Some(Arc::clone(bp));
             }
-        } else if !current_alive {
-            let fb = first_any.clone();
+        } else if !current_alive || (current_overloaded && first_healthy_alive.is_some()) {
+            let fb = first_healthy_alive.or_else(|| first_any.clone());
             *self.fastest.write() = fb.as_ref().map(|p| SmolStr::from(p.name()));
             return fb;
         }
@@ -241,9 +250,10 @@ impl UrlTestGroup {
             carrier,
             || {
                 let mut members = self.member_proxy_list();
-                // Fastest first; an unprobed member (delay 0) last.
-                members.sort_by_key(|p| match p.last_delay() {
-                    0 => u16::MAX,
+                // Fastest first (combining measured ping with cached overload
+                // hints); an unprobed member (delay 0) last.
+                members.sort_by_key(|p| match p.health().effective_delay_u32(p.last_delay()) {
+                    0 => u32::MAX,
                     d => d,
                 });
                 members
@@ -902,5 +912,70 @@ mod tests {
             Some(""),
             "the cleared pin is what upstream persists"
         );
+    }
+
+    #[test]
+    fn hints_combine_with_ping_preserving_ping_and_shifting_on_overload() {
+        let a = MockProxy::new("a");
+        let b = MockProxy::new("b");
+        a.set_delay(30);
+        b.set_delay(60);
+        let g = UrlTestGroup::new(
+            "ut",
+            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            50,
+        );
+
+        // Both healthy with light load: lower-ping node A wins.
+        let light = xcommon::hints::NodeHint::from_metrics(
+            Some(0.10),
+            0.10,
+            0.10,
+            0.05,
+            false,
+            15,
+            1,
+        );
+        a.health().record_hint(light);
+        b.health().record_hint(light);
+        assert_eq!(pick(&g), "a");
+
+        // Node A becomes overloaded (92% CPU + 90% BW): effective delay jumps
+        // well above Node B (60ms) + tolerance (50ms), so group shifts to B.
+        let hot = xcommon::hints::NodeHint::from_metrics(
+            Some(0.90),
+            0.92,
+            0.40,
+            0.20,
+            false,
+            15,
+            2,
+        );
+        a.health().record_hint(hot);
+        assert_eq!(pick(&g), "b");
+
+        // When Node A recovers (light hint), its lower ping wins again (tolerance 20).
+        let g2 = UrlTestGroup::new(
+            "ut2",
+            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            20,
+        );
+        a.health().record_hint(light);
+        assert_eq!(pick(&g2), "a");
+
+        // Draining node A is avoided even with much lower ping (10ms vs 200ms).
+        a.set_delay(10);
+        b.set_delay(200);
+        let draining = xcommon::hints::NodeHint::from_metrics(
+            Some(0.05),
+            0.05,
+            0.05,
+            0.05,
+            true,
+            15,
+            3,
+        );
+        a.health().record_hint(draining);
+        assert_eq!(pick(&g2), "b");
     }
 }
