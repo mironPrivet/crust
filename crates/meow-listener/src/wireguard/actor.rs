@@ -202,6 +202,7 @@ struct InnerView<'a> {
     src: IpAddr,
     dst: IpAddr,
     proto: u8,
+    dscp: u8,
     l4: &'a [u8],
 }
 
@@ -1119,8 +1120,14 @@ impl WgActor {
         };
         if let Some(flow) = self.udp_flows.get_mut(&key) {
             // Full → UDP drop semantics (bounded queue, same as TProxy).
-            let _ = flow.tx.try_send(Bytes::copy_from_slice(payload));
-            return;
+            // Closed → flow task exited; evict immediately and re-establish
+            // below instead of blackholing until the next periodic sweep.
+            match flow.tx.try_send(Bytes::copy_from_slice(payload)) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.udp_flows.remove(&key);
+                }
+            }
         }
         if self.at_capacity() {
             return; // conn cap counts TCP conns + UDP flows together
@@ -1133,6 +1140,7 @@ impl WgActor {
             slot,
             client,
             orig_dst: target,
+            dscp: view.dscp,
             udp_timeout: self.udp_timeout,
             inner_mtu: self.inner_mtu,
             inject_tx: self.inject_tx.clone(),
@@ -1825,6 +1833,7 @@ impl WgActor {
                 dst_port: target.port(),
                 in_name: in_name.as_ref().into(),
                 in_port,
+                dscp: Some(0),
                 ..Default::default()
             };
             // The named listener's `proxy:`/`rule:` override stamps before
@@ -2238,6 +2247,7 @@ fn parse_inner(pkt: &[u8], v6: bool) -> Option<InnerView<'_>> {
             src,
             dst,
             proto: nh,
+            dscp: crate::ip_header_dscp(pkt).unwrap_or(0),
             l4: pkt.get(off..)?,
         })
     } else {
@@ -2267,6 +2277,7 @@ fn parse_inner(pkt: &[u8], v6: bool) -> Option<InnerView<'_>> {
             src,
             dst,
             proto: pkt[9],
+            dscp: crate::ip_header_dscp(pkt).unwrap_or(0),
             l4: pkt.get(ihl..end)?,
         })
     }
@@ -2620,6 +2631,7 @@ mod tests {
             src: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
             dst: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
             proto: 17,
+            dscp: 0,
             l4: &l4,
         };
         // Overflow the queue well past its bound; the excess drops.
@@ -3087,6 +3099,30 @@ mod tests {
         // A total_length shorter than the header itself is malformed.
         pkt[2..4].copy_from_slice(&16u16.to_be_bytes());
         assert!(parse_inner(&pkt, false).is_none());
+    }
+
+    #[test]
+    fn parse_inner_extracts_dscp_v4_and_v6() {
+        let mut v4 = vec![0u8; 28];
+        v4[0] = 0x45;
+        v4[1] = (46 << 2) | 0x02; // EF (46) + ECN
+        v4[2..4].copy_from_slice(&28u16.to_be_bytes());
+        v4[8] = 64;
+        v4[9] = 17;
+        v4[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        v4[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        let view4 = parse_inner(&v4, false).expect("v4 parses");
+        assert_eq!(view4.dscp, 46);
+
+        let mut v6 = vec![0u8; 48];
+        let tc: u8 = (34 << 2) | 0x01; // AF41 (34) + ECN
+        v6[0] = 0x60 | (tc >> 4);
+        v6[1] = tc << 4;
+        v6[6] = 17;
+        v6[8] = 0xfd;
+        v6[24] = 0xfd;
+        let view6 = parse_inner(&v6, true).expect("v6 parses");
+        assert_eq!(view6.dscp, 34);
     }
 
     /// mac-perf regression (T1) — one service pass must emit more than a

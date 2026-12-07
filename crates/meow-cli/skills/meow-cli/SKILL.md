@@ -125,6 +125,9 @@ keeps only the failures. The logbook survives restarts, unlike
 
 ```bash
 meow-cli --timeout 5 status          # is meow up and answering at all?
+meow-cli doctor                      # compact sanitized diagnostics (logbook, ledger, TLS, chain-health, DNS/TUN/inbounds)
+meow-cli doctor --days 14 --top 5    # customize traffic ledger window and top-N limits
+meow-cli --json doctor               # machine-readable sanitized diagnostics
 meow-cli logbook --level warning     # what failed, newest first
 meow-cli logbook --subject airport   # one provider, group or listener
 meow-cli logbook --before 812        # older entries; a full page prints this line

@@ -9,6 +9,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -40,7 +41,10 @@ pub struct XhttpH3Endpoint {
     config: XhttpConfig,
     _dialer: Arc<dyn TcpDialer>,
     download_opener: Option<Arc<dyn XhttpDownloadOpener>>,
-    session: Arc<Mutex<Option<H3SessionHandle>>>,
+    finalmask_udp: xcommon::finalmask::udp::UdpLayers,
+    quic_profile: Option<xcommon::quic_fingerprint::QuicProfile>,
+    session: Arc<Mutex<Option<(H3SessionHandle, u64)>>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl XhttpH3Endpoint {
@@ -60,8 +64,32 @@ impl XhttpH3Endpoint {
             config,
             _dialer: dialer,
             download_opener: None,
+            finalmask_udp: xcommon::finalmask::udp::UdpLayers::default(),
+            quic_profile: Some(xcommon::quic_fingerprint::QuicProfile::Chrome),
             session: Arc::new(Mutex::new(None)),
+            generation: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn with_quic_profile(
+        mut self,
+        profile: Option<xcommon::quic_fingerprint::QuicProfile>,
+    ) -> Self {
+        self.quic_profile = profile;
+        self
+    }
+
+    /// Resolve a `client-fingerprint` string (e.g. `"chrome"`, `"firefox"`,
+    /// `"safari"`, `"edge"`, `"random"`) into a QUIC Initial browser profile.
+    pub fn with_client_fingerprint(mut self, fingerprint: Option<&str>) -> Self {
+        if let Some(fp) = fingerprint {
+            if let Some(profile) =
+                xcommon::quic_fingerprint::QuicProfile::resolve(fp, || rand::random::<u8>())
+            {
+                self.quic_profile = Some(profile);
+            }
+        }
+        self
     }
 
     pub fn with_download_opener(mut self, opener: Arc<dyn XhttpDownloadOpener>) -> Self {
@@ -69,9 +97,27 @@ impl XhttpH3Endpoint {
         self
     }
 
+    pub fn with_finalmask_udp(mut self, layers: xcommon::finalmask::udp::UdpLayers) -> Self {
+        self.finalmask_udp = layers;
+        self
+    }
+
     pub fn reset(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.session.try_lock() {
             *guard = None;
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let session = Arc::clone(&self.session);
+            let generation = Arc::clone(&self.generation);
+            runtime.spawn(async move {
+                let mut guard = session.lock().await;
+                if guard
+                    .as_ref()
+                    .is_some_and(|(_, g)| *g != generation.load(Ordering::SeqCst))
+                {
+                    *guard = None;
+                }
+            });
         }
         if let Some(dl) = &self.download_opener {
             dl.reset();
@@ -80,13 +126,16 @@ impl XhttpH3Endpoint {
 
     async fn get_session(&self) -> meow_transport::Result<H3SessionHandle> {
         let mut guard = self.session.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            if !existing.is_closed() {
+        let gen_before = self.generation.load(Ordering::SeqCst);
+        if let Some((existing, g)) = guard.as_ref() {
+            if *g == gen_before && !existing.is_closed() {
                 return Ok(existing.clone());
             }
         }
         let fresh = self.connect_h3().await?;
-        *guard = Some(fresh.clone());
+        if self.generation.load(Ordering::SeqCst) == gen_before {
+            *guard = Some((fresh.clone(), gen_before));
+        }
         Ok(fresh)
     }
 
@@ -111,7 +160,7 @@ impl XhttpH3Endpoint {
             .map_err(TransportError::Io)?;
         let local = socket.local_addr().map_err(TransportError::Io)?;
 
-        let mut qcfg = build_quiche_config(self.skip_cert_verify)?;
+        let mut qcfg = build_quiche_config(self.skip_cert_verify, self.quic_profile)?;
         let mut scid_bytes = [0u8; quiche::MAX_CONN_ID_LEN];
         rand::fill(&mut scid_bytes);
         let scid = quiche::ConnectionId::from_ref(&scid_bytes);
@@ -121,7 +170,14 @@ impl XhttpH3Endpoint {
 
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let (ready_tx, ready_rx) = oneshot::channel();
-        tokio::spawn(run_h3_driver(socket, peer, conn, cmd_rx, ready_tx));
+        tokio::spawn(run_h3_driver(
+            socket,
+            peer,
+            conn,
+            self.finalmask_udp.clone(),
+            cmd_rx,
+            ready_tx,
+        ));
 
         tokio::time::timeout(HANDSHAKE_TIMEOUT, ready_rx)
             .await
@@ -137,7 +193,8 @@ impl XhttpH3Endpoint {
         let session = self.get_session().await?;
         match self.config.mode.to_ascii_lowercase().as_str() {
             "stream-one" => {
-                let req = build_xhttp_request(&self.config, http::Method::POST, None, None, true, None)?;
+                let req =
+                    build_xhttp_request(&self.config, http::Method::POST, None, None, true, None)?;
                 let stream = session.open_request(req, false).await?;
                 Ok(Box::new(stream))
             }
@@ -230,7 +287,10 @@ impl XhttpDownloadOpener for XhttpH3Endpoint {
 
 // ─── quiche TLS / H3 config ───────────────────────────────────────────────────
 
-fn build_quiche_config(skip_cert_verify: bool) -> meow_transport::Result<quiche::Config> {
+fn build_quiche_config(
+    skip_cert_verify: bool,
+    quic_profile: Option<xcommon::quic_fingerprint::QuicProfile>,
+) -> meow_transport::Result<quiche::Config> {
     let mut ssl = SslContextBuilder::new(SslMethod::tls())
         .map_err(|e| TransportError::Tls(format!("xhttp h3 ssl init: {e}")))?;
     if skip_cert_verify {
@@ -250,17 +310,22 @@ fn build_quiche_config(skip_cert_verify: bool) -> meow_transport::Result<quiche:
     }
     let mut qcfg = quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, ssl)
         .map_err(|e| TransportError::Tls(format!("xhttp h3 quiche cfg: {e}")))?;
-    qcfg.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
-        .map_err(|e| TransportError::Tls(format!("xhttp h3 alpn: {e}")))?;
-    qcfg.set_max_idle_timeout(MAX_IDLE_TIMEOUT_MS);
-    qcfg.set_max_recv_udp_payload_size(MAX_UDP_PAYLOAD);
-    qcfg.set_max_send_udp_payload_size(MAX_UDP_PAYLOAD);
-    qcfg.set_initial_max_data(16 * 1024 * 1024);
-    qcfg.set_initial_max_stream_data_bidi_local(4 * 1024 * 1024);
-    qcfg.set_initial_max_stream_data_bidi_remote(4 * 1024 * 1024);
-    qcfg.set_initial_max_stream_data_uni(1024 * 1024);
-    qcfg.set_initial_max_streams_bidi(128);
-    qcfg.set_initial_max_streams_uni(16);
+    if let Some(profile) = quic_profile {
+        crate::hysteria2::tls::apply_quic_profile(&mut qcfg, profile.spec(), false, true)
+            .map_err(|e| TransportError::Tls(format!("xhttp h3 quic profile: {e}")))?;
+    } else {
+        qcfg.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .map_err(|e| TransportError::Tls(format!("xhttp h3 alpn: {e}")))?;
+        qcfg.set_max_idle_timeout(MAX_IDLE_TIMEOUT_MS);
+        qcfg.set_max_recv_udp_payload_size(MAX_UDP_PAYLOAD);
+        qcfg.set_max_send_udp_payload_size(MAX_UDP_PAYLOAD);
+        qcfg.set_initial_max_data(16 * 1024 * 1024);
+        qcfg.set_initial_max_stream_data_bidi_local(4 * 1024 * 1024);
+        qcfg.set_initial_max_stream_data_bidi_remote(4 * 1024 * 1024);
+        qcfg.set_initial_max_stream_data_uni(1024 * 1024);
+        qcfg.set_initial_max_streams_bidi(128);
+        qcfg.set_initial_max_streams_uni(16);
+    }
     Ok(qcfg)
 }
 
@@ -271,10 +336,15 @@ fn http_request_to_h3_headers(req: &http::Request<()>) -> Vec<h3::Header> {
         .authority()
         .map(http::uri::Authority::as_str)
         .unwrap_or("localhost");
-    let path = uri.path_and_query().map_or("/", http::uri::PathAndQuery::as_str);
+    let path = uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
 
     let mut headers = Vec::with_capacity(4 + req.headers().len());
-    headers.push(h3::Header::new(b":method", req.method().as_str().as_bytes()));
+    headers.push(h3::Header::new(
+        b":method",
+        req.method().as_str().as_bytes(),
+    ));
     headers.push(h3::Header::new(b":scheme", scheme.as_bytes()));
     headers.push(h3::Header::new(b":authority", authority.as_bytes()));
     headers.push(h3::Header::new(b":path", path.as_bytes()));
@@ -322,7 +392,11 @@ impl H3SessionHandle {
         Ok(H3Stream {
             read_rx,
             read_buf: BytesMut::new(),
-            write_tx: if fin_immediately { None } else { Some(write_tx) },
+            write_tx: if fin_immediately {
+                None
+            } else {
+                Some(write_tx)
+            },
             pending_write: None,
         })
     }
@@ -350,6 +424,7 @@ async fn run_h3_driver(
     socket: UdpSocket,
     peer: SocketAddr,
     mut conn: quiche::Connection,
+    finalmask_udp: xcommon::finalmask::udp::UdpLayers,
     mut cmd_rx: mpsc::Receiver<H3Cmd>,
     ready_tx: oneshot::Sender<Result<(), String>>,
 ) {
@@ -361,7 +436,7 @@ async fn run_h3_driver(
     let mut body_buf = vec![0u8; 16384];
 
     // Send initial QUIC flight.
-    flush_quic_writes(&socket, peer, &mut conn, &mut send_buf).await;
+    flush_quic_writes(&socket, peer, &mut conn, &finalmask_udp, &mut send_buf).await;
 
     loop {
         if conn.is_closed() {
@@ -479,9 +554,9 @@ async fn run_h3_driver(
                                 break;
                             }
                             if let Some(st) = streams.get(&sid) {
-                                let _ = st.read_tx.try_send(Ok(Bytes::copy_from_slice(
-                                    &body_buf[..read],
-                                )));
+                                let _ = st
+                                    .read_tx
+                                    .try_send(Ok(Bytes::copy_from_slice(&body_buf[..read])));
                             }
                         }
                     }
@@ -502,7 +577,7 @@ async fn run_h3_driver(
             }
         }
 
-        flush_quic_writes(&socket, peer, &mut conn, &mut send_buf).await;
+        flush_quic_writes(&socket, peer, &mut conn, &finalmask_udp, &mut send_buf).await;
 
         let timeout = conn
             .timeout()
@@ -516,7 +591,13 @@ async fn run_h3_driver(
                         from,
                         to: socket.local_addr().unwrap_or(peer),
                     };
-                    let _ = conn.recv(&mut recv_buf[..len], info);
+                    if !finalmask_udp.is_empty() {
+                        if let Some(mut unmasked) = finalmask_udp.open(from, &recv_buf[..len]) {
+                            let _ = conn.recv(&mut unmasked, info);
+                        }
+                    } else {
+                        let _ = conn.recv(&mut recv_buf[..len], info);
+                    }
                 }
             }
             cmd = cmd_rx.recv(), if h3_conn.is_some() => {
@@ -541,7 +622,7 @@ async fn run_h3_driver(
                     }
                     None => {
                         let _ = conn.close(true, 0, b"done");
-                        flush_quic_writes(&socket, peer, &mut conn, &mut send_buf).await;
+                        flush_quic_writes(&socket, peer, &mut conn, &finalmask_udp, &mut send_buf).await;
                         return;
                     }
                 }
@@ -557,12 +638,23 @@ async fn flush_quic_writes(
     socket: &UdpSocket,
     peer: SocketAddr,
     conn: &mut quiche::Connection,
+    finalmask_udp: &xcommon::finalmask::udp::UdpLayers,
     send_buf: &mut [u8],
 ) {
     loop {
         match conn.send(send_buf) {
             Ok((written, _info)) => {
-                let _ = socket.send_to(&send_buf[..written], peer).await;
+                if !finalmask_udp.is_empty() {
+                    if let Ok((noise_out, sealed)) = finalmask_udp.seal(peer, &send_buf[..written])
+                    {
+                        for noise in noise_out {
+                            let _ = socket.send_to(&noise, peer).await;
+                        }
+                        let _ = socket.send_to(&sealed, peer).await;
+                    }
+                } else {
+                    let _ = socket.send_to(&send_buf[..written], peer).await;
+                }
             }
             Err(quiche::Error::Done) => break,
             Err(_) => break,
@@ -924,12 +1016,19 @@ mod tests {
                 tokio::select! {
                     recv = socket.recv_from(&mut buf) => {
                         let Ok((len, from)) = recv else { break };
-                        peer = from;
-                        if conn.is_none() {
-                            let _hdr = quiche::Header::from_slice(&mut buf[..len], quiche::MAX_CONN_ID_LEN).unwrap();
+                        let is_new_initial = conn.is_none()
+                            || (from != peer
+                                && quiche::Header::from_slice(
+                                    &mut buf[..len],
+                                    quiche::MAX_CONN_ID_LEN,
+                                )
+                                .is_ok_and(|h| h.ty == quiche::Type::Initial));
+                        if is_new_initial {
                             let scid = quiche::ConnectionId::from_ref(&[0x42; quiche::MAX_CONN_ID_LEN]);
                             conn = Some(quiche::accept(&scid, None, addr, from, &mut cfg).unwrap());
+                            h3_conn = None;
                         }
+                        peer = from;
                         let c = conn.as_mut().unwrap();
                         let _ = c.recv(&mut buf[..len], quiche::RecvInfo { from, to: addr });
                     }
@@ -972,7 +1071,14 @@ mod tests {
                             }
                         }
                     }
-                    flush_quic_writes(&socket, peer, c, &mut out).await;
+                    flush_quic_writes(
+                        &socket,
+                        peer,
+                        c,
+                        &xcommon::finalmask::udp::UdpLayers::default(),
+                        &mut out,
+                    )
+                    .await;
                 }
             }
         });
@@ -1005,5 +1111,49 @@ mod tests {
         let mut reply = Vec::new();
         stream.read_to_end(&mut reply).await.unwrap();
         assert_eq!(reply, b"hello-xhttp-h3");
+    }
+
+    #[tokio::test]
+    async fn xhttp_over_h3_reset_drops_session_and_reconnects_fast() {
+        let addr = spawn_h3_echo_server().await;
+        let endpoint = XhttpH3Endpoint::new(
+            addr.ip().to_string(),
+            addr.port(),
+            "localhost".into(),
+            true,
+            XhttpConfig {
+                path: "/xhttp".into(),
+                hosts: vec!["localhost".into()],
+                scheme: "https".into(),
+                mode: "stream-one".into(),
+                h3: true,
+                ..Default::default()
+            },
+            Arc::new(DirectDialer),
+        );
+
+        let mut s1 = endpoint.open_stream().await.expect("first h3 stream");
+        s1.write_all(b"before-reset").await.unwrap();
+        s1.shutdown().await.unwrap();
+        let mut r1 = Vec::new();
+        s1.read_to_end(&mut r1).await.unwrap();
+        assert_eq!(r1, b"before-reset");
+        assert!(endpoint.session.lock().await.is_some());
+
+        let t0 = Instant::now();
+        endpoint.reset();
+        assert!(endpoint.session.lock().await.is_none());
+        assert_eq!(endpoint.generation.load(Ordering::SeqCst), 1);
+
+        let mut s2 = endpoint
+            .open_stream()
+            .await
+            .expect("second h3 stream after reset");
+        s2.write_all(b"after-reset").await.unwrap();
+        s2.shutdown().await.unwrap();
+        let mut r2 = Vec::new();
+        s2.read_to_end(&mut r2).await.unwrap();
+        assert_eq!(r2, b"after-reset");
+        assert!(t0.elapsed() < Duration::from_secs(1));
     }
 }

@@ -627,6 +627,12 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         "AF_NETLINK nftables set-element socket; not IP-routed",
     ),
     (
+        "crates/meow-common/src/net_change.rs",
+        "libc::socket(",
+        1,
+        "AF_NETLINK NETLINK_ROUTE monitor socket; kernel events only, not IP-routed",
+    ),
+    (
         "crates/meow-app/src/arp.rs",
         "libc::socket(",
         1,

@@ -3579,6 +3579,7 @@ fn parse_dialered_leaf(
     registry: &meow_proxy::dialer::ProxyRegistry,
     global_client_fingerprint: Option<&str>,
     dns_cell: &meow_dns::DnsOutboundCell,
+    hints_enabled: bool,
 ) -> Result<ParsedLeaf, anyhow::Error> {
     // Edged blocks always carry `name:` — `collect_dialer_edges` only emits
     // an edge for a block whose name parses.
@@ -3590,12 +3591,13 @@ fn parse_dialered_leaf(
     let target = meow_proxy::dialer::DialerTarget::new(dialer.clone(), registry);
     let proxy_dialer: Arc<dyn meow_proxy::dialer::TcpDialer> =
         Arc::new(meow_proxy::dialer::NamedProxyDialer::new(target.clone()).owned_by(key.clone()));
-    match proxy_parser::parse_proxy_with_dialer_and_fp(
+    match proxy_parser::parse_proxy_with_dialer_and_fp_with_hints_typed(
         raw_proxy,
         &proxy_dialer,
         ipv6,
         global_client_fingerprint,
         Some(dns_cell),
+        hints_enabled,
     ) {
         // The `ChainedProxy` marker pins the #969 fail-closed verdict on
         // injected entries: unlike the relay-based wrapper below, an
@@ -3610,21 +3612,22 @@ fn parse_dialered_leaf(
             // Under `strict` the dial-time failure the relay wrapper defers
             // to is not acceptable — surface it at load, exactly as the old
             // post-build pass did.
-            let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
+            let chain_err = redact_sensitive_values(chain_err.message(), raw_proxy);
             Err(anyhow::anyhow!(
                 "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
                  (strict mode): {chain_err}"
             ))
         }
-        Err(chain_err) => match proxy_parser::parse_static_proxy(
+        Err(chain_err) => match proxy_parser::parse_static_proxy_with_hints(
             raw_proxy,
             ipv6,
             resolver,
             global_client_fingerprint,
             Some(dns_cell),
+            hints_enabled,
         ) {
             Ok(inner) => {
-                let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
+                let chain_err = redact_sensitive_values(chain_err.message(), raw_proxy);
                 warn!(
                     "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
                      ({chain_err}); falling back to the relay-based wrapper"
@@ -3639,7 +3642,7 @@ fn parse_dialered_leaf(
                 Ok(None)
             }
             Err(parse_err) => {
-                let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
+                let chain_err = redact_sensitive_values(chain_err.message(), raw_proxy);
                 let parse_err_display = redact_sensitive_values(parse_err.message(), raw_proxy);
                 if crate::is_offline_validate() {
                     return Err(static_leaf_terminal_error(
@@ -3720,6 +3723,7 @@ fn insert_parsed_leaves(
     dialer_edges: &HashMap<usize, SmolStr>,
     global_client_fingerprint: Option<&str>,
     dns_cell: &meow_dns::DnsOutboundCell,
+    hints_enabled: bool,
 ) -> Result<std::collections::HashSet<SmolStr>, anyhow::Error> {
     let mut placeholder_names = std::collections::HashSet::new();
     for (index, raw_proxy) in raw_proxies.iter().enumerate() {
@@ -3751,17 +3755,19 @@ fn insert_parsed_leaves(
                 registry,
                 global_client_fingerprint,
                 dns_cell,
+                hints_enabled,
             )? {
                 Some(bound) => bound,
                 None => continue,
             }
         } else {
-            match proxy_parser::parse_static_proxy(
+            match proxy_parser::parse_static_proxy_with_hints(
                 raw_proxy,
                 ipv6,
                 resolver,
                 global_client_fingerprint,
                 Some(dns_cell),
+                hints_enabled,
             ) {
                 Ok(proxy) => (proxy, false),
                 // crust: a node whose protocol is not implemented (trojan,
@@ -3926,11 +3932,12 @@ fn materialize_proxy_providers(
     };
     let ipv6 = effective_ipv6(raw.ipv6);
     let global_fp = raw.global_client_fingerprint.as_deref();
+    let hints_enabled = raw::hints_enabled(raw.hints.as_ref());
     let mut out = HashMap::with_capacity(raw_map.len());
     for (name, def) in raw_map {
         let mut inherited: Option<String> = None;
         if let Some(provider) = live.get(name) {
-            if provider.matches_def(def, ipv6, global_fp) {
+            if provider.matches_def_with_hints(def, ipv6, global_fp, hints_enabled) {
                 out.insert(name.clone(), Arc::clone(provider));
                 continue;
             }
@@ -3946,7 +3953,7 @@ fn materialize_proxy_providers(
                 inherited = provider.retained_payload();
             }
         }
-        match ProxyProvider::new_with_client_fingerprint(
+        match ProxyProvider::new_with_options(
             name,
             def,
             cache_dir,
@@ -3955,6 +3962,7 @@ fn materialize_proxy_providers(
             provider_dialer_registry.clone(),
             global_fp,
             Some(Arc::clone(provider_dns_cell)),
+            hints_enabled,
         ) {
             Ok(provider) => {
                 // A new `file:` provider's payload is local content —
@@ -4150,6 +4158,7 @@ fn build_proxy_layer(
     // not a runtime global, so a `PUT /configs` flip rebuilds cleanly.
     let global_fp =
         proxy_parser::normalize_client_fingerprint(raw.global_client_fingerprint.as_deref());
+    let hints_enabled = raw::hints_enabled(raw.hints.as_ref());
     let placeholder_names = insert_parsed_leaves(
         &mut proxies,
         &mut static_proxy_names,
@@ -4161,6 +4170,7 @@ fn build_proxy_layer(
         &dialer_edges.by_index,
         global_fp.as_deref(),
         dns_cell,
+        hints_enabled,
     )?;
 
     let raw_groups = raw.proxy_groups.as_deref().unwrap_or(&[]);
@@ -8945,6 +8955,7 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                 &registry,
                 fp,
                 &dns_cell,
+                raw::hints_enabled(raw.hints.as_ref()),
             ) {
                 Ok(Some(b)) => bound = Some(b),
                 // Skipped — the earlier same-name binding stands.
@@ -10156,7 +10167,7 @@ async fn build_config_inner(
         if raw_pp.is_empty() {
             HashMap::new()
         } else {
-            proxy_provider::load_proxy_providers_within(
+            proxy_provider::load_proxy_providers_within_with_hints(
                 raw_pp,
                 cache_dir,
                 general.ipv6,
@@ -10166,6 +10177,7 @@ async fn build_config_inner(
                 provider_fetch_deadline(),
                 Some(&provider_dns_cell),
                 &mut dropped_providers,
+                raw::hints_enabled(raw.hints.as_ref()),
             )
             .await?
         }
@@ -10576,6 +10588,7 @@ mod missing_plugin_placeholder_tests {
             &HashMap::new(),
             None,
             &meow_dns::new_dns_outbound_cell(),
+            false,
         )
         .unwrap();
         let bound = proxies
@@ -10602,6 +10615,7 @@ mod missing_plugin_placeholder_tests {
             &HashMap::new(),
             None,
             &meow_dns::new_dns_outbound_cell(),
+            false,
         )
         .unwrap_err();
         assert!(
@@ -10783,6 +10797,7 @@ mod missing_plugin_placeholder_tests {
             &HashMap::new(),
             None,
             &meow_dns::new_dns_outbound_cell(),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -10810,6 +10825,7 @@ mod missing_plugin_placeholder_tests {
             &HashMap::new(),
             None,
             &meow_dns::new_dns_outbound_cell(),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -10931,6 +10947,7 @@ mod dialer_proxy_tests {
             &edges.by_index,
             None,
             &dns_cell,
+            false,
         )?;
         apply_dialer_proxies_validate(proxies, &edges.declared, raw_groups)?;
         for group in raw_groups {
@@ -11538,6 +11555,7 @@ mod dialer_proxy_tests {
                 &HashMap::new(),
                 None,
                 &meow_dns::new_dns_outbound_cell(),
+                false,
             )
             .unwrap();
         });

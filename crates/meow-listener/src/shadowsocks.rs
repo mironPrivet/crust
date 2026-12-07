@@ -293,9 +293,10 @@ impl ShadowsocksListener {
             ))
         };
 
-        // The UDP relay task shares the TCP accept loop's lifetime — both
-        // run for the process lifetime, so a plain detached spawn suffices.
-        if let Some(udp_sock) = udp_sock {
+        // Guard the UDP relay task so dropping/aborting `run_on_udp`
+        // (shutdown or hot-reload) immediately aborts the UDP relay and
+        // every per-flow task it owns instead of leaking them.
+        let _udp_task = udp_sock.map(|udp_sock| {
             let tunnel = self.tunnel.clone();
             let name = self.name.clone();
             let in_port = bound.port();
@@ -305,19 +306,22 @@ impl ShadowsocksListener {
             // cipher context's CSPRNG instead of a plain counter.
             let session_ids = ServerSessionIds::new(Arc::clone(&self.ctx), self.method);
             let route_override = self.route_override.clone();
-            tokio::spawn(async move {
-                run_udp_relay(
-                    tunnel,
-                    udp_sock,
-                    session_ids,
-                    name,
-                    in_port,
-                    max_flows,
-                    route_override,
-                )
-                .await;
-            });
-        }
+            crate::AbortOnDrop(
+                tokio::spawn(async move {
+                    run_udp_relay(
+                        tunnel,
+                        udp_sock,
+                        session_ids,
+                        name,
+                        in_port,
+                        max_flows,
+                        route_override,
+                    )
+                    .await;
+                })
+                .abort_handle(),
+            )
+        });
 
         let sem: Option<Arc<Semaphore>> =
             (self.max_connections > 0).then(|| Arc::new(Semaphore::new(self.max_connections)));
@@ -385,11 +389,20 @@ impl ShadowsocksListener {
                 inner(t)
             }
         };
+        let mut conns = tokio::task::JoinSet::new();
         let mut warned_saturated = false;
         // A persistent accept failure (fd exhaustion) must not spin the loop
         // or flood the log; a transient one must not be delayed meaningfully.
         let mut accept_backoff = meow_common::ErrorBackoff::new();
         loop {
+            while let Some(res) = conns.try_join_next() {
+                if let Err(e) = res {
+                    if e.is_panic() {
+                        error!("ss listener '{}' connection task panicked: {e}", self.name);
+                    }
+                }
+            }
+
             // Acquire a concurrency slot (back-pressures the listen queue when
             // the cap is reached), mirroring MixedListener.
             let permit = if let Some(sem) = &sem {
@@ -401,36 +414,64 @@ impl ShadowsocksListener {
                     );
                     warned_saturated = true;
                 }
-                match sem.acquire_owned().await {
-                    Ok(p) => {
-                        if warned_saturated {
-                            debug!("ss listener '{}' has free capacity again", self.name);
-                            warned_saturated = false;
+                let acquire = sem.acquire_owned();
+                tokio::pin!(acquire);
+                loop {
+                    tokio::select! {
+                        reaped = conns.join_next(), if !conns.is_empty() => {
+                            if let Some(Err(e)) = reaped {
+                                if e.is_panic() {
+                                    error!("ss listener '{}' connection task panicked: {e}", self.name);
+                                }
+                            }
                         }
-                        Some(p)
+                        res = &mut acquire => {
+                            match res {
+                                Ok(p) => {
+                                    if warned_saturated {
+                                        debug!("ss listener '{}' has free capacity again", self.name);
+                                        warned_saturated = false;
+                                    }
+                                    break Some(p);
+                                }
+                                Err(_) => return Ok(()), // semaphore closed → shutdown
+                            }
+                        }
                     }
-                    Err(_) => return Ok(()), // semaphore closed → shutdown
                 }
             } else {
                 None
             };
 
-            let accepted = match &acceptor {
-                SsAcceptor::Upstream(pl) => pl
-                    .accept_map(map.clone())
-                    .await
-                    .map(|(ss, peer)| (AcceptedStream::Upstream(ss), peer)),
-                SsAcceptor::FastV1(l) => l.accept().await.map(|(t, peer)| {
-                    (
-                        AcceptedStream::FastV1(SsFastServerStream::new(
-                            map(t),
-                            self.method,
-                            self.svr_cfg.key(),
-                            Arc::clone(&self.ctx),
-                        )),
-                        peer,
-                    )
-                }),
+            let accepted = loop {
+                tokio::select! {
+                    reaped = conns.join_next(), if !conns.is_empty() => {
+                        if let Some(Err(e)) = reaped {
+                            if e.is_panic() {
+                                error!("ss listener '{}' connection task panicked: {e}", self.name);
+                            }
+                        }
+                    }
+                    res = async {
+                        match &acceptor {
+                            SsAcceptor::Upstream(pl) => pl
+                                .accept_map(map.clone())
+                                .await
+                                .map(|(ss, peer)| (AcceptedStream::Upstream(ss), peer)),
+                            SsAcceptor::FastV1(l) => l.accept().await.map(|(t, peer)| {
+                                (
+                                    AcceptedStream::FastV1(SsFastServerStream::new(
+                                        map(t),
+                                        self.method,
+                                        self.svr_cfg.key(),
+                                        Arc::clone(&self.ctx),
+                                    )),
+                                    peer,
+                                )
+                            }),
+                        }
+                    } => break res,
+                }
             };
             let (ss, peer) = match accepted {
                 Ok(v) => {
@@ -453,7 +494,7 @@ impl ShadowsocksListener {
             let tunnel = self.tunnel.clone();
             let name = self.name.clone();
             let route_override = self.route_override.clone();
-            tokio::spawn(async move {
+            conns.spawn(async move {
                 match ss {
                     AcceptedStream::Upstream(ss) => {
                         handle_ss_conn(ss, peer, tunnel, name, in_port, route_override).await;
@@ -585,6 +626,7 @@ fn build_metadata(
         host,
         in_name: in_name.into(),
         in_port,
+        dscp: Some(0),
         ..Default::default()
     };
     // The named listener's `proxy:`/`rule:` override stamps before the
@@ -1199,6 +1241,7 @@ where
         host,
         in_name: in_name.into(),
         in_port,
+        dscp: Some(0),
         ..Default::default()
     };
     // The named listener's `proxy:`/`rule:` override stamps before the
@@ -1429,12 +1472,7 @@ async fn run_ss_udp_flow<S>(
     // exit as flow death (a conn that cannot deliver replies must be
     // re-dialed, issue #514); `AbortOnDrop` kills it if the flow task is
     // aborted first.
-    struct AbortOnDrop(AbortHandle);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
+    use crate::AbortOnDrop;
     let mut reply_task = tokio::spawn({
         let sock = Arc::clone(&sock);
         let conn = Arc::clone(&conn);

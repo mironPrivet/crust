@@ -3,12 +3,14 @@ use crate::conn::{ProxyConn, ProxyPacketConn};
 use crate::error::Result;
 use crate::metadata::Metadata;
 use crate::network::Network;
+use crate::reactive_health::{DialFailureKind, ReactiveHealth};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
+use xcommon::hints::{effective_delay_ms, hint_decay, NodeHint};
 
 /// The per-`proxies:`-entry dialer fields mihomo supports on a leaf node
 /// (issue #974): `routing-mark`, `interface-name`, `ip-version`, `tfo`,
@@ -95,13 +97,142 @@ pub struct RematchAction<'a> {
     pub sub_rule: Option<&'a str>,
 }
 
-/// Per-adapter liveness + rolling delay history. Owned by every concrete
-/// adapter and accessed via [`ProxyAdapter::health`]. Writers use interior
-/// mutability so the trait method can return `&ProxyHealth`.
+/// Cached server overload hint together with its monotonic reception timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachedHint {
+    pub hint: NodeHint,
+    pub received_at: Instant,
+}
+
+/// Shared handle to a single node's latest cached [`NodeHint`].
+///
+/// Owned by [`ProxyHealth`] and cloned into active protocol connections
+/// (e.g. `VlessConn`, `VlessPacketConn`) so hints piggybacked on response
+/// headers feed back into the node's health state without holding a reference
+/// to the adapter.
+#[derive(Default)]
+pub struct NodeHintSlot {
+    entry: RwLock<Option<CachedHint>>,
+}
+
+impl NodeHintSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a newly received server [`NodeHint`] at the current time.
+    pub fn record(&self, hint: NodeHint) {
+        self.record_at(hint, Instant::now());
+    }
+
+    /// Record a [`NodeHint`] at an explicit timestamp (for deterministic tests).
+    pub fn record_at(&self, hint: NodeHint, now: Instant) {
+        let mut guard = self
+            .entry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(CachedHint {
+            hint,
+            received_at: now,
+        });
+    }
+
+    /// Return the cached hint if it has not fully expired (`age < 2 * ttl`).
+    pub fn get(&self) -> Option<CachedHint> {
+        self.get_at(Instant::now())
+    }
+
+    pub fn get_at(&self, now: Instant) -> Option<CachedHint> {
+        let entry = (*self
+            .entry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))?;
+        let decay = hint_decay(
+            now.saturating_duration_since(entry.received_at),
+            entry.hint.ttl(),
+        );
+        (decay > 0.0).then_some(entry)
+    }
+
+    /// Return `(hint, decay)` where `decay` is in `(0.0, 1.0]`, or `None` if absent/expired.
+    pub fn effective_hint(&self) -> Option<(NodeHint, f64)> {
+        self.effective_hint_at(Instant::now())
+    }
+
+    pub fn effective_hint_at(&self, now: Instant) -> Option<(NodeHint, f64)> {
+        let entry = (*self
+            .entry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))?;
+        let decay = hint_decay(
+            now.saturating_duration_since(entry.received_at),
+            entry.hint.ttl(),
+        );
+        (decay > 0.0).then_some((entry.hint, decay))
+    }
+
+    /// Combine a measured ping delay (`measured_ms`) with any fresh cached
+    /// overload hint, returning an effective delay in milliseconds (`u32`).
+    ///
+    /// Preserves the `0` sentinel (unprobed / dead) unchanged.
+    pub fn effective_delay_u32(&self, measured_ms: u16) -> u32 {
+        self.effective_delay_u32_at(measured_ms, Instant::now())
+    }
+
+    pub fn effective_delay_u32_at(&self, measured_ms: u16, now: Instant) -> u32 {
+        if measured_ms == 0 {
+            return 0;
+        }
+        match self.effective_hint_at(now) {
+            Some((hint, decay)) => {
+                let eff = effective_delay_ms(f64::from(measured_ms), &hint, decay);
+                if !eff.is_finite() || eff <= 0.0 {
+                    1
+                } else {
+                    eff.round().clamp(1.0, f64::from(u32::MAX)) as u32
+                }
+            }
+            None => u32::from(measured_ms),
+        }
+    }
+
+    /// Saturated `u16` convenience wrapper around [`Self::effective_delay_u32`].
+    pub fn effective_delay(&self, measured_ms: u16) -> u16 {
+        self.effective_delay_u32(measured_ms)
+            .min(u32::from(u16::MAX)) as u16
+    }
+
+    /// Returns `true` if this node has a fresh hint (`decay >= 0.25`) indicating
+    /// active overload or draining.
+    pub fn is_overloaded_or_draining(&self) -> bool {
+        self.is_overloaded_or_draining_at(Instant::now())
+    }
+
+    pub fn is_overloaded_or_draining_at(&self, now: Instant) -> bool {
+        self.effective_hint_at(now)
+            .is_some_and(|(h, decay)| decay >= 0.25 && (h.is_overloaded() || h.is_draining()))
+    }
+
+    /// Clear any cached hint for this node.
+    pub fn clear(&self) {
+        let mut guard = self
+            .entry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+}
+
+/// Per-adapter liveness + rolling delay history + cached server overload hint +
+/// reactive telemetry (EWMA latency, spike detection, loss/handshake stability).
+/// Owned by every concrete adapter and accessed via [`ProxyAdapter::health`].
+/// Writers use interior mutability so the trait method can return `&ProxyHealth`.
 pub struct ProxyHealth {
     alive: AtomicBool,
     history: RwLock<VecDeque<DelayHistory>>,
     max_history: usize,
+    hint: Arc<NodeHintSlot>,
+    reactive: ReactiveHealth,
 }
 
 impl ProxyHealth {
@@ -110,7 +241,84 @@ impl ProxyHealth {
             alive: AtomicBool::new(true),
             history: RwLock::new(VecDeque::new()),
             max_history: 10,
+            hint: Arc::new(NodeHintSlot::new()),
+            reactive: ReactiveHealth::new(),
         }
+    }
+
+    /// Per-node reactive health telemetry (EWMA, spike, loss, handshake stability).
+    pub fn reactive(&self) -> &ReactiveHealth {
+        &self.reactive
+    }
+
+    /// Record a successful live dial, optionally with its duration in ms.
+    pub fn record_dial_success(&self, dial_ms: Option<u32>) {
+        self.reactive.record_dial_success(dial_ms);
+    }
+
+    /// Record a non-exempt live dial failure for reactive scoring/cooldown.
+    pub fn record_dial_failure(&self, kind: DialFailureKind) {
+        self.reactive.record_dial_failure(kind);
+    }
+
+    /// Whether the node is currently overloaded/draining (from server hints)
+    /// OR reactively degraded (hard-failure cooldown, sharp RTT spike, high
+    /// loss rate, or TLS/QUIC handshake instability).
+    pub fn is_degraded_or_overloaded(&self) -> bool {
+        self.hint.is_overloaded_or_draining() || self.reactive.is_degraded()
+    }
+
+    /// Unified selection score (ms, lower is better) combining EWMA ping,
+    /// server overload hints, RTT spike penalty, loss rate, TLS/QUIC handshake
+    /// instability, and active reactive cooldown. Preserves `0` for unprobed.
+    pub fn effective_score_u32(&self, measured_ms: u16) -> u32 {
+        self.reactive.effective_score(measured_ms, &self.hint)
+    }
+
+    /// Cloneable handle to this node's cached server overload hint slot.
+    pub fn hint_slot(&self) -> Arc<NodeHintSlot> {
+        Arc::clone(&self.hint)
+    }
+
+    /// Record a server overload hint for this node.
+    pub fn record_hint(&self, hint: NodeHint) {
+        self.hint.record(hint);
+    }
+
+    /// Record a server overload hint at an explicit timestamp (for tests).
+    pub fn record_hint_at(&self, hint: NodeHint, now: Instant) {
+        self.hint.record_at(hint, now);
+    }
+
+    /// Return the cached server overload hint if it has not expired.
+    pub fn cached_hint(&self) -> Option<CachedHint> {
+        self.hint.get()
+    }
+
+    /// Return `(hint, decay)` if a fresh hint is cached.
+    pub fn effective_hint(&self) -> Option<(NodeHint, f64)> {
+        self.hint.effective_hint()
+    }
+
+    /// Combine a measured ping delay (`measured_ms`) with any fresh cached
+    /// overload hint (`u32` ms; preserves `0` sentinel).
+    pub fn effective_delay_u32(&self, measured_ms: u16) -> u32 {
+        self.hint.effective_delay_u32(measured_ms)
+    }
+
+    /// Saturated `u16` effective delay combining `measured_ms` with any fresh hint.
+    pub fn effective_delay(&self, measured_ms: u16) -> u16 {
+        self.hint.effective_delay(measured_ms)
+    }
+
+    /// Whether a fresh hint marks this node as overloaded or draining.
+    pub fn is_overloaded_or_draining(&self) -> bool {
+        self.hint.is_overloaded_or_draining()
+    }
+
+    /// Clear any cached server overload hint.
+    pub fn clear_hint(&self) {
+        self.hint.clear();
     }
 
     pub fn alive(&self) -> bool {
@@ -151,6 +359,7 @@ impl ProxyHealth {
             history.pop_front();
         }
         self.alive.store(delay > 0, Ordering::Relaxed);
+        self.reactive.record_probe_delay(delay);
     }
 
     pub fn state(&self) -> ProxyState {
@@ -626,5 +835,41 @@ mod tests {
         let back: DelayHistory = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.time, entry.time);
         assert_eq!(back.delay, entry.delay);
+    }
+
+    #[test]
+    fn proxy_health_hint_cache_decay_and_effective_delay() {
+        let health = ProxyHealth::new();
+        let slot = health.hint_slot();
+        let t0 = Instant::now();
+
+        // No hint: effective delay equals raw ping; 0 sentinel preserved.
+        assert_eq!(health.effective_delay_u32(0), 0);
+        assert_eq!(health.effective_delay_u32(45), 45);
+        assert!(!health.is_overloaded_or_draining());
+
+        // Record an overloaded hint via the cloned slot (as VlessConn does).
+        let hot = NodeHint::from_metrics(Some(0.95), 0.92, 0.30, 0.20, false, 10, 1);
+        slot.record_at(hot, t0);
+        assert!(slot.is_overloaded_or_draining_at(t0));
+        assert!(slot.effective_delay_u32_at(30, t0) > 400);
+        assert_eq!(slot.effective_delay_u32_at(0, t0), 0);
+
+        // Mid-decay (15s on 10s TTL -> decay = 0.5): penalty is reduced, still active.
+        let mid = t0 + Duration::from_secs(15);
+        assert!(slot.is_overloaded_or_draining_at(mid));
+        let eff_t0 = slot.effective_delay_u32_at(30, t0);
+        let eff_mid = slot.effective_delay_u32_at(30, mid);
+        assert!(eff_mid > 30 && eff_mid < eff_t0);
+
+        // Past 2 * TTL (20s): expired, returns raw ping unchanged.
+        let expired = t0 + Duration::from_secs(20);
+        assert!(slot.get_at(expired).is_none());
+        assert!(!slot.is_overloaded_or_draining_at(expired));
+        assert_eq!(slot.effective_delay_u32_at(30, expired), 30);
+
+        // Clear removes immediately.
+        health.clear_hint();
+        assert!(health.cached_hint().is_none());
     }
 }

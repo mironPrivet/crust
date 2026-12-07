@@ -258,9 +258,18 @@ fn main() -> Result<()> {
     // sidecar that way, so rewrite them to clap's `--` form.
     let argv = std::env::args_os().enumerate().map(|(i, a)| {
         const LONG: &[&str] = &[
-            "-ext-ctl-unix", "-ext-ctl-pipe", "-ext-ctl-tls", "-ext-ctl",
-            "-ext-ui", "-secret", "-secret-file", "-config-string",
-            "-geodata-mode", "-test", "-post-up", "-ext-ctl-routing-mark",
+            "-ext-ctl-unix",
+            "-ext-ctl-pipe",
+            "-ext-ctl-tls",
+            "-ext-ctl",
+            "-ext-ui",
+            "-secret",
+            "-secret-file",
+            "-config-string",
+            "-geodata-mode",
+            "-test",
+            "-post-up",
+            "-ext-ctl-routing-mark",
         ];
         match a.to_str() {
             Some(t) if i > 0 && LONG.contains(&t) => format!("-{t}").into(),
@@ -1879,6 +1888,40 @@ async fn run(
     // start at all over a third-party feed being down.
     meow_config::proxy_provider::spawn_deferred_initial_fetches(&proxy_providers);
 
+    // Fast Rebind (TASK-1.4b): on a network change (OS monitor on Linux,
+    // `POST /network/changed` everywhere) tear down every session opened on
+    // the old network so traffic recovers at once instead of after
+    // keepalive/idle timeouts. Other consumers (system/DHCP DNS refresh)
+    // subscribe to `meow_common::net_change` on their own.
+    {
+        let tunnel = tunnel.clone();
+        let proxy_providers = Arc::clone(&proxy_providers);
+        let monitor = match meow_common::net_change::spawn_monitor() {
+            Ok(monitor) => Some(monitor),
+            Err(e) => {
+                info!("network change monitor unavailable ({e}); relying on POST /network/changed");
+                None
+            }
+        };
+        let mut changes = meow_common::net_change::subscribe();
+        tokio::spawn(async move {
+            let _monitor = monitor;
+            while changes.changed().await.is_ok() {
+                let change = *changes.borrow_and_update();
+                info!(
+                    "network change #{} ({:?}): fast rebind",
+                    change.generation, change.source
+                );
+                // Collected first: no DashMap shard lock across the flush.
+                let provider_members: Vec<Arc<dyn meow_common::Proxy>> = proxy_providers
+                    .iter()
+                    .flat_map(|entry| entry.value().proxies())
+                    .collect();
+                tunnel.flush_for_network_change(provider_members);
+            }
+        });
+    }
+
     // Start subscription background refresh task
     {
         let raw_config = Arc::clone(&raw_config);
@@ -1995,6 +2038,10 @@ async fn run(
     use meow_config::ListenerSpec;
 
     let mut named_listeners = config.listeners.named.clone();
+    // Track every spawned listener task so graceful shutdown aborts and joins
+    // them cleanly (releasing FirewallGuard, WireGuardListenerGuard, and every
+    // listener's JoinSet with zero leaked Tokio tasks).
+    let mut listener_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     for nl in &mut named_listeners {
         // A named `type: tun` owns no socket — skip the bind entirely
         // (`""` is not a bindable address). It spawns here like every
@@ -2065,11 +2112,11 @@ async fn run(
                         // association inside the listener — its mark cannot
                         // come from the listen socket's inheritance.
                         .with_routing_mark(nl.routing_mark);
-                    tokio::spawn(async move {
+                    listener_tasks.push(tokio::spawn(async move {
                         if let Err(e) = listener.run_on(socket).await {
                             error!("Listener error: {}", e);
                         }
-                    });
+                    }));
                 }
                 #[cfg(not(feature = "listener-mixed"))]
                 tracing::warn!(
@@ -2124,11 +2171,11 @@ async fn run(
                             continue;
                         }
                     };
-                    tokio::spawn(async move {
+                    listener_tasks.push(tokio::spawn(async move {
                         if let Err(e) = listener.run_on(socket).await {
                             error!("TProxy listener error: {}", e);
                         }
-                    });
+                    }));
                 }
                 #[cfg(not(feature = "listener-tproxy"))]
                 {
@@ -2197,11 +2244,11 @@ async fn run(
                             continue;
                         }
                     };
-                    tokio::spawn(async move {
+                    listener_tasks.push(tokio::spawn(async move {
                         if let Err(e) = listener.run_on_udp(socket, udp_sock).await {
                             error!("Shadowsocks listener error: {}", e);
                         }
-                    });
+                    }));
                 }
                 #[cfg(not(feature = "listener-shadowsocks"))]
                 {
@@ -2258,11 +2305,11 @@ async fn run(
                         .with_route_override(nl.route_override.clone());
                     match listener.spawn(socket) {
                         Ok(guard) => {
-                            tokio::spawn(async move {
+                            listener_tasks.push(tokio::spawn(async move {
                                 if let Err(e) = guard.wait().await {
                                     error!("WireGuard listener error: {e}");
                                 }
-                            });
+                            }));
                         }
                         Err(e) => {
                             listener_failed(&nl.name, &format!("spawn failed: {e}"));
@@ -2342,11 +2389,11 @@ async fn run(
                     }
                     for socket in sockets {
                         let listener = std::sync::Arc::clone(&listener);
-                        tokio::spawn(async move {
+                        listener_tasks.push(tokio::spawn(async move {
                             if let Err(e) = listener.run_on(socket).await {
                                 error!("AnyTLS listener error: {}", e);
                             }
-                        });
+                        }));
                     }
                 }
                 #[cfg(not(feature = "listener-anytls"))]
@@ -2430,11 +2477,11 @@ async fn run(
                     }
                     for socket in sockets {
                         let listener = std::sync::Arc::clone(&listener);
-                        tokio::spawn(async move {
+                        listener_tasks.push(tokio::spawn(async move {
                             if let Err(e) = listener.run_on(socket).await {
                                 error!("VLESS listener error: {}", e);
                             }
-                        });
+                        }));
                     }
                 }
                 #[cfg(not(feature = "listener-vless"))]
@@ -2454,18 +2501,25 @@ async fn run(
     }
 
     // Start `tunnels:` static TCP/UDP port-forwarding listeners.
+    let tunnel_max_conns = config
+        .raw
+        .max_connections
+        .unwrap_or(meow_listener::tunnel::DEFAULT_MAX_CONNECTIONS);
     for (idx, tf) in config.tunnels.iter().enumerate() {
         let name = format!("tunnel-{idx}");
-        let spec = meow_listener::TunnelForwardListener {
-            tcp: tf.tcp,
-            udp: tf.udp,
-            address: tf.address,
-            target_host: tf.target_host.clone(),
-            target_ip: tf.target_ip,
-            target_port: tf.target_port,
-            proxy: tf.proxy.clone(),
-            name: name.clone(),
-        };
+        let spec = meow_listener::TunnelForwardListener::new(
+            tf.tcp,
+            tf.udp,
+            tf.address,
+            tf.target_host.clone(),
+            tf.target_ip,
+            tf.target_port,
+            tf.proxy.clone(),
+            name.clone(),
+        )
+        .with_max_connections(tunnel_max_conns)
+        .with_tcp_keepalive(config.listeners.tcp_keepalive)
+        .with_lan_acl(Arc::clone(&config.listeners.lan_acl));
         if tf.tcp {
             match tokio::net::TcpListener::bind(tf.address).await {
                 Ok(listener) => {
@@ -2475,9 +2529,9 @@ async fn run(
                     );
                     let t = tunnel.clone();
                     let s = spec.clone();
-                    tokio::spawn(async move {
+                    listener_tasks.push(tokio::spawn(async move {
                         s.run_tcp(listener, t).await;
-                    });
+                    }));
                 }
                 Err(e) => {
                     error!("tunnel '{}' TCP bind {} failed: {e}", name, tf.address);
@@ -2492,9 +2546,9 @@ async fn run(
                         name, tf.address, tf.target_host, tf.target_port, tf.proxy
                     );
                     let t = tunnel.clone();
-                    tokio::spawn(async move {
+                    listener_tasks.push(tokio::spawn(async move {
                         spec.run_udp(socket, t).await;
-                    });
+                    }));
                 }
                 Err(e) => {
                     error!("tunnel '{}' UDP bind {} failed: {e}", name, tf.address);
@@ -2805,6 +2859,27 @@ async fn run(
     // Wait for shutdown signal
     let by = shutdown.wait().await?;
     info!("Shutting down ({by})...");
+    // Abort and join every listener task first so FirewallGuard,
+    // WireGuardListenerGuard, and every listener's JoinSet tear down
+    // cleanly with zero leaked Tokio tasks.
+    for task in &listener_tasks {
+        task.abort();
+    }
+    for task in listener_tasks {
+        let _ = task.await;
+    }
+    // Tear down any active TUN listener (top-level or named) and await its
+    // lwIP/route teardown before process exit.
+    let tun_handle = tunnel.inner().tun_handle.write().take();
+    if let Some(handle) = tun_handle {
+        tunnel.teardown_tun_handle(handle).await;
+    }
+    // Abort DNS server if running.
+    let dns_task = dns_server_handle.write().take().map(|h| h.task);
+    if let Some(task) = dns_task {
+        task.abort();
+        let _ = task.await;
+    }
     ntp_supervisor.shutdown().await;
     meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Requested(by));
     meow_common::traffic_ledger::uninstall();

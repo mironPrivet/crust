@@ -161,12 +161,29 @@ impl MixedListener {
         } else {
             None
         };
+        // Supervise every connection task in a `JoinSet`: dropping or
+        // aborting `run_on` (shutdown / hot-reload) aborts all in-flight
+        // HTTP/SOCKS5/UDP-associate tasks with zero leaked Tokio tasks.
+        let mut conns = tokio::task::JoinSet::new();
         let mut warned_saturated = false;
         // A persistent accept failure (fd exhaustion) must not spin the loop
         // or flood the log; a transient one must not be delayed meaningfully.
         let mut accept_backoff = meow_common::ErrorBackoff::new();
 
         loop {
+            // Drain any finished connection tasks before acquiring a slot so
+            // join handles never accumulate under high churn.
+            while let Some(res) = conns.try_join_next() {
+                if let Err(e) = res {
+                    if e.is_panic() {
+                        error!(
+                            "Mixed listener '{}' connection task panicked: {e}",
+                            self.name
+                        );
+                    }
+                }
+            }
+
             // Acquire a slot before accepting — back-pressures the TCP listen
             // queue when the cap is reached rather than spawning unbounded
             // tasks and bloating RSS.
@@ -179,21 +196,48 @@ impl MixedListener {
                     );
                     warned_saturated = true;
                 }
-                match sem.acquire_owned().await {
-                    Ok(p) => {
-                        if warned_saturated {
-                            debug!("Mixed listener '{}' has free capacity again", self.name);
-                            warned_saturated = false;
+                let acquire = sem.acquire_owned();
+                tokio::pin!(acquire);
+                loop {
+                    tokio::select! {
+                        reaped = conns.join_next(), if !conns.is_empty() => {
+                            if let Some(Err(e)) = reaped {
+                                if e.is_panic() {
+                                    error!("Mixed listener '{}' connection task panicked: {e}", self.name);
+                                }
+                            }
                         }
-                        Some(p)
+                        res = &mut acquire => {
+                            match res {
+                                Ok(p) => {
+                                    if warned_saturated {
+                                        debug!("Mixed listener '{}' has free capacity again", self.name);
+                                        warned_saturated = false;
+                                    }
+                                    break Some(p);
+                                }
+                                Err(_) => return Ok(()), // semaphore closed → shutdown
+                            }
+                        }
                     }
-                    Err(_) => return Ok(()), // semaphore closed → shutdown
                 }
             } else {
                 None
             };
 
-            let (stream, src_addr) = match listener.accept().await {
+            let accepted = loop {
+                tokio::select! {
+                    reaped = conns.join_next(), if !conns.is_empty() => {
+                        if let Some(Err(e)) = reaped {
+                            if e.is_panic() {
+                                error!("Mixed listener '{}' connection task panicked: {e}", self.name);
+                            }
+                        }
+                    }
+                    res = listener.accept() => break res,
+                }
+            };
+            let (stream, src_addr) = match accepted {
                 Ok(v) => {
                     accept_backoff.succeeded();
                     v
@@ -244,7 +288,7 @@ impl MixedListener {
             let auth = self.auth.clone();
             let route_override = self.route_override.clone();
             let routing_mark = self.routing_mark;
-            tokio::spawn(async move {
+            conns.spawn(async move {
                 handle_connection(
                     tunnel,
                     stream,
@@ -370,5 +414,46 @@ mod tests {
 
         drop(client);
         server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aborting_listener_cancels_in_flight_connections() {
+        use tokio::io::AsyncReadExt;
+
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = socket.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let accepted_tx = Arc::new(std::sync::Mutex::new(Some(accepted_tx)));
+        let inspector: AcceptedSocketInspector = Arc::new(move |_| {
+            if let Some(tx) = accepted_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        });
+        let listener = MixedListener::new(test_tunnel(), bound, "shutdown-test".into())
+            .with_accepted_socket_inspector(inspector);
+        let server = tokio::spawn(async move {
+            let _ = listener.run_on(socket).await;
+        });
+
+        // Connect and stay silent (parked in handshake peek).
+        let mut client = TcpStream::connect(bound).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("listener did not accept connection")
+            .unwrap();
+
+        // Abort the listener; its JoinSet must immediately abort the in-flight
+        // connection task, closing the peer socket.
+        server.abort();
+        let _ = server.await;
+
+        let mut buf = [0u8; 16];
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("in-flight connection was not closed after listener abort");
+        assert!(
+            matches!(res, Ok(0) | Err(_)),
+            "expected EOF or reset after listener abort, got {res:?}"
+        );
     }
 }

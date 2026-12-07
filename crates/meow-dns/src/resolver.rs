@@ -444,32 +444,9 @@ fn clamp_ttl(raw: Duration) -> Duration {
 /// the same name in `meow-config::ech_dns`; the logic is duplicated rather than
 /// shared because `meow-config` depends on `meow-dns`, not the reverse.
 async fn system_nameservers() -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    #[cfg(unix)]
-    {
-        if let Ok(contents) = tokio::fs::read_to_string("/etc/resolv.conf").await {
-            for line in contents.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                    continue;
-                }
-                let Some(rest) = line.strip_prefix("nameserver") else {
-                    continue;
-                };
-                let token = rest.split_whitespace().next().unwrap_or("");
-                // Strip an optional IPv6 zone identifier (`fe80::1%en0`):
-                // `IpAddr::from_str` rejects the `%zone` suffix.
-                let addr_str = token.split('%').next().unwrap_or(token);
-                if let Ok(ip) = addr_str.parse::<IpAddr>() {
-                    out.push(SocketAddr::new(ip, 53));
-                }
-            }
-        }
-    }
+    let mut out = meow_common::sys_dns::discover_system_dns().await;
     if out.is_empty() {
-        // Fallback: well-known public resolvers.
-        out.push(SocketAddr::from(([1, 1, 1, 1], 53)));
-        out.push(SocketAddr::from(([8, 8, 8, 8], 53)));
+        out = meow_common::sys_dns::fallback_public_dns();
     }
     out
 }
@@ -1272,6 +1249,22 @@ impl Resolver {
                 };
                 return client;
             }
+            NameServerUrl::System => {
+                let client = DnsClient::system();
+                let client = match proxy {
+                    Some(p) => client.with_proxy(p),
+                    None => client,
+                };
+                return client;
+            }
+            NameServerUrl::Dhcp { iface } => {
+                let client = DnsClient::dhcp(iface);
+                let client = match proxy {
+                    Some(p) => client.with_proxy(p),
+                    None => client,
+                };
+                return client;
+            }
         };
         let label = encrypted_upstream_label(url);
         let client = match url {
@@ -1334,8 +1327,10 @@ impl Resolver {
                     )
                 }
             }
-            NameServerUrl::RCode { .. } => {
-                unreachable!("rcode nameservers return before socket client construction")
+            NameServerUrl::RCode { .. }
+            | NameServerUrl::System
+            | NameServerUrl::Dhcp { .. } => {
+                unreachable!("non-socket nameservers return before socket client construction")
             }
         };
         let client = match label {

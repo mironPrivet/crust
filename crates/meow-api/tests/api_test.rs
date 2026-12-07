@@ -7611,6 +7611,36 @@ async fn flush_dns_cache_returns_no_content() {
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 }
 
+// ── Fast Rebind hook (TASK-1.4b) ─────────────────────────────────
+
+/// POST /network/changed publishes a network-change notification at once.
+#[tokio::test]
+async fn network_changed_notifies_subscribers() {
+    let mut rx = meow_common::net_change::subscribe();
+    let app = create_router(test_state_default());
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/network/changed")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    let generation = json["generation"].as_u64().expect("generation");
+    assert!(generation >= 1);
+    tokio::time::timeout(std::time::Duration::from_millis(50), rx.changed())
+        .await
+        .expect("subscriber woken at once")
+        .unwrap();
+    let change = *rx.borrow_and_update();
+    assert!(change.generation >= generation);
+    assert_eq!(change.source, meow_common::net_change::ChangeSource::Manual);
+}
+
 // ── Prometheus metrics ────────────────────────────────────────────
 
 /// GET /metrics returns Prometheus text exposition format.

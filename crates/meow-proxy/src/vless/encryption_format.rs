@@ -20,59 +20,15 @@ pub(crate) const MLKEM768_EK_LEN: usize = 1184;
 /// ~292 My (issue #648). 60 s is beyond any pacing scheme.
 const MAX_PADDING_GAP_MS: i64 = 60_000;
 
-/// Parsed padding schedule: alternating length triples and gap triples.
-#[derive(Default, Clone)]
-pub(crate) struct Padding {
-    pub(crate) lens: Vec<[i64; 3]>,
-    pub(crate) gaps: Vec<[i64; 3]>,
-}
+/// Parsed padding schedule, shared with xrust.
+pub(crate) use xcommon::vless_enc::Padding;
 
-/// `ParsePadding` — parses a `100-111-1111.75-0-111.50-0-3333` style string.
+/// `ParsePadding` — parses a `100-111-1111.75-0-111.50-0-3333` style string
+/// with the grammar shared with xrust (Go-equivalent, overflow-checked), plus
+/// crust's cap on the total gap.
 pub(crate) fn parse_padding(padding: &str) -> Result<Padding, String> {
-    let mut out = Padding::default();
-    if padding.is_empty() {
-        return Ok(out);
-    }
-    let mut max_len: i64 = 0;
-    let mut max_gap: i64 = 0;
-    for (i, s) in padding.split('.').enumerate() {
-        let parts: Vec<&str> = s.split('-').collect();
-        if parts.len() < 3 || parts[0].is_empty() || parts[1].is_empty() || parts[2].is_empty() {
-            return Err(format!("invalid padding length/gap parameter: {s}"));
-        }
-        let mut y = [0i64; 3];
-        for (k, p) in parts.iter().take(3).enumerate() {
-            y[k] = p
-                .parse::<i64>()
-                .map_err(|_| format!("invalid padding number: {p}"))?;
-        }
-        if i == 0 && (y[0] < 100 || y[1] < 18 + 17 || y[2] < 18 + 17) {
-            return Err("first padding length must not be smaller than 35".into());
-        }
-        // Reject negative range endpoints — a negative contribution would
-        // launder the length cap below, and `rand_between`/`Duration`
-        // conversion of a negative endpoint yields a giant `usize`/`u64`
-        // (issue #648). The `i64` sums use `checked_add` so two huge
-        // endpoints can't wrap `max_len` back under the cap either.
-        if y[1] < 0 || y[2] < 0 {
-            return Err(format!("negative padding range in: {s}"));
-        }
-        if i % 2 == 0 {
-            out.lens.push(y);
-            max_len = max_len
-                .checked_add(y[1].max(y[2]))
-                .ok_or_else(|| "total padding length overflow".to_string())?;
-        } else {
-            out.gaps.push(y);
-            max_gap = max_gap
-                .checked_add(y[1].max(y[2]))
-                .ok_or_else(|| "total padding gap overflow".to_string())?;
-        }
-    }
-    if max_len > 18 + 65535 {
-        return Err("total padding length must not be larger than 65553".into());
-    }
-    if max_gap > MAX_PADDING_GAP_MS {
+    let out = xcommon::vless_enc::parse_padding(padding).map_err(|e| e.to_string())?;
+    if out.max_gap_ms() > MAX_PADDING_GAP_MS {
         return Err(format!(
             "total padding gap must not be larger than {MAX_PADDING_GAP_MS} ms"
         ));

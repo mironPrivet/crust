@@ -97,6 +97,10 @@ pub struct VlessAdapter {
     /// Optional XHTTP-over-HTTP/3 (QUIC) endpoint when ALPN selects `h3`.
     #[cfg(feature = "hysteria2")]
     xhttp_h3: Option<Arc<crate::xhttp_h3::XhttpH3Endpoint>>,
+    /// Advertise In-Band Node Overload Hints v1 (`CAP_V1`) in VLESS request
+    /// addons and decode server hints from response addons. Opt-in only
+    /// (`false` by default) to preserve compatibility with pre-1.5x xrust servers.
+    hints_enabled: bool,
     health: ProxyHealth,
 }
 
@@ -138,8 +142,23 @@ impl VlessAdapter {
             encryption: None,
             #[cfg(feature = "hysteria2")]
             xhttp_h3: None,
+            hints_enabled: false,
             health: ProxyHealth::new(),
         }
+    }
+
+    /// Enable or disable In-Band Node Overload Hints advertisement and caching.
+    ///
+    /// Must be called before [`Self::with_mux`] so mux sessions inherit the setting.
+    #[must_use]
+    pub fn with_hints_enabled(mut self, enabled: bool) -> Self {
+        self.hints_enabled = enabled;
+        self
+    }
+
+    /// Whether this adapter advertises In-Band Node Overload Hints (`CAP_V1`).
+    pub fn hints_enabled(&self) -> bool {
+        self.hints_enabled
     }
 
     /// Attach an XHTTP-over-HTTP/3 (QUIC) endpoint so dials run over HTTP/3
@@ -183,6 +202,12 @@ impl VlessAdapter {
         let transport = StdArc::clone(&self.transport);
         let flow = self.flow;
         let dialer = Arc::clone(&self.dialer);
+        let hint_cap = if self.hints_enabled {
+            xcommon::hints::CAP_V1
+        } else {
+            0
+        };
+        let hint_slot = self.hints_enabled.then(|| self.health.hint_slot());
         #[cfg(feature = "vless-encryption")]
         let encryption = self.encryption.clone();
 
@@ -190,6 +215,7 @@ impl VlessAdapter {
             let server = server.clone();
             let transport = StdArc::clone(&transport);
             let dialer = Arc::clone(&dialer);
+            let hint_slot = hint_slot.clone();
             #[cfg(feature = "vless-encryption")]
             let encryption = encryption.clone();
             Box::pin(async move {
@@ -218,13 +244,26 @@ impl VlessAdapter {
                         // CommandMux request inside the same Vision record.
                         #[cfg(feature = "vless-vision")]
                         if flow_str.is_some() {
-                            let vless =
-                                VlessConn::new_mux_deferred(stream, &uuid_bytes, flow_str).await?;
+                            let vless = VlessConn::new_mux_deferred_with_hints(
+                                stream,
+                                &uuid_bytes,
+                                flow_str,
+                                hint_cap,
+                                hint_slot,
+                            )
+                            .await?;
                             return Ok(
                                 Box::new(VisionConn::new(vless, uuid_bytes)) as Box<dyn ProxyConn>
                             );
                         }
-                        let conn = VlessConn::new_mux(stream, &uuid_bytes, flow_str).await?;
+                        let conn = VlessConn::new_mux_with_hints(
+                            stream,
+                            &uuid_bytes,
+                            flow_str,
+                            hint_cap,
+                            hint_slot,
+                        )
+                        .await?;
                         Ok(Box::new(StreamConn(Box::new(conn))) as Box<dyn ProxyConn>)
                     }
                     Protocol::Smux | Protocol::Yamux | Protocol::H2Mux => {
@@ -237,10 +276,12 @@ impl VlessAdapter {
                         // rather than flow.is_some(), so a future second flow
                         // variant does not silently build a VisionConn.
                         if flow_str.is_some() {
-                            let vless = VlessConn::new_deferred(
+                            let vless = VlessConn::new_deferred_with_hints(
                                 stream,
                                 &uuid_bytes,
                                 flow_str,
+                                hint_cap,
+                                hint_slot,
                                 Cmd::Tcp,
                                 MUX_DESTINATION_PORT,
                                 &addr,
@@ -250,10 +291,12 @@ impl VlessAdapter {
                                 Box::new(VisionConn::new(vless, uuid_bytes)) as Box<dyn ProxyConn>
                             );
                         }
-                        let conn = VlessConn::new(
+                        let conn = VlessConn::new_with_hints(
                             stream,
                             &uuid_bytes,
                             flow_str,
+                            hint_cap,
+                            hint_slot,
                             Cmd::Tcp,
                             MUX_DESTINATION_PORT,
                             &addr,
@@ -425,6 +468,13 @@ impl VlessAdapter {
             }
         };
 
+        let hint_cap = if self.hints_enabled {
+            xcommon::hints::CAP_V1
+        } else {
+            0
+        };
+        let hint_slot = self.hints_enabled.then(|| self.health.hint_slot());
+
         let conn = match self.flow {
             // Vision must wrap the connection BEFORE the request header is
             // sent: xray expects the VLESS request inside the first
@@ -433,10 +483,12 @@ impl VlessAdapter {
             // layer.
             #[cfg(feature = "vless-vision")]
             Some(VlessFlow::XtlsRprxVision) => {
-                let vless = VlessConn::new_deferred(
+                let vless = VlessConn::new_deferred_with_hints(
                     stream,
                     &self.uuid_bytes,
                     flow_str,
+                    hint_cap,
+                    hint_slot,
                     Cmd::Tcp,
                     metadata.dst_port,
                     &addr,
@@ -445,10 +497,12 @@ impl VlessAdapter {
                 Box::new(VisionConn::new(vless, self.uuid_bytes)) as Box<dyn ProxyConn>
             }
             _ => {
-                let conn = VlessConn::new(
+                let conn = VlessConn::new_with_hints(
                     stream,
                     &self.uuid_bytes,
                     flow_str,
+                    hint_cap,
+                    hint_slot,
                     Cmd::Tcp,
                     metadata.dst_port,
                     &addr,
@@ -665,7 +719,21 @@ impl ProxyAdapter for VlessAdapter {
         let addr = addr_from_metadata(metadata).map_err(MeowError::NotSupported)?;
         let (stream, _phases) = self.dial_stream(metadata.is_internal()).await?;
 
-        let conn = VlessPacketConn::new(stream, &self.uuid_bytes, metadata.dst_port, &addr).await?;
+        let hint_cap = if self.hints_enabled {
+            xcommon::hints::CAP_V1
+        } else {
+            0
+        };
+        let hint_slot = self.hints_enabled.then(|| self.health.hint_slot());
+        let conn = VlessPacketConn::new_with_hints(
+            stream,
+            &self.uuid_bytes,
+            hint_cap,
+            hint_slot,
+            metadata.dst_port,
+            &addr,
+        )
+        .await?;
 
         Ok(Box::new(conn))
     }

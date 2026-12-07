@@ -5,15 +5,8 @@
 
 pub mod sniffer;
 
-// Inbound-socket TCP posture applied at accept time — compiled only when
-// at least one TCP listener that calls it is enabled (a listener-less
-// build would otherwise trip dead-code lints on it).
-#[cfg(any(
-    feature = "listener-mixed",
-    feature = "listener-tproxy",
-    feature = "listener-shadowsocks",
-    feature = "listener-vless"
-))]
+// Inbound-socket TCP posture applied at accept time (used by every TCP
+// listener, including the unconditional `tunnel` forwarder).
 mod tcp_posture;
 
 #[cfg(feature = "listener-vless")]
@@ -21,15 +14,34 @@ mod pem;
 
 pub const DEFAULT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Guard that aborts a spawned Tokio task when dropped, preventing leaked
+/// background tasks on flow eviction, cancellation, or listener shutdown.
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Extract the 6-bit IP DSCP field (0–63) from a raw IPv4 or IPv6 packet.
+/// Returns `None` if the slice is too short or has an unknown IP version.
+#[cfg(any(feature = "listener-wireguard", feature = "listener-tun", test))]
+pub(crate) fn ip_header_dscp(pkt: &[u8]) -> Option<u8> {
+    if pkt.len() < 2 {
+        return None;
+    }
+    match pkt[0] >> 4 {
+        4 => Some(pkt[1] >> 2),
+        6 => Some(((pkt[0] & 0x0f) << 2) | (pkt[1] >> 6)),
+        _ => None,
+    }
+}
+
 /// Process-wide monotonic timestamp in milliseconds. Used by UDP flow tables
-/// (SOCKS5-UDP, the shadowsocks listener, and VLESS XUDP) for
+/// (SOCKS5-UDP, tunnel forwarder, shadowsocks listener, and VLESS XUDP) for
 /// idle eviction. The `START` instant is lazily initialized on the first
 /// call and never changes.
-#[cfg(any(
-    feature = "listener-socks5",
-    feature = "listener-shadowsocks",
-    feature = "listener-vless"
-))]
 pub(crate) fn monotonic_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START
@@ -114,4 +126,53 @@ fn test_rule_tunnel() -> meow_tunnel::Tunnel {
         "REJECT",
     ))]);
     tunnel
+}
+
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn ip_header_dscp_extracts_v4_and_v6() {
+        // IPv4: version=4, IHL=5, DSCP=46 (EF = 0b101110, shifted << 2 = 0xb8, ECN=3 -> 0xbb)
+        let v4 = [0x45, (46 << 2) | 0x03];
+        assert_eq!(ip_header_dscp(&v4), Some(46));
+
+        // IPv4 DSCP=0
+        assert_eq!(ip_header_dscp(&[0x45, 0x00]), Some(0));
+
+        // IPv6: version=6, TC = (34 << 2) | 0x01 = 0x89 -> byte0 = 0x68, byte1 = 0x90
+        let tc: u8 = (34 << 2) | 0x01;
+        let v6 = [0x60 | (tc >> 4), tc << 4];
+        assert_eq!(ip_header_dscp(&v6), Some(34));
+
+        // Too short or unknown version
+        assert_eq!(ip_header_dscp(&[]), None);
+        assert_eq!(ip_header_dscp(&[0x45]), None);
+        assert_eq!(ip_header_dscp(&[0x50, 0x00]), None);
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_cancels_task() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&dropped);
+        struct MarkOnDrop(Arc<AtomicBool>);
+        impl Drop for MarkOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let handle = tokio::spawn(async move {
+            let _mark = MarkOnDrop(flag);
+            std::future::pending::<()>().await;
+        });
+        let guard = AbortOnDrop(handle.abort_handle());
+        tokio::task::yield_now().await;
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(guard);
+        let _ = handle.await;
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }

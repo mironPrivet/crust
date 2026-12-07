@@ -6,7 +6,7 @@ mod error;
 mod obfs;
 mod proto;
 mod tcp;
-mod tls;
+pub(crate) mod tls;
 mod udp;
 
 pub use client::{ReconnectableClient, DEFAULT_QUIC_CONNECTIONS, MAX_QUIC_CONNECTIONS};

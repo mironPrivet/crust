@@ -45,9 +45,13 @@ pub(crate) type StreamId = u64;
 /// Max bytes handed to `tcp_write` per chunk travelling the per-stream write
 /// channel. Together with [`WRITE_CHAN_CAP`] this bounds per-stream buffering
 /// ahead of lwIP's own `TCP_SND_BUF`.
-pub(crate) const WRITE_CHUNK: usize = 4096;
+pub(crate) const WRITE_CHUNK: usize = 16384;
 /// Per-stream write channel capacity, in chunks.
-pub(crate) const WRITE_CHAN_CAP: usize = 8;
+pub(crate) const WRITE_CHAN_CAP: usize = 16;
+/// Max frames or control commands drained per `select!` wakeup in the core
+/// driver loop, amortizing async poll overhead across bursts while keeping
+/// ingress, commands, and timers fair.
+const CORE_BATCH_MAX: usize = 64;
 /// Bound pending accepts independently of already accepted streams.
 pub(crate) const ACCEPT_QUEUE_CAP: usize = 64;
 
@@ -577,13 +581,31 @@ impl LwipCore {
         loop {
             tokio::select! {
                 frame = self.ingress_rx.recv() => match frame {
-                    Some(f) => self.input(f),
+                    Some(f) => {
+                        self.input(f);
+                        for _ in 1..CORE_BATCH_MAX {
+                            match self.ingress_rx.try_recv() {
+                                Ok(f) => self.input(f),
+                                Err(TryRecvError::Empty) => break,
+                                Err(TryRecvError::Disconnected) => {
+                                    self.teardown();
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     None => break,
                 },
                 cmd = self.cmd_rx.recv() => {
                     // Never None: we hold `_cmd_tx`.
                     if let Some(cmd) = cmd {
                         self.handle_cmd(cmd);
+                        for _ in 1..CORE_BATCH_MAX {
+                            match self.cmd_rx.try_recv() {
+                                Ok(cmd) => self.handle_cmd(cmd),
+                                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                            }
+                        }
                     }
                 },
                 _ = tick.tick() => unsafe { sys_check_timeouts() },
@@ -917,7 +939,9 @@ fn write_chunk(pcb: usize, buf: &[u8], mut off: usize) -> WriteOutcome {
     let pcb = pcb as *mut tcp_pcb;
     while off < buf.len() {
         let snd_buf = unsafe { std::ptr::read_unaligned(pcb).snd_buf as usize };
-        let n = (buf.len() - off).min(snd_buf);
+        // `tcp_write` takes `u16_t len`; clamp even when `LWIP_WND_SCALE`
+        // widens `pcb.snd_buf` to `u32_t`.
+        let n = (buf.len() - off).min(snd_buf).min(u16::MAX as usize);
         if n == 0 {
             return WriteOutcome::Parked(off);
         }

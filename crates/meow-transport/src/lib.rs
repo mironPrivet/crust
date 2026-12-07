@@ -38,6 +38,10 @@ mod error;
 
 pub mod fragment;
 
+/// Xray `finalmask.tcp` masks (other than `fragment`) shared with xrust.
+#[cfg(feature = "finalmask")]
+pub mod finalmask;
+
 #[cfg(feature = "tls")]
 pub mod tls;
 

@@ -151,3 +151,55 @@ fn load_realworld_verbatim_config_deserializes() {
         "tls:// entries should survive deserialization"
     );
 }
+
+/// Regression test: the default `full` feature bundle of `meow-app` (`crust`
+/// binary) must include `vless-encryption` so default builds (`cargo build
+/// --bin crust`) accept VLESS post-quantum Encryption (`mlkem768x25519plus`)
+/// configs without binding the proxy to an unavailable stub.
+#[cfg(feature = "full")]
+#[test]
+fn full_binary_supports_vless_encryption() {
+    assert!(
+        cfg!(feature = "vless-encryption"),
+        "meow-app `full` feature bundle must enable `vless-encryption`"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("vless-enc.yaml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+proxies:
+  - name: vless-pq
+    type: vless
+    server: 127.0.0.1
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: false
+    network: tcp
+    encryption: mlkem768x25519plus.native.0rtt.DA7B2WRj7X2zGFwMelbIbcaoUrpLjzoPpmydYW8NvQW
+rules:
+  - MATCH,vless-pq
+"#,
+    )
+    .expect("write config");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_crust"))
+        .args(["-t", "-f"])
+        .arg(&cfg_path)
+        .output()
+        .expect("run crust -t");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        out.status.success(),
+        "crust -t failed ({:?}):\n{combined}",
+        out.status
+    );
+    assert!(
+        !combined.contains("failed to parse") && !combined.contains("vless-encryption"),
+        "crust binary rejected VLESS Encryption config:\n{combined}"
+    );
+}

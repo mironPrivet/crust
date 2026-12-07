@@ -43,8 +43,8 @@ impl<A: Copy + Ord> Intervals<A> {
     /// Coalesce an unordered list of inclusive intervals.
     fn from_unsorted(mut ranges: Vec<(A, A)>, next: impl Fn(A) -> Option<A>) -> Self {
         ranges.sort_unstable();
-        let mut starts: Vec<A> = Vec::new();
-        let mut ends: Vec<A> = Vec::new();
+        let mut starts: Vec<A> = Vec::with_capacity(ranges.len());
+        let mut ends: Vec<A> = Vec::with_capacity(ranges.len());
         for (start, end) in ranges {
             if let Some(last_end) = ends.last_mut() {
                 // Overlapping or adjacent: extend the previous interval.
@@ -132,6 +132,12 @@ impl IpRangeSet {
     /// Number of coalesced intervals (IPv4, IPv6).
     pub fn interval_counts(&self) -> (usize, usize) {
         (self.v4.len(), self.v6.len())
+    }
+
+    /// Heap bytes held by the interval arrays.
+    pub fn heap_bytes(&self) -> usize {
+        self.v4.len() * 2 * std::mem::size_of::<u32>()
+            + self.v6.len() * 2 * std::mem::size_of::<u128>()
     }
 }
 
@@ -261,6 +267,33 @@ mod tests {
         assert!(s.contains(ip("10.0.3.255")));
         assert!(!s.contains(ip("10.0.4.0")));
         assert!(s.contains(ip("10.0.8.1")));
+    }
+
+    #[test]
+    fn adjacent_ipv6_networks_coalesce() {
+        let s = set(&["2001:db8::/32", "2001:db9::/32"]);
+        assert_eq!(s.interval_counts(), (0, 1));
+        assert!(s.contains(ip("2001:db8::1")));
+        assert!(s.contains(ip("2001:db9:ffff::1")));
+        assert!(!s.contains(ip("2001:dba::1")));
+        assert!(!s.contains(ip("2001:db7:ffff::1")));
+    }
+
+    #[test]
+    fn builder_add_v4_matches_add() {
+        let mut a = IpRangeSetBuilder::new();
+        let mut b = IpRangeSetBuilder::new();
+        assert!(a.is_empty());
+        for net in ["10.0.1.0/24", "10.0.3.0/24", "10.0.2.0/24"] {
+            let net: Ipv4Net = net.parse().unwrap();
+            a.add_v4(net);
+            b.add(IpNet::V4(net));
+        }
+        assert!(!a.is_empty());
+        let (a, b) = (a.build(), b.build());
+        assert_eq!(a, b);
+        assert_eq!(a.interval_counts(), (1, 0));
+        assert!(a.has_v4() && !a.has_v6());
     }
 
     #[test]

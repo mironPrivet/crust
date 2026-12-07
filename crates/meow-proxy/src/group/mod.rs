@@ -427,6 +427,7 @@ impl<'a> DialAttempt<'a> {
         note_dial_pick(self.member);
         let deadline = self.deadline;
         let member = self.member.name();
+        let started = Instant::now();
         let (result, (front_failed, chain)) = MEMBER_DIAL
             .scope(MemberDial::default(), async {
                 let result = match deadline {
@@ -441,20 +442,26 @@ impl<'a> DialAttempt<'a> {
             .await;
         self.deadline = None;
         match &result {
-            Ok(_) => self.tracker.on_success(),
+            Ok(_) => {
+                self.tracker.on_success();
+                reactive::record_reactive_success(self.member, started.elapsed());
+            }
             Err(err) if front_failed => debug!(
                 "proxy-group '{}': not counting a failed dial of '{}' against it: its \
                  dialer-proxy front hop failed ({err})",
                 self.group_name,
                 self.member.name()
             ),
-            Err(err) => record_dial_failure(
-                self.group_name,
-                self.tracker,
-                self.member,
-                err,
-                chain.as_ref(),
-            ),
+            Err(err) => {
+                reactive::record_reactive_failure(self.member, err, chain.is_some());
+                record_dial_failure(
+                    self.group_name,
+                    self.tracker,
+                    self.member,
+                    err,
+                    chain.as_ref(),
+                );
+            }
         }
         result
     }
@@ -472,6 +479,7 @@ impl Drop for DialAttempt<'_> {
             ));
             // The dial's path went with its scope: a chained outbound taken
             // down here is not in the logbook until its health check fails.
+            reactive::record_reactive_failure(self.member, &err, false);
             record_dial_failure(self.group_name, self.tracker, self.member, &err, None);
         }
     }
@@ -805,6 +813,7 @@ impl ProxyConn for FrontHopConn {
 pub mod dialer_proxy;
 pub mod fallback;
 pub mod load_balance;
+mod reactive;
 pub mod relay;
 pub mod selector;
 pub mod selector_store;

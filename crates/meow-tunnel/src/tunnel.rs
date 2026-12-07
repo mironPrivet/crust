@@ -2379,6 +2379,54 @@ impl Tunnel {
     where
         I: IntoIterator<Item = Arc<dyn Proxy>>,
     {
+        let flush = self.flush_outbound_sessions(tcp, extra_roots);
+        info!(
+            "Outbound interface binding changed: closed {} TCP connections, \
+             {} UDP sessions, {} pooled DNS connections; reset sessions \
+             of {} adapters",
+            flush.tcp, flush.udp, flush.dns, flush.adapters
+        );
+        flush
+    }
+
+    /// Fast Rebind (TASK-1.4b): the host moved to another network
+    /// (`meow_common::net_change`) — Wi-Fi ↔ LTE, another access point, a
+    /// new local address or gateway. Every socket opened on the old network
+    /// is dead, and waiting for keepalives or QUIC idle timeouts to notice
+    /// takes tens of seconds, so tear everything down now, exactly as
+    /// [`Self::flush_for_outbound_interface_change`] does: adapter session
+    /// pools (mux/smux, gRPC/H2/XHTTP shared connections, XHTTP-H3 and
+    /// Hysteria 2 QUIC, the WireGuard actor and its UDP socket) reset first
+    /// so nothing redials onto a stale session, DNS upstream pools dropped,
+    /// tracked TCP relays (except `type: dns` leaves) cancelled so clients
+    /// reconnect at once instead of hanging on half-open sockets, UDP
+    /// sessions closed. The DNS answer cache is cleared too: answers can be
+    /// network-specific (split-horizon, captive portals, CDN steering).
+    /// Non-blocking.
+    pub fn flush_for_network_change<I>(&self, extra_roots: I) -> OutboundFlush
+    where
+        I: IntoIterator<Item = Arc<dyn Proxy>>,
+    {
+        let started = std::time::Instant::now();
+        let flush = self.flush_outbound_sessions(TrackedTcp::Cancel, extra_roots);
+        self.resolver().clear_cache();
+        info!(
+            "Network changed: closed {} TCP connections, {} UDP sessions, \
+             {} pooled DNS connections; reset sessions of {} adapters; \
+             DNS cache cleared ({:?})",
+            flush.tcp,
+            flush.udp,
+            flush.dns,
+            flush.adapters,
+            started.elapsed()
+        );
+        flush
+    }
+
+    fn flush_outbound_sessions<I>(&self, tcp: TrackedTcp, extra_roots: I) -> OutboundFlush
+    where
+        I: IntoIterator<Item = Arc<dyn Proxy>>,
+    {
         let route = self.inner.route();
         let adapters = meow_common::reset_sessions_reachable(
             route.proxies.values().cloned().chain(extra_roots),
@@ -2406,18 +2454,12 @@ impl Tunnel {
             TrackedTcp::AlreadyCancelled => 0,
         };
         let udp = self.close_all_udp_sessions();
-        let flush = OutboundFlush {
+        OutboundFlush {
             tcp,
             udp,
             dns,
             adapters,
-        };
-        info!(
-            "Outbound interface binding changed: closed {tcp} TCP connections, \
-             {udp} UDP sessions, {dns} pooled DNS connections; reset sessions \
-             of {adapters} adapters"
-        );
-        flush
+        }
     }
 
     fn install_routing(&self, route: Arc<RouteTable>) -> Arc<RouteTable> {
@@ -4276,6 +4318,34 @@ mod tests {
             survivor.run_until_closed(async { "relay" }).await,
             Some("relay")
         );
+    }
+
+    /// TASK-1.4b: a network change resets every adapter's sessions,
+    /// cancels tracked TCP, closes UDP and clears the DNS answer cache.
+    #[tokio::test]
+    async fn network_change_flush_tears_down_sessions_and_dns_cache() {
+        let tunnel = test_tunnel();
+        let leaf = ResetCounting::new(vec![]);
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("LEAF".into(), Arc::clone(&leaf) as Arc<dyn Proxy>);
+        tunnel.update_routing(proxies, vec![], Default::default(), Default::default());
+        tunnel.resolver().preload_cache(
+            "example.com",
+            &["192.0.2.1".parse().unwrap()],
+            std::time::Duration::from_secs(600),
+        );
+        assert_eq!(tunnel.resolver().dns_results(None, 10).len(), 1);
+        let relay = tracked_tcp(&tunnel);
+        let listener_flow = tunnel.inner().udp_flush_watch();
+
+        let started = std::time::Instant::now();
+        let flush = tunnel.flush_for_network_change([]);
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert_eq!((flush.tcp, flush.udp, flush.adapters), (1, 1, 1));
+        assert_eq!(leaf.resets(), 1);
+        assert!(relay.run_until_closed(async {}).await.is_none());
+        assert!(listener_flow.is_flushed());
+        assert!(tunnel.resolver().dns_results(None, 10).is_empty());
     }
 
     fn fake_ip_tunnel(range: &str) -> Tunnel {

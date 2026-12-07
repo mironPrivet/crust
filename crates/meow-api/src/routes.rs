@@ -610,6 +610,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/dns/query", get(dns_query_get).post(dns_query))
         .route("/cache/dns/flush", post(flush_dns_cache))
         .route("/cache/fakeip/flush", post(flush_fakeip_cache))
+        .route("/network/changed", post(network_changed))
         // Config save
         .route("/api/config/save", post(save_config))
         // Subscriptions
@@ -660,7 +661,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(get_rule_provider).put(refresh_rule_provider),
         )
         // Listeners (read-only list)
-        .route("/listeners", get(get_listeners));
+        .route("/listeners", get(get_listeners))
+        // Self-diagnostics report (meow extension)
+        .route("/doctor", get(crate::doctor::get_doctor))
+        .route("/diagnostics/report", get(crate::doctor::get_doctor));
     let auth_required = state.auth_required();
     let api = if auth_required {
         api.route_layer(middleware::from_fn_with_state(
@@ -2179,6 +2183,18 @@ fn insert_dns_records(
 async fn flush_dns_cache(State(state): State<Arc<AppState>>) -> StatusCode {
     state.tunnel.resolver().clear_cache();
     StatusCode::NO_CONTENT
+}
+
+/// `POST /network/changed` — Fast Rebind hook (TASK-1.4b) for embedders
+/// that learn about network switches from the platform (Android
+/// `ConnectivityManager`, iOS `NWPathMonitor`) or hosts without the Linux
+/// rtnetlink monitor: publishes a `meow_common::net_change` notification
+/// at once. The engine then tears down every session opened on the old
+/// network. crust-only (mihomo has no such route). Returns
+/// `{"generation": n}`.
+async fn network_changed() -> Json<serde_json::Value> {
+    let generation = meow_common::net_change::notify(meow_common::net_change::ChangeSource::Manual);
+    Json(serde_json::json!({ "generation": generation }))
 }
 
 /// `POST /cache/fakeip/flush` — clear every fake-IP allocation. Mirrors

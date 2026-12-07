@@ -11,6 +11,7 @@ homepage.workspace = true
 [dependencies]
 meow-common = { workspace = true }
 meow-trie = { workspace = true }
+xcommon = { workspace = true }
 maxminddb = { workspace = true }
 ipnet = { workspace = true }
 regex = { workspace = true }

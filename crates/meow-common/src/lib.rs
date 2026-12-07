@@ -38,15 +38,18 @@ pub mod home_dir;
 pub mod inbound;
 pub mod logbook;
 pub mod metadata;
+pub mod net_change;
 pub mod network;
 pub mod nftset;
 pub mod outbound_iface;
 pub mod process_lookup;
 pub mod protocol_clock;
+pub mod reactive_health;
 pub mod replay_window;
 pub mod rule;
 pub mod sniffer;
 pub mod socket_protect;
+pub mod sys_dns;
 pub mod tcp_opts;
 pub mod traffic;
 pub mod traffic_ledger;
@@ -59,8 +62,8 @@ pub mod yaml;
 
 pub use acl::LanAcl;
 pub use adapter::{
-    reset_sessions_reachable, DelayHistory, GroupDisplay, NodeDialerOpts, ProviderSlot, Proxy,
-    ProxyAdapter, ProxyHealth, ProxySelection, ProxyState, RematchAction,
+    reset_sessions_reachable, CachedHint, DelayHistory, GroupDisplay, NodeDialerOpts, NodeHintSlot,
+    ProviderSlot, Proxy, ProxyAdapter, ProxyHealth, ProxySelection, ProxyState, RematchAction,
 };
 pub use adapter_type::{AdapterType, ConnType};
 pub use auth::{AuthConfig, Credentials};
@@ -91,6 +94,7 @@ pub use process_lookup::{
     ProcessLookupMode, ProcessLookupPolicy,
 };
 pub use protocol_clock::{protocol_now, set_protocol_offset_ns};
+pub use reactive_health::{DialFailureKind, ReactiveHealth};
 pub use replay_window::ReplayWindow;
 pub use rule::{MatchDemand, Rule, RuleMatchHelper, RuleType, TargetCheck, TargetProbe};
 pub use sniffer::SnifferConfig;

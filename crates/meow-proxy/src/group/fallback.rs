@@ -169,12 +169,18 @@ impl FallbackGroup {
             self.suppress_pin_if_still(&name);
         }
         let mut fallback: Option<Arc<dyn Proxy>> = None;
+        let mut first_alive_any: Option<Arc<dyn Proxy>> = None;
         for p in &self.static_proxies {
             if fallback.is_none() {
                 fallback = Some(Arc::clone(p));
             }
             if p.alive() {
-                return Some(Arc::clone(p));
+                if !p.health().is_degraded_or_overloaded() {
+                    return Some(Arc::clone(p));
+                }
+                if first_alive_any.is_none() {
+                    first_alive_any = Some(Arc::clone(p));
+                }
             }
         }
         for slot in &self.provider_slots {
@@ -184,11 +190,16 @@ impl FallbackGroup {
                     fallback = Some(Arc::clone(p));
                 }
                 if p.alive() {
-                    return Some(Arc::clone(p));
+                    if !p.health().is_degraded_or_overloaded() {
+                        return Some(Arc::clone(p));
+                    }
+                    if first_alive_any.is_none() {
+                        first_alive_any = Some(Arc::clone(p));
+                    }
                 }
             }
         }
-        fallback
+        first_alive_any.or(fallback)
     }
 
     /// [`Self::first_alive`], or for a `dialer-proxy` front hop the first
@@ -872,5 +883,41 @@ mod tests {
             Some("b"),
             "a pin that changed to a different value must not be suppressed"
         );
+    }
+
+    #[test]
+    fn hints_skip_overloaded_or_draining_primary_and_fall_back_if_all_busy() {
+        let a = MockProxy::new("a");
+        let b = MockProxy::new("b");
+        let g = FallbackGroup::new(
+            "fb",
+            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+        );
+
+        // Both healthy -> primary A wins.
+        assert_eq!(g.first_alive().unwrap().name(), "a");
+
+        // Primary A overloaded -> backup B wins.
+        let hot = xcommon::hints::NodeHint::from_metrics(
+            Some(0.95),
+            0.90,
+            0.30,
+            0.20,
+            false,
+            15,
+            1,
+        );
+        a.health().record_hint(hot);
+        assert_eq!(g.first_alive().unwrap().name(), "b");
+
+        // Both overloaded -> falls back to first alive (A) instead of failing.
+        b.health().record_hint(hot);
+        assert_eq!(g.first_alive().unwrap().name(), "a");
+
+        // B recovers -> B wins; A clears -> A wins again.
+        b.health().clear_hint();
+        assert_eq!(g.first_alive().unwrap().name(), "b");
+        a.health().clear_hint();
+        assert_eq!(g.first_alive().unwrap().name(), "a");
     }
 }

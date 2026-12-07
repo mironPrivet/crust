@@ -145,6 +145,66 @@ static PREVIOUS_CORE: tokio::sync::Mutex<Option<tokio::sync::watch::Receiver<boo
 /// cores risk corrupting lwIP's process-global pcb lists.
 const PREVIOUS_CORE_TEARDOWN_WAIT: Duration = Duration::from_secs(10);
 
+/// Wintun ring buffer capacity (8 MiB, power of two inside Wintun's
+/// `[128 KiB, 64 MiB]` range). `tun-rs` defaults to 2 MiB, which overflows
+/// under high-throughput bursts and triggers `ERROR_BUFFER_OVERFLOW` retries.
+#[cfg(any(test, target_os = "windows"))]
+const WINTUN_RING_CAPACITY: u32 = 0x80_0000;
+
+/// Preferred `SO_RCVBUF`/`SO_SNDBUF` sizes (in bytes) tried in descending
+/// order on macOS `utun` sockets. XNU rejects values above
+/// `kern.ipc.maxsockbuf` with `ENOBUFS`/`EINVAL`, so stepping down selects the
+/// largest buffer the host kernel permits.
+#[cfg(any(test, target_os = "macos"))]
+const UTUN_SOCKBUF_CANDIDATES: &[usize] = &[
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+    1024 * 1024,
+    512 * 1024,
+    256 * 1024,
+];
+
+/// Try `candidates` in order using `apply`, returning the first size that
+/// succeeds (or `None` if every candidate is rejected).
+#[cfg(any(test, target_os = "macos"))]
+fn apply_largest_sockbuf(
+    candidates: &[usize],
+    mut apply: impl FnMut(usize) -> io::Result<()>,
+) -> Option<usize> {
+    for &size in candidates {
+        if apply(size).is_ok() {
+            return Some(size);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn tune_utun_socket_buffers(fd: std::os::fd::RawFd) {
+    let set_opt = |optname: libc::c_int, size: usize| -> io::Result<()> {
+        let val = size as libc::c_int;
+        // SAFETY: `fd` is a live utun socket owned by `AsyncDevice`; `val` is a
+        // valid stack `c_int` of size `size_of::<c_int>()`.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                optname,
+                (&raw const val).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    let rcv = apply_largest_sockbuf(UTUN_SOCKBUF_CANDIDATES, |sz| set_opt(libc::SO_RCVBUF, sz));
+    let snd = apply_largest_sockbuf(UTUN_SOCKBUF_CANDIDATES, |sz| set_opt(libc::SO_SNDBUF, sz));
+    debug!("macOS utun socket buffers tuned: SO_RCVBUF={rcv:?}, SO_SNDBUF={snd:?}");
+}
+
 /// Tracks all child `JoinHandle`s spawned by a TUN listener. On drop,
 /// aborts every tracked task — this guarantees the TUN device and all its
 /// resources are fully released even when the parent task is externally
@@ -610,6 +670,14 @@ impl TunListener {
                 if let Some(n) = &name_for_closure {
                     builder = builder.name(n);
                 }
+                // On macOS keep the 4-byte utun AF header visible to our pumps:
+                // inbound reads become a single `read()` (no `readv` iovec
+                // overhead) and outbound lwIP writes use `writev` with zero
+                // payload copy and zero heap allocation.
+                #[cfg(target_os = "macos")]
+                {
+                    builder = builder.packet_information(true);
+                }
                 // Pin the Wintun DLL we resolved above so tun-rs does not
                 // walk the process DLL search path. The clone keeps
                 // `make` callable a second time — moving the String out
@@ -617,7 +685,10 @@ impl TunListener {
                 // would not compile.
                 #[cfg(target_os = "windows")]
                 {
-                    builder = builder.wintun_file(wintun_file.clone()).wintun_log(true);
+                    builder = builder
+                        .wintun_file(wintun_file.clone())
+                        .ring_capacity(WINTUN_RING_CAPACITY)
+                        .wintun_log(true);
                 }
                 // tun-rs opens a same-named, non-orphaned adapter instead
                 // of creating one (an orphaned one it replaces), and
@@ -646,6 +717,14 @@ impl TunListener {
                     }
                     r => r?,
                 };
+                // macOS utun sockets default to small kernel buffers that
+                // tail-drop bursts under high throughput; enlarge them to the
+                // largest size XNU accepts.
+                #[cfg(target_os = "macos")]
+                {
+                    use std::os::fd::AsRawFd;
+                    tune_utun_socket_buffers(device.as_raw_fd());
+                }
                 // One read of the index serves both the address setup
                 // and the caller.
                 let if_index = device.if_index()?;
@@ -996,11 +1075,15 @@ impl TunListener {
                 }
             });
         }
-        // System stack: UDP skips lwIP too — the pumps parse and build it.
+        // System stack (Linux) and desktop lwIP stacks (Windows/macOS): UDP
+        // skips lwIP — the pumps parse and build it directly, avoiding lwIP
+        // core contention and extra copies for QUIC/DNS/WireGuard traffic.
         // What they leave to lwIP (fragments, IPv6 extension headers) is
         // still served from its socket, by a flow table of its own.
+        let use_direct_udp =
+            system.is_some() || cfg!(any(target_os = "windows", target_os = "macos"));
         let mut lwip_udp = None;
-        let (udp_io, direct_udp) = if system.is_some() {
+        let (udp_io, direct_udp) = if use_direct_udp {
             lwip_udp = Some(udp_socket);
             let (in_tx, in_rx) = tokio::sync::mpsc::channel(udp::DIRECT_QUEUE);
             let (reply_tx, reply_rx) = tokio::sync::mpsc::channel(udp::DIRECT_REPLY_QUEUE);
@@ -1270,6 +1353,7 @@ impl TunListener {
                                 dst_ip: Some(dst.ip()),
                                 dst_port: dst.port(),
                                 in_name: name.as_str().into(),
+                                dscp: Some(0),
                                 ..Default::default()
                             };
                             if let Some(ov) = route_override {
@@ -1649,6 +1733,7 @@ async fn handle_tcp_flow(
         dst_ip: Some(dst.ip()),
         dst_port: dst.port(),
         in_name: in_name.into(),
+        dscp: Some(0),
         ..Default::default()
     };
     // The named entry's `proxy`/`rule` override stamps before sniffing
@@ -1723,11 +1808,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for TunTcpConn<S> {
             }
             return Poll::Ready(Ok(()));
         }
-        let mut inner = this
+        let inner = this
             .inner
-            .lock()
+            .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Pin::new(&mut *inner).poll_read(cx, buf)
+        Pin::new(inner).poll_read(cx, buf)
     }
 }
 
@@ -1738,29 +1823,29 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TunTcpConn<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let mut inner = this
+        let inner = this
             .inner
-            .lock()
+            .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Pin::new(&mut *inner).poll_write(cx, buf)
+        Pin::new(inner).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut inner = this
+        let inner = this
             .inner
-            .lock()
+            .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Pin::new(&mut *inner).poll_flush(cx)
+        Pin::new(inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut inner = this
+        let inner = this
             .inner
-            .lock()
+            .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Pin::new(&mut *inner).poll_shutdown(cx)
+        Pin::new(inner).poll_shutdown(cx)
     }
 }
 
@@ -2294,5 +2379,39 @@ mod tests {
         assert_eq!(&buf, b"cd");
         assert_eq!(conn.read(&mut buf).await.unwrap(), 2);
         assert_eq!(&buf, b"ef");
+    }
+
+    #[test]
+    fn wintun_ring_capacity_is_valid_power_of_two() {
+        use super::WINTUN_RING_CAPACITY;
+        // Wintun requires a power of two within [128 KiB, 64 MiB].
+        assert!(WINTUN_RING_CAPACITY.is_power_of_two());
+        assert!(WINTUN_RING_CAPACITY >= 0x2_0000);
+        assert!(WINTUN_RING_CAPACITY <= 0x400_0000);
+        // Must exceed tun-rs's 2 MiB default to absorb bursts.
+        assert!(WINTUN_RING_CAPACITY > 0x20_0000);
+    }
+
+    #[test]
+    fn utun_sockbuf_fallback_picks_largest_accepted_size() {
+        use super::{apply_largest_sockbuf, UTUN_SOCKBUF_CANDIDATES};
+        // Candidates must be strictly descending.
+        assert!(UTUN_SOCKBUF_CANDIDATES.windows(2).all(|w| w[0] > w[1]));
+
+        // Simulate a host with kern.ipc.maxsockbuf capped at 1 MiB.
+        let chosen = apply_largest_sockbuf(UTUN_SOCKBUF_CANDIDATES, |sz| {
+            if sz <= 1024 * 1024 {
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::InvalidInput))
+            }
+        });
+        assert_eq!(chosen, Some(1024 * 1024));
+
+        // When every candidate fails, return None without erroring.
+        let none = apply_largest_sockbuf(UTUN_SOCKBUF_CANDIDATES, |_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+        assert_eq!(none, None);
     }
 }

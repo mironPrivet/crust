@@ -9,16 +9,50 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use meow_common::{MeowError, ProxyConn, ProxyPacketConn, Result};
+use meow_common::{MeowError, NodeHintSlot, ProxyConn, ProxyPacketConn, Result};
 use meow_transport::Stream;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 #[cfg(feature = "mux")]
-use super::header::encode_mux_request;
-use super::header::{encode_request, Cmd, VlessAddr};
+use super::header::encode_mux_request_with_hints;
+use super::header::{encode_request_with_hints, Cmd, VlessAddr};
+
+/// Decode any In-Band Node Overload Hint carried in VLESS response `Addons`
+/// and store it into `hint_slot`. Malformed or unknown addons are ignored
+/// (never fail the connection).
+fn record_response_addon_hint(addon: &[u8], hint_slot: Option<&NodeHintSlot>) {
+    if addon.is_empty() {
+        return;
+    }
+    let Some(slot) = hint_slot else {
+        return;
+    };
+    match xcommon::hints::decode_response_addons(addon) {
+        Ok(Some(hint)) => {
+            tracing::debug!(
+                composite_load = hint.composite_load,
+                bw_util = hint.bw_util,
+                cpu_util = hint.cpu_util,
+                mem_util = hint.mem_util,
+                conn_util = hint.conn_util,
+                overloaded = hint.is_overloaded(),
+                draining = hint.is_draining(),
+                ttl_secs = hint.ttl_secs,
+                seq = hint.seq,
+                "VLESS: received in-band node overload hint"
+            );
+            slot.record(hint);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::debug!("VLESS: ignoring unparseable response addon: {e}");
+        }
+    }
+}
 
 // ─── VlessConn ────────────────────────────────────────────────────────────────
 
@@ -48,6 +82,9 @@ pub struct VlessConn {
     /// after the next flush.  A read-first protocol must flush the request
     /// before waiting for the server response.
     pub(crate) header_needs_flush: bool,
+    /// Optional per-node hint cache slot to record server overload hints
+    /// piggybacked in VLESS response `Addons` (TASK-1.5c).
+    pub(crate) hint_slot: Option<Arc<NodeHintSlot>>,
 }
 
 impl VlessConn {
@@ -55,16 +92,32 @@ impl VlessConn {
     /// 1. Write the request header.
     /// 2. Return immediately — response header is read lazily on first read.
     pub async fn new(
-        mut stream: Box<dyn Stream>,
+        stream: Box<dyn Stream>,
         uuid_bytes: &[u8; 16],
         flow: Option<&str>,
         cmd: Cmd,
         dst_port: u16,
         addr: &VlessAddr,
     ) -> Result<Self> {
+        Self::new_with_hints(stream, uuid_bytes, flow, 0, None, cmd, dst_port, addr).await
+    }
+
+    /// Like [`Self::new`], with optional In-Band Hints capability advertisement
+    /// (`hint_cap`) and per-node hint cache slot (`hint_slot`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_hints(
+        mut stream: Box<dyn Stream>,
+        uuid_bytes: &[u8; 16],
+        flow: Option<&str>,
+        hint_cap: u8,
+        hint_slot: Option<Arc<NodeHintSlot>>,
+        cmd: Cmd,
+        dst_port: u16,
+        addr: &VlessAddr,
+    ) -> Result<Self> {
         // Write the VLESS request header.
         let mut buf = BytesMut::new();
-        encode_request(&mut buf, uuid_bytes, flow, cmd, dst_port, addr);
+        encode_request_with_hints(&mut buf, uuid_bytes, flow, hint_cap, cmd, dst_port, addr);
         tracing::debug!("VLESS: writing {} byte request header", buf.len());
         stream.write_all(&buf).await.map_err(MeowError::Io)?;
         stream.flush().await.map_err(MeowError::Io)?;
@@ -78,6 +131,7 @@ impl VlessConn {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            hint_slot,
         })
     }
 
@@ -93,8 +147,25 @@ impl VlessConn {
         dst_port: u16,
         addr: &VlessAddr,
     ) -> Result<Self> {
+        Self::new_deferred_with_hints(stream, uuid_bytes, flow, 0, None, cmd, dst_port, addr).await
+    }
+
+    /// Deferred variant with optional In-Band Hints capability advertisement
+    /// and per-node hint cache slot.
+    #[cfg(feature = "vless-vision")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_deferred_with_hints(
+        stream: Box<dyn Stream>,
+        uuid_bytes: &[u8; 16],
+        flow: Option<&str>,
+        hint_cap: u8,
+        hint_slot: Option<Arc<NodeHintSlot>>,
+        cmd: Cmd,
+        dst_port: u16,
+        addr: &VlessAddr,
+    ) -> Result<Self> {
         let mut buf = BytesMut::new();
-        encode_request(&mut buf, uuid_bytes, flow, cmd, dst_port, addr);
+        encode_request_with_hints(&mut buf, uuid_bytes, flow, hint_cap, cmd, dst_port, addr);
         Ok(Self {
             inner: stream,
             response_pending: true,
@@ -103,6 +174,7 @@ impl VlessConn {
             response_addon: Vec::new(),
             header_pending: Some(buf.freeze()),
             header_needs_flush: false,
+            hint_slot,
         })
     }
 
@@ -116,12 +188,24 @@ impl VlessConn {
     /// (`VlessAdapter::with_mux` with `protocol: muxcool`).
     #[cfg(feature = "mux")]
     pub async fn new_mux(
-        mut stream: Box<dyn Stream>,
+        stream: Box<dyn Stream>,
         uuid_bytes: &[u8; 16],
         flow: Option<&str>,
     ) -> Result<Self> {
+        Self::new_mux_with_hints(stream, uuid_bytes, flow, 0, None).await
+    }
+
+    /// Mux.Cool session connection with optional In-Band Hints support.
+    #[cfg(feature = "mux")]
+    pub async fn new_mux_with_hints(
+        mut stream: Box<dyn Stream>,
+        uuid_bytes: &[u8; 16],
+        flow: Option<&str>,
+        hint_cap: u8,
+        hint_slot: Option<Arc<NodeHintSlot>>,
+    ) -> Result<Self> {
         let mut buf = BytesMut::new();
-        encode_mux_request(&mut buf, uuid_bytes, flow);
+        encode_mux_request_with_hints(&mut buf, uuid_bytes, flow, hint_cap);
         stream.write_all(&buf).await.map_err(MeowError::Io)?;
         stream.flush().await.map_err(MeowError::Io)?;
         Ok(Self {
@@ -132,6 +216,7 @@ impl VlessConn {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            hint_slot,
         })
     }
 
@@ -139,13 +224,26 @@ impl VlessConn {
     /// header rides inside the first Vision record together with the first
     /// Mux.Cool frame (xray expects the request inside the first record).
     #[cfg(all(feature = "mux", feature = "vless-vision"))]
+    #[allow(dead_code)]
     pub async fn new_mux_deferred(
         stream: Box<dyn Stream>,
         uuid_bytes: &[u8; 16],
         flow: Option<&str>,
     ) -> Result<Self> {
+        Self::new_mux_deferred_with_hints(stream, uuid_bytes, flow, 0, None).await
+    }
+
+    /// Deferred Mux.Cool session connection for Vision with optional In-Band Hints support.
+    #[cfg(all(feature = "mux", feature = "vless-vision"))]
+    pub async fn new_mux_deferred_with_hints(
+        stream: Box<dyn Stream>,
+        uuid_bytes: &[u8; 16],
+        flow: Option<&str>,
+        hint_cap: u8,
+        hint_slot: Option<Arc<NodeHintSlot>>,
+    ) -> Result<Self> {
         let mut buf = BytesMut::new();
-        encode_mux_request(&mut buf, uuid_bytes, flow);
+        encode_mux_request_with_hints(&mut buf, uuid_bytes, flow, hint_cap);
         Ok(Self {
             inner: stream,
             response_pending: true,
@@ -154,6 +252,7 @@ impl VlessConn {
             response_addon: Vec::new(),
             header_pending: Some(buf.freeze()),
             header_needs_flush: false,
+            hint_slot,
         })
     }
 
@@ -296,6 +395,7 @@ impl AsyncRead for VlessConn {
                     }
                 }
             }
+            record_response_addon_hint(&this.response_addon, this.hint_slot.as_deref());
             this.response_pending = false;
             this.response_addon = Vec::new();
             tracing::debug!("VLESS: response header consumed lazily");
@@ -385,10 +485,15 @@ struct VlessUdpReader {
     /// src_matches` consumers rely on it; same convention as the VMess
     /// and mux packet conns).
     bound: std::net::SocketAddr,
+    hint_slot: Option<Arc<NodeHintSlot>>,
 }
 
 impl VlessUdpReader {
-    fn new(stream: tokio::io::ReadHalf<Box<dyn Stream>>, bound: std::net::SocketAddr) -> Self {
+    fn new(
+        stream: tokio::io::ReadHalf<Box<dyn Stream>>,
+        bound: std::net::SocketAddr,
+        hint_slot: Option<Arc<NodeHintSlot>>,
+    ) -> Self {
         Self {
             stream,
             hdr: [0; 2],
@@ -399,6 +504,7 @@ impl VlessUdpReader {
             payload: Vec::new(),
             payload_pos: 0,
             bound,
+            hint_slot,
         }
     }
 
@@ -468,6 +574,7 @@ impl VlessUdpReader {
                     }
                     self.payload_pos += n;
                 }
+                record_response_addon_hint(&self.payload, self.hint_slot.as_deref());
                 self.payload.clear();
                 self.payload_pos = 0;
             }
@@ -529,15 +636,28 @@ impl VlessUdpReader {
 
 impl VlessPacketConn {
     /// Create a UDP-over-TCP VLESS connection.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn new(
+        stream: Box<dyn Stream>,
+        uuid_bytes: &[u8; 16],
+        dst_port: u16,
+        addr: &VlessAddr,
+    ) -> Result<Self> {
+        Self::new_with_hints(stream, uuid_bytes, 0, None, dst_port, addr).await
+    }
+
+    /// Create a UDP-over-TCP VLESS connection with optional In-Band Hints support.
+    pub async fn new_with_hints(
         mut stream: Box<dyn Stream>,
         uuid_bytes: &[u8; 16],
+        hint_cap: u8,
+        hint_slot: Option<Arc<NodeHintSlot>>,
         dst_port: u16,
         addr: &VlessAddr,
     ) -> Result<Self> {
         // Write request header with Cmd::Udp.
         let mut buf = BytesMut::new();
-        encode_request(&mut buf, uuid_bytes, None, Cmd::Udp, dst_port, addr);
+        encode_request_with_hints(&mut buf, uuid_bytes, None, hint_cap, Cmd::Udp, dst_port, addr);
         stream.write_all(&buf).await.map_err(MeowError::Io)?;
         stream.flush().await.map_err(MeowError::Io)?;
 
@@ -559,7 +679,7 @@ impl VlessPacketConn {
         };
         let (reader, writer) = tokio::io::split(stream);
         Ok(Self {
-            reader: tokio::sync::Mutex::new(VlessUdpReader::new(reader, bound)),
+            reader: tokio::sync::Mutex::new(VlessUdpReader::new(reader, bound, hint_slot)),
             writer: tokio::sync::Mutex::new(writer),
             poisoned: std::sync::atomic::AtomicBool::new(false),
         })
@@ -1413,5 +1533,141 @@ mod tests {
             "read on a write-poisoned conn must fail fast, got {err:?}"
         );
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_with_hints_advertises_cap_and_records_server_hint() {
+        let (client, mut server) = duplex(1024);
+        let hint = xcommon::hints::NodeHint::from_metrics(
+            Some(0.92),
+            0.88,
+            0.40,
+            0.25,
+            false,
+            15,
+            7,
+        );
+        let slot = Arc::new(NodeHintSlot::new());
+
+        let server_task = tokio::spawn(async move {
+            // version(1) + uuid(16) + addon_len(1) + addon(2: [0x70, 0x01]) + cmd(1) + port(2) + atype(1) + ipv4(4) = 28
+            let mut req = vec![0u8; 28];
+            server.read_exact(&mut req).await.unwrap();
+            assert_eq!(req[17], 2);
+            let addons = xcommon::hints::decode_request_addons(&req[18..20]).unwrap();
+            assert_eq!(addons.hint_cap, xcommon::hints::CAP_V1);
+
+            let wire = xcommon::hints::encode_response_addons(&hint);
+            let mut resp = vec![0x00, wire.len() as u8];
+            resp.extend_from_slice(&wire);
+            resp.extend_from_slice(b"hello");
+            server.write_all(&resp).await.unwrap();
+        });
+
+        let mut conn = VlessConn::new_with_hints(
+            Box::new(client),
+            &TEST_UUID,
+            None,
+            xcommon::hints::CAP_V1,
+            Some(Arc::clone(&slot)),
+            Cmd::Tcp,
+            443,
+            &VlessAddr::Ipv4([1, 2, 3, 4]),
+        )
+        .await
+        .unwrap();
+
+        let mut payload = [0u8; 5];
+        conn.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"hello");
+
+        let cached = slot.get().expect("hint must be cached");
+        assert_eq!(cached.hint, hint);
+        assert!(slot.is_overloaded_or_draining());
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_with_hints_tolerates_stock_empty_and_malformed_addons() {
+        for resp_addon in [vec![], vec![0x0b, 0xff, 0xff]] {
+            let (client, mut server) = duplex(1024);
+            let slot = Arc::new(NodeHintSlot::new());
+            let addon_clone = resp_addon.clone();
+            let server_task = tokio::spawn(async move {
+                let mut req = vec![0u8; 28];
+                server.read_exact(&mut req).await.unwrap();
+                let mut resp = vec![0x00, addon_clone.len() as u8];
+                resp.extend_from_slice(&addon_clone);
+                resp.extend_from_slice(b"ok");
+                server.write_all(&resp).await.unwrap();
+            });
+
+            let mut conn = VlessConn::new_with_hints(
+                Box::new(client),
+                &TEST_UUID,
+                None,
+                xcommon::hints::CAP_V1,
+                Some(Arc::clone(&slot)),
+                Cmd::Tcp,
+                80,
+                &VlessAddr::Ipv4([1, 2, 3, 4]),
+            )
+            .await
+            .unwrap();
+
+            let mut payload = [0u8; 2];
+            conn.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"ok");
+            assert!(slot.get().is_none());
+            server_task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_with_hints_advertises_cap_and_records_server_hint() {
+        let (client, mut server) = duplex(1024);
+        let hint = xcommon::hints::NodeHint::from_metrics(
+            Some(0.20),
+            0.95,
+            0.30,
+            0.10,
+            false,
+            15,
+            3,
+        );
+        let slot = Arc::new(NodeHintSlot::new());
+
+        let server_task = tokio::spawn(async move {
+            let mut req = vec![0u8; 28];
+            server.read_exact(&mut req).await.unwrap();
+            assert_eq!(req[17], 2);
+            let addons = xcommon::hints::decode_request_addons(&req[18..20]).unwrap();
+            assert_eq!(addons.hint_cap, xcommon::hints::CAP_V1);
+
+            let wire = xcommon::hints::encode_response_addons(&hint);
+            let mut resp = vec![0x00, wire.len() as u8];
+            resp.extend_from_slice(&wire);
+            resp.extend_from_slice(&4u16.to_be_bytes());
+            resp.extend_from_slice(b"pong");
+            server.write_all(&resp).await.unwrap();
+        });
+
+        let conn = VlessPacketConn::new_with_hints(
+            Box::new(client),
+            &TEST_UUID,
+            xcommon::hints::CAP_V1,
+            Some(Arc::clone(&slot)),
+            53,
+            &VlessAddr::Ipv4([8, 8, 8, 8]),
+        )
+        .await
+        .unwrap();
+
+        let mut buf = [0u8; 64];
+        let (n, _) = conn.read_packet(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"pong");
+        let cached = slot.get().expect("UDP hint must be cached");
+        assert_eq!(cached.hint, hint);
+        server_task.await.unwrap();
     }
 }

@@ -23,7 +23,8 @@ pub mod in_port;
 pub mod in_type;
 pub mod in_user;
 pub mod ip_asn;
-pub mod ip_set;
+/// The interval sets live in the crate shared with xrust.
+pub use xcommon::ip_set;
 pub mod ip_suffix;
 pub mod ipcidr;
 pub mod logic;

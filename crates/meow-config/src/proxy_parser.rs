@@ -607,6 +607,24 @@ pub(crate) fn parse_static_proxy(
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
+    parse_static_proxy_with_hints(
+        config,
+        ipv6,
+        resolver,
+        global_client_fingerprint,
+        dns_cell,
+        false,
+    )
+}
+
+pub(crate) fn parse_static_proxy_with_hints(
+    config: &HashMap<String, serde_json::Value>,
+    ipv6: bool,
+    resolver: Option<&meow_dns::ResolverSlot>,
+    global_client_fingerprint: Option<&str>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    hints_enabled: bool,
+) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     match (config.get("type").and_then(|v| v.as_str()), resolver) {
         (Some("direct"), Some(slot)) => {
             let name = config
@@ -622,12 +640,13 @@ pub(crate) fn parse_static_proxy(
         _ => {
             let dialer: std::sync::Arc<dyn meow_proxy::dialer::TcpDialer> =
                 std::sync::Arc::new(meow_proxy::dialer::DirectDialer);
-            parse_proxy_with_dialer_and_fp_typed(
+            parse_proxy_with_dialer_and_fp_with_hints_typed(
                 config,
                 &dialer,
                 ipv6,
                 global_client_fingerprint,
                 dns_cell,
+                hints_enabled,
             )
         }
     }
@@ -884,6 +903,26 @@ pub(crate) fn parse_proxy_provider_node_with_fp_typed(
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
+    parse_proxy_provider_node_with_fp_and_hints_typed(
+        config,
+        ipv6,
+        allow_external_plugin,
+        dialer,
+        global_client_fingerprint,
+        dns_cell,
+        false,
+    )
+}
+
+pub(crate) fn parse_proxy_provider_node_with_fp_and_hints_typed(
+    config: &HashMap<String, serde_json::Value>,
+    ipv6: bool,
+    allow_external_plugin: bool,
+    dialer: &std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>,
+    global_client_fingerprint: Option<&str>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    hints_enabled: bool,
+) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     if !allow_external_plugin && node_selects_external_plugin(config) {
         let name = config.get("name").and_then(|v| v.as_str()).unwrap_or("?");
         let plugin = config.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
@@ -895,7 +934,14 @@ pub(crate) fn parse_proxy_provider_node_with_fp_typed(
         )));
     }
     let _ = allow_external_plugin;
-    parse_proxy_with_dialer_and_fp_typed(config, dialer, ipv6, global_client_fingerprint, dns_cell)
+    parse_proxy_with_dialer_and_fp_with_hints_typed(
+        config,
+        dialer,
+        ipv6,
+        global_client_fingerprint,
+        dns_cell,
+        hints_enabled,
+    )
 }
 
 /// String-error form of the typed provider-node parser, kept for callers
@@ -941,6 +987,24 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
     ipv6: bool,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
+) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
+    parse_proxy_with_dialer_and_fp_with_hints_typed(
+        config,
+        dialer,
+        ipv6,
+        global_client_fingerprint,
+        dns_cell,
+        false,
+    )
+}
+
+pub(crate) fn parse_proxy_with_dialer_and_fp_with_hints_typed(
+    config: &HashMap<String, serde_json::Value>,
+    dialer: &std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>,
+    ipv6: bool,
+    global_client_fingerprint: Option<&str>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    hints_enabled: bool,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     let name = config
         .get("name")
@@ -1069,7 +1133,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
                 plugin
             };
 
-            let ss_dialer: Arc<dyn meow_proxy::dialer::TcpDialer> =
+            let mut ss_dialer: Arc<dyn meow_proxy::dialer::TcpDialer> =
                 if let Some(frag_cfg) = parse_fragment_opts(config)? {
                     Arc::new(meow_proxy::dialer::FragmentDialer::new(
                         Arc::clone(dialer),
@@ -1078,6 +1142,12 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
                 } else {
                     Arc::clone(dialer)
                 };
+            if let Some(tcp_masks) = parse_finalmask_tcp_opts(config)? {
+                ss_dialer = Arc::new(meow_proxy::dialer::FinalmaskDialer::new(
+                    ss_dialer,
+                    tcp_masks,
+                ));
+            }
 
             #[cfg_attr(not(feature = "mux"), allow(unused_mut))]
             let mut adapter = ShadowsocksAdapter::new(
@@ -1116,7 +1186,8 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         }
         #[cfg(feature = "vless")]
         "vless" => {
-            let adapter = parse_vless(name, config, dialer, global_client_fingerprint)?;
+            let adapter =
+                parse_vless(name, config, dialer, global_client_fingerprint, hints_enabled)?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter))
                     .with_node_dialer_opts(node_opts)
@@ -1178,7 +1249,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             // kill legal group fronts at parse time. A UDP-less front
             // fails `dial_udp_conn` at runtime, closed like any other
             // endpoint bind error.
-            let adapter = parse_hysteria2(name, config, dialer)?;
+            let adapter = parse_hysteria2(name, config, dialer, global_client_fingerprint)?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter))
                     .with_node_dialer_opts(node_opts)
@@ -2341,6 +2412,7 @@ fn parse_hysteria2(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
     dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
+    global_client_fingerprint: Option<&str>,
 ) -> std::result::Result<meow_proxy::Hy2Adapter, String> {
     use meow_proxy::{Hy2HopInterval, Hy2Options};
 
@@ -2369,10 +2441,20 @@ fn parse_hysteria2(
     let up_bps = parse_hy2_bandwidth_field(name, "up", config.get("up"))?;
     let down_bps = parse_hy2_bandwidth_field(name, "down", config.get("down"))?;
 
-    let obfs = parse_hy2_obfs(name, config)?;
-    let obfs_password = optional_nonempty_str(config, "obfs-password");
+    let mut obfs = parse_hy2_obfs(name, config)?;
+    let mut obfs_password = optional_nonempty_str(config, "obfs-password");
     if obfs.is_some() && obfs_password.is_none() {
         return Err(format!("hysteria2[{name}]: missing obfs-password"));
+    }
+    let finalmask_udp = parse_finalmask_udp_opts(config)
+        .map_err(|e| format!("hysteria2[{name}]: {e}"))?;
+    if obfs.is_none() {
+        if let Some((fm_obfs, fm_pw)) = parse_finalmask_udp_salamander(config)
+            .map_err(|e| format!("hysteria2[{name}]: {e}"))?
+        {
+            obfs = Some(fm_obfs);
+            obfs_password = Some(fm_pw);
+        }
     }
 
     let mut hop_interval = parse_hy2_hop_interval(name, config.get("hop-interval"))?;
@@ -2414,6 +2496,8 @@ fn parse_hysteria2(
         max_conn: window("max-connection-receive-window")?,
     };
     let quic_connections = parse_hy2_quic_connections(name, config.get("quic-connections"))?;
+    let client_fingerprint =
+        resolve_node_client_fingerprint(config, name, global_client_fingerprint, false)?;
 
     meow_proxy::Hy2Adapter::new(
         Hy2Options {
@@ -2435,6 +2519,8 @@ fn parse_hysteria2(
             fast_open,
             windows,
             quic_connections,
+            finalmask_udp,
+            client_fingerprint,
         },
         Some(Arc::clone(dialer)),
     )
@@ -3302,6 +3388,7 @@ fn parse_vless(
     config: &HashMap<String, serde_json::Value>,
     dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
     global_client_fingerprint: Option<&str>,
+    hints_enabled: bool,
 ) -> std::result::Result<VlessAdapter, StaticProxyError> {
     let server = config
         .get("server")
@@ -3502,6 +3589,11 @@ fn parse_vless(
             .map_err(|e| format!("vless: fragment layer error: {e}"))?;
         chain.push(Box::new(frag_layer));
     }
+    if let Some(tcp_masks) = parse_finalmask_tcp_opts(config)? {
+        chain.push(Box::new(meow_transport::finalmask::FinalmaskLayer::new(
+            tcp_masks,
+        )));
+    }
 
     let alpn_wants_h3 = alpn.iter().any(|a| a.eq_ignore_ascii_case("h3"));
 
@@ -3515,7 +3607,7 @@ fn parse_vless(
         let mut tls_cfg = TlsConfig::new(sni);
         tls_cfg.skip_cert_verify = skip_cert_verify;
         tls_cfg.alpn = default_transport_alpn(network, alpn);
-        tls_cfg.fingerprint = client_fingerprint;
+        tls_cfg.fingerprint = client_fingerprint.clone();
         tls_cfg.reality = reality;
 
         // ── ECH opts ────────────────────────────────────────────────────
@@ -3723,7 +3815,12 @@ fn parse_vless(
                     skip_cert_verify,
                     xhttp_cfg,
                     Arc::clone(dialer),
-                );
+                )
+                .with_client_fingerprint(client_fingerprint.as_deref());
+                let finalmask_udp = parse_finalmask_udp_opts(config)?;
+                if !finalmask_udp.is_empty() {
+                    ep = ep.with_finalmask_udp(finalmask_udp);
+                }
                 if let Some(dl) = download_opener {
                     ep = ep.with_download_opener(dl);
                 }
@@ -3762,7 +3859,8 @@ fn parse_vless(
         udp,
         chain,
         Arc::clone(dialer),
-    );
+    )
+    .with_hints_enabled(hints_enabled);
     #[cfg(feature = "vless-encryption")]
     adapter.set_encryption(vless_encryption);
     #[cfg(feature = "hysteria2")]
@@ -4703,7 +4801,7 @@ fn parse_vless_xhttp_download_opener(
 
     #[cfg(feature = "hysteria2")]
     if dl_xhttp_cfg.h3 && dl_tls && dl_reality.is_none() {
-        let ep = meow_proxy::XhttpH3Endpoint::new(
+        let mut ep = meow_proxy::XhttpH3Endpoint::new(
             dl_server.to_string(),
             dl_port,
             dl_servername.to_string(),
@@ -4711,6 +4809,10 @@ fn parse_vless_xhttp_download_opener(
             dl_xhttp_cfg,
             Arc::clone(dialer),
         );
+        let finalmask_udp = parse_finalmask_udp_opts(&dl_map)?;
+        if !finalmask_udp.is_empty() {
+            ep = ep.with_finalmask_udp(finalmask_udp);
+        }
         return Ok(Some(Arc::new(ep)));
     }
 
@@ -4719,6 +4821,11 @@ fn parse_vless_xhttp_download_opener(
         let frag_layer = meow_transport::fragment::FragmentLayer::new(frag_cfg)
             .map_err(|e| format!("vless: download-settings fragment error: {e}"))?;
         prefix_chain.push(Box::new(frag_layer));
+    }
+    if let Some(tcp_masks) = parse_finalmask_tcp_opts(&dl_map)? {
+        prefix_chain.push(Box::new(meow_transport::finalmask::FinalmaskLayer::new(
+            tcp_masks,
+        )));
     }
     if dl_tls {
         use meow_transport::tls::{TlsConfig, TlsLayer};
@@ -4982,6 +5089,98 @@ fn parse_fragment_opts(
                 return parse_fragment_mapping(mask.get("settings").unwrap_or(mask));
             }
         }
+    }
+    Ok(None)
+}
+
+/// Parse Xray-style `finalmask.tcp` entries other than `fragment` (`noise`,
+/// `header-custom`, `header/http`, `header/dns`, `filter`, `sudoku`, `realm`,
+/// `xmc`).
+fn parse_finalmask_tcp_opts(
+    config: &HashMap<String, serde_json::Value>,
+) -> std::result::Result<Option<meow_transport::finalmask::TcpMasks>, String> {
+    let Some(fm) = config.get("finalmask") else {
+        return Ok(None);
+    };
+    let Some(tcp) = fm.get("tcp") else {
+        return Ok(None);
+    };
+    let Some(list) = tcp.as_array() else {
+        return Err("finalmask.tcp must be a list".into());
+    };
+    let masks = meow_transport::finalmask::compile_tcp(list)?;
+    if masks.masks().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(masks))
+    }
+}
+
+/// Parse Xray-style `finalmask.udp` per-datagram layers (`noise`,
+/// `header-custom`, `header-*`, `mkcp-*`, `filter`, `sudoku`, `xdns`, `xicmp`,
+/// `realm`, `xmc`). `salamander` and `udphop` are skipped here.
+#[cfg(any(feature = "hysteria2", test))]
+fn parse_finalmask_udp_opts(
+    config: &HashMap<String, serde_json::Value>,
+) -> std::result::Result<meow_transport::finalmask::UdpLayers, String> {
+    let Some(fm) = config.get("finalmask") else {
+        return Ok(meow_transport::finalmask::UdpLayers::default());
+    };
+    let Some(udp) = fm.get("udp") else {
+        return Ok(meow_transport::finalmask::UdpLayers::default());
+    };
+    let Some(list) = udp.as_array() else {
+        return Err("finalmask.udp must be a list".into());
+    };
+    meow_transport::finalmask::compile_udp(list, true)
+}
+
+/// Extract an Xray-style `salamander` (with optional Gecko `packetSize`) entry
+/// from `finalmask.udp` when mihomo's top-level `obfs:` is not set.
+#[cfg(feature = "hysteria2")]
+fn parse_finalmask_udp_salamander(
+    config: &HashMap<String, serde_json::Value>,
+) -> std::result::Result<Option<(meow_proxy::Hy2Obfs, String)>, String> {
+    let Some(list) = config
+        .get("finalmask")
+        .and_then(|fm| fm.get("udp"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(None);
+    };
+    for entry in list {
+        if entry.get("type").and_then(serde_json::Value::as_str) != Some("salamander") {
+            continue;
+        }
+        let settings = entry.get("settings").unwrap_or(entry);
+        let password = settings
+            .get("password")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or("finalmask.udp salamander requires non-empty settings.password")?
+            .to_string();
+        let obfs = if let Some(ps) = settings
+            .get("packetSize")
+            .or_else(|| settings.get("packet-size"))
+            .filter(|v| !v.is_null())
+        {
+            let (lo, hi) = parse_xhttp_range(ps, "finalmask.udp salamander.packetSize")?;
+            let lo = u16::try_from(lo)
+                .map_err(|_| "finalmask.udp salamander.packetSize out of u16 range")?;
+            let hi = u16::try_from(hi)
+                .map_err(|_| "finalmask.udp salamander.packetSize out of u16 range")?;
+            if hi > 0 {
+                meow_proxy::Hy2Obfs::Gecko {
+                    min_packet_size: lo,
+                    max_packet_size: hi,
+                }
+            } else {
+                meow_proxy::Hy2Obfs::Salamander
+            }
+        } else {
+            meow_proxy::Hy2Obfs::Salamander
+        };
+        return Ok(Some((obfs, password)));
     }
     Ok(None)
 }
@@ -9652,5 +9851,177 @@ xhttp-opts:
         );
         let proxy = parse_proxy(&node).expect("VLESS XHTTP H3 + download-settings parses");
         assert_eq!(proxy.name(), "vless-xhttp-h3");
+    }
+
+    #[cfg(feature = "vless")]
+    #[test]
+    fn parse_vless_finalmask_tcp_all_types_and_rejects_unknown() {
+        let node = proxy_config(
+            r#"name: vless-fm-tcp
+type: vless
+server: 198.51.100.1
+port: 443
+uuid: 11111111-1111-1111-1111-111111111111
+tls: false
+finalmask:
+  tcp:
+    - type: fragment
+      settings:
+        packets: "1-2"
+        length: "20-40"
+        delay: "1-2"
+    - type: noise
+      settings:
+        noise:
+          - type: str
+            packet: "HELLO"
+            delay: "1-2"
+    - type: header-custom
+      settings:
+        clients:
+          - - type: str
+              packet: "CLI"
+        servers:
+          - - type: str
+              packet: "SRV"
+    - type: header/http
+      settings:
+        host: "cdn.example"
+        path: "/api"
+    - type: header/dns
+      settings:
+        domain: "example.com"
+    - type: filter
+      settings:
+        allowedSourceIPs: ["127.0.0.1"]
+    - type: sudoku
+      settings:
+        password: "pw"
+    - type: realm
+      settings:
+        url: "realm://t@r.example/i"
+        stunServers: ["s.example:3478"]
+    - type: xmc
+      settings:
+        password: "pw"
+        profiles:
+          - username: "Steve"
+            uuid: "550e8400-e29b-41d4-a716-446655440000"
+            texturesValue: "dg=="
+            texturesSignature: "cw=="
+"#,
+        );
+        let proxy = parse_proxy(&node).expect("VLESS with all finalmask.tcp masks parses");
+        assert_eq!(proxy.name(), "vless-fm-tcp");
+
+        let bad = proxy_config(
+            r#"name: vless-fm-bad
+type: vless
+server: 198.51.100.1
+port: 443
+uuid: 11111111-1111-1111-1111-111111111111
+finalmask:
+  tcp:
+    - type: unknown-mask
+"#,
+        );
+        assert!(parse_proxy(&bad).is_err());
+    }
+
+    #[cfg(feature = "hysteria2")]
+    #[test]
+    fn parse_hysteria2_finalmask_udp_all_types_and_rejects_unknown() {
+        let node = proxy_config(
+            r#"name: hy2-fm-udp
+type: hysteria2
+server: 198.51.100.1
+port: 443
+password: secret
+skip-cert-verify: true
+finalmask:
+  udp:
+    - type: salamander
+      settings:
+        password: "obfs-password"
+        packetSize: "512-1200"
+    - type: noise
+      settings:
+        noise:
+          - type: str
+            packet: "N"
+    - type: header-custom
+      settings:
+        client:
+          - type: str
+            packet: "C"
+        server:
+          - type: str
+            packet: "S"
+    - type: header-srtp
+      settings: {}
+    - type: mkcp-aes128gcm
+      settings:
+        password: "pw"
+    - type: filter
+      settings:
+        allowedSourceIPs: ["127.0.0.1"]
+    - type: sudoku
+      settings:
+        password: "pw"
+    - type: xdns
+      settings:
+        domains:
+          - names: ["t.example.com"]
+    - type: xicmp
+      settings: {}
+    - type: realm
+      settings:
+        url: "realm://t@r.example/i"
+        stunServers: ["s.example:3478"]
+    - type: xmc
+      settings:
+        password: "pw"
+        profiles:
+          - username: "Steve"
+            uuid: "550e8400-e29b-41d4-a716-446655440000"
+            texturesValue: "dg=="
+            texturesSignature: "cw=="
+"#,
+        );
+        let proxy = parse_proxy(&node).expect("Hysteria2 with all finalmask.udp masks parses");
+        assert_eq!(proxy.name(), "hy2-fm-udp");
+
+        let bad = proxy_config(
+            r#"name: hy2-fm-bad
+type: hysteria2
+server: 198.51.100.1
+port: 443
+password: secret
+finalmask:
+  udp:
+    - type: unknown-udp-mask
+"#,
+        );
+        assert!(parse_proxy(&bad).is_err());
+    }
+
+    #[cfg(feature = "vless")]
+    #[test]
+    fn parse_vless_honors_hints_enabled_flag() {
+        let cfg = proxy_config(
+            r#"name: vless-hints
+type: vless
+server: 127.0.0.1
+port: 443
+uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+tls: false
+"#,
+        );
+        let dialer: Arc<dyn meow_proxy::dialer::TcpDialer> =
+            Arc::new(meow_proxy::dialer::DirectDialer);
+        let off = parse_vless("vless-hints", &cfg, &dialer, None, false).unwrap();
+        assert!(!off.hints_enabled());
+        let on = parse_vless("vless-hints", &cfg, &dialer, None, true).unwrap();
+        assert!(on.hints_enabled());
     }
 }

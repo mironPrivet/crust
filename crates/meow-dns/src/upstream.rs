@@ -40,6 +40,12 @@ pub enum NameServerUrl {
         code: ResponseCode,
         label: String,
     },
+    /// OS system DNS resolvers (`system`).
+    System,
+    /// Per-interface DHCP DNS resolvers (`dhcp://<iface>`, `dhcp://system`, `dhcp://auto`).
+    Dhcp {
+        iface: String,
+    },
 }
 
 /// How a `https://` nameserver uses HTTP/3.
@@ -119,6 +125,8 @@ impl fmt::Display for NameServerUrl {
             }
             NameServerUrl::Quic { addr, port, sni } => write!(f, "quic://{addr}:{port}#{sni}"),
             NameServerUrl::RCode { label, .. } => write!(f, "rcode://{label}"),
+            NameServerUrl::System => write!(f, "system"),
+            NameServerUrl::Dhcp { iface } => write!(f, "dhcp://{iface}"),
         }
     }
 }
@@ -488,7 +496,9 @@ impl NameServerUrl {
             | NameServerUrl::Tls { addr, .. }
             | NameServerUrl::Https { addr, .. }
             | NameServerUrl::Quic { addr, .. } => addr,
-            NameServerUrl::RCode { .. } => return None,
+            NameServerUrl::RCode { .. }
+            | NameServerUrl::System
+            | NameServerUrl::Dhcp { .. } => return None,
         };
         match addr {
             HostOrIp::Host(h) => Some(h.as_str()),
@@ -500,7 +510,11 @@ impl NameServerUrl {
     pub fn is_plain(&self) -> bool {
         matches!(
             self,
-            NameServerUrl::Udp { .. } | NameServerUrl::Tcp { .. } | NameServerUrl::RCode { .. }
+            NameServerUrl::Udp { .. }
+                | NameServerUrl::Tcp { .. }
+                | NameServerUrl::RCode { .. }
+                | NameServerUrl::System
+                | NameServerUrl::Dhcp { .. }
         )
     }
 
@@ -547,6 +561,12 @@ impl NameServerUrl {
         }
         if let Some(rest) = s_no_frag.strip_prefix("rcode://") {
             return parse_rcode(rest);
+        }
+        if let Some(rest) = s_no_frag.strip_prefix("dhcp://") {
+            return parse_dhcp(rest);
+        }
+        if s_no_frag.eq_ignore_ascii_case("system") || s_no_frag.eq_ignore_ascii_case("system://") {
+            return Ok(NameServerUrl::System);
         }
         // Any other explicit scheme → unsupported
         if let Some(colon) = s_no_frag.find("://") {
@@ -678,6 +698,23 @@ fn parse_rcode(s: &str) -> Result<NameServerUrl, NameServerParseError> {
     Ok(NameServerUrl::RCode {
         code,
         label: label.to_string(),
+    })
+}
+
+fn parse_dhcp(rest: &str) -> Result<NameServerUrl, NameServerParseError> {
+    let iface = rest.trim();
+    if iface.is_empty()
+        || iface.contains('/')
+        || iface.contains(' ')
+        || iface.contains('?')
+        || iface.contains('&')
+        || iface.contains('#')
+        || iface.chars().any(char::is_control)
+    {
+        return Err(NameServerParseError::InvalidHost(rest.to_string()));
+    }
+    Ok(NameServerUrl::Dhcp {
+        iface: iface.to_string(),
     })
 }
 
@@ -2001,6 +2038,69 @@ mod proxy_encoding_tests {
                 ))
                 .is_err(),
                 "accepted malformed proxy value {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_system_upstream() {
+        for input in ["system", "SYSTEM", " system ", "system://"] {
+            let url = NameServerUrl::parse(input).unwrap();
+            assert_eq!(url, NameServerUrl::System, "input: {input}");
+            assert_eq!(url.to_string(), "system");
+            assert_eq!(url.needs_bootstrap(), None);
+            assert!(url.is_plain());
+        }
+        let entry = NameServerEntry::parse("system").unwrap();
+        assert_eq!(entry.url, NameServerUrl::System);
+        assert_eq!(entry.proxy, None);
+
+        let proxied = NameServerEntry::parse("system#DIRECT").unwrap();
+        assert_eq!(proxied.url, NameServerUrl::System);
+        assert_eq!(proxied.proxy.as_deref(), Some("DIRECT"));
+    }
+
+    #[test]
+    fn parse_dhcp_upstream() {
+        for (input, want) in [
+            ("dhcp://eth0", "eth0"),
+            ("dhcp://en0", "en0"),
+            ("dhcp://wlan0", "wlan0"),
+            ("dhcp://system", "system"),
+            ("dhcp://auto", "auto"),
+            ("dhcp://veth-1.100", "veth-1.100"),
+        ] {
+            let url = NameServerUrl::parse(input).unwrap();
+            assert_eq!(
+                url,
+                NameServerUrl::Dhcp {
+                    iface: want.to_string()
+                }
+            );
+            assert_eq!(url.to_string(), format!("dhcp://{want}"));
+            assert_eq!(url.needs_bootstrap(), None);
+            assert!(url.is_plain());
+        }
+
+        let proxied = NameServerEntry::parse("dhcp://eth0#PROXY").unwrap();
+        assert_eq!(
+            proxied.url,
+            NameServerUrl::Dhcp {
+                iface: "eth0".to_string()
+            }
+        );
+        assert_eq!(proxied.proxy.as_deref(), Some("PROXY"));
+
+        for bad in [
+            "dhcp://",
+            "dhcp://   ",
+            "dhcp://eth0/path",
+            "dhcp://eth 0",
+            "dhcp://eth0?proxy=P",
+        ] {
+            assert!(
+                NameServerEntry::parse(bad).is_err(),
+                "expected error for malformed dhcp upstream '{bad}'"
             );
         }
     }

@@ -1607,6 +1607,7 @@ mod tests {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            hint_slot: None,
         };
         let mut client = VisionConn::new(vless, UUID);
         let mut server = VisionServerConn::new(Box::new(server_inner), UUID, VisionServerMode::Tcp);
@@ -1636,6 +1637,7 @@ mod tests {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            hint_slot: None,
         };
         let mut client = VisionConn::new(vless, UUID);
         let mut server = VisionServerConn::new(Box::new(server_inner), UUID, VisionServerMode::Tcp);
