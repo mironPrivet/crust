@@ -2341,6 +2341,7 @@ dependencies = [
  "tokio",
  "tracing",
  "windows-sys 0.60.2",
+ "xcommon",
 ]
 
 [[package]]
