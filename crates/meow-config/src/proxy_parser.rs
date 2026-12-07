@@ -607,6 +607,24 @@ pub(crate) fn parse_static_proxy(
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
+    parse_static_proxy_with_hints(
+        config,
+        ipv6,
+        resolver,
+        global_client_fingerprint,
+        dns_cell,
+        false,
+    )
+}
+
+pub(crate) fn parse_static_proxy_with_hints(
+    config: &HashMap<String, serde_json::Value>,
+    ipv6: bool,
+    resolver: Option<&meow_dns::ResolverSlot>,
+    global_client_fingerprint: Option<&str>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    hints_enabled: bool,
+) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     match (config.get("type").and_then(|v| v.as_str()), resolver) {
         (Some("direct"), Some(slot)) => {
             let name = config
@@ -622,12 +640,13 @@ pub(crate) fn parse_static_proxy(
         _ => {
             let dialer: std::sync::Arc<dyn meow_proxy::dialer::TcpDialer> =
                 std::sync::Arc::new(meow_proxy::dialer::DirectDialer);
-            parse_proxy_with_dialer_and_fp_typed(
+            parse_proxy_with_dialer_and_fp_with_hints_typed(
                 config,
                 &dialer,
                 ipv6,
                 global_client_fingerprint,
                 dns_cell,
+                hints_enabled,
             )
         }
     }
@@ -884,6 +903,26 @@ pub(crate) fn parse_proxy_provider_node_with_fp_typed(
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
+    parse_proxy_provider_node_with_fp_and_hints_typed(
+        config,
+        ipv6,
+        allow_external_plugin,
+        dialer,
+        global_client_fingerprint,
+        dns_cell,
+        false,
+    )
+}
+
+pub(crate) fn parse_proxy_provider_node_with_fp_and_hints_typed(
+    config: &HashMap<String, serde_json::Value>,
+    ipv6: bool,
+    allow_external_plugin: bool,
+    dialer: &std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>,
+    global_client_fingerprint: Option<&str>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    hints_enabled: bool,
+) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     if !allow_external_plugin && node_selects_external_plugin(config) {
         let name = config.get("name").and_then(|v| v.as_str()).unwrap_or("?");
         let plugin = config.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
@@ -895,7 +934,14 @@ pub(crate) fn parse_proxy_provider_node_with_fp_typed(
         )));
     }
     let _ = allow_external_plugin;
-    parse_proxy_with_dialer_and_fp_typed(config, dialer, ipv6, global_client_fingerprint, dns_cell)
+    parse_proxy_with_dialer_and_fp_with_hints_typed(
+        config,
+        dialer,
+        ipv6,
+        global_client_fingerprint,
+        dns_cell,
+        hints_enabled,
+    )
 }
 
 /// String-error form of the typed provider-node parser, kept for callers
@@ -941,6 +987,24 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
     ipv6: bool,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
+) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
+    parse_proxy_with_dialer_and_fp_with_hints_typed(
+        config,
+        dialer,
+        ipv6,
+        global_client_fingerprint,
+        dns_cell,
+        false,
+    )
+}
+
+pub(crate) fn parse_proxy_with_dialer_and_fp_with_hints_typed(
+    config: &HashMap<String, serde_json::Value>,
+    dialer: &std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>,
+    ipv6: bool,
+    global_client_fingerprint: Option<&str>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    hints_enabled: bool,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     let name = config
         .get("name")
@@ -1122,7 +1186,8 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         }
         #[cfg(feature = "vless")]
         "vless" => {
-            let adapter = parse_vless(name, config, dialer, global_client_fingerprint)?;
+            let adapter =
+                parse_vless(name, config, dialer, global_client_fingerprint, hints_enabled)?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter))
                     .with_node_dialer_opts(node_opts)
@@ -3323,6 +3388,7 @@ fn parse_vless(
     config: &HashMap<String, serde_json::Value>,
     dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
     global_client_fingerprint: Option<&str>,
+    hints_enabled: bool,
 ) -> std::result::Result<VlessAdapter, StaticProxyError> {
     let server = config
         .get("server")
@@ -3793,7 +3859,8 @@ fn parse_vless(
         udp,
         chain,
         Arc::clone(dialer),
-    );
+    )
+    .with_hints_enabled(hints_enabled);
     #[cfg(feature = "vless-encryption")]
     adapter.set_encryption(vless_encryption);
     #[cfg(feature = "hysteria2")]
@@ -9936,5 +10003,25 @@ finalmask:
 "#,
         );
         assert!(parse_proxy(&bad).is_err());
+    }
+
+    #[cfg(feature = "vless")]
+    #[test]
+    fn parse_vless_honors_hints_enabled_flag() {
+        let cfg = proxy_config(
+            r#"name: vless-hints
+type: vless
+server: 127.0.0.1
+port: 443
+uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+tls: false
+"#,
+        );
+        let dialer: Arc<dyn meow_proxy::dialer::TcpDialer> =
+            Arc::new(meow_proxy::dialer::DirectDialer);
+        let off = parse_vless("vless-hints", &cfg, &dialer, None, false).unwrap();
+        assert!(!off.hints_enabled());
+        let on = parse_vless("vless-hints", &cfg, &dialer, None, true).unwrap();
+        assert!(on.hints_enabled());
     }
 }

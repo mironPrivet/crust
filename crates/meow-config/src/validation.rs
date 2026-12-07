@@ -600,6 +600,9 @@ pub(crate) fn validate_and_warn(raw: &crate::raw::RawConfig) {
     if let Some(profile) = &raw.profile {
         warn_extra("profile", &profile.extra);
     }
+    if let Some(hints) = &raw.hints {
+        warn_extra("hints", &hints.extra);
+    }
     if let Some(dns) = &raw.dns {
         warn_extra("dns", &dns.extra);
         if let Some(ff) = &dns.fallback_filter {

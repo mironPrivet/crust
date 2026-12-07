@@ -1157,12 +1157,40 @@ pub struct RawConfig {
     pub profile: Option<RawProfile>,
     /// `ntp:` — mihomo's protocol-clock sync service ([`RawNtp`]).
     pub ntp: Option<RawNtp>,
+    /// `hints:` — opt-in In-Band Node Overload Hints (TASK-1.5c).
+    /// When absent, VLESS outbounds do NOT advertise hint support (preserving
+    /// compatibility with pre-1.5x xrust servers). When present (e.g.
+    /// `hints: {}`), defaults to enabled unless `enabled: false`.
+    pub hints: Option<RawHints>,
     /// Keys no field above models land here — `validation::validate_and_warn`
     /// warns on them by name (forward-compat, ADR-0002) instead of serde
     /// dropping them silently (issue #974). `BTreeMap` so the save path
     /// writes them back in sorted order.
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,
+}
+
+/// The `hints:` section — opt-in In-Band Node Overload Hints (TASK-1.5c).
+///
+/// Presence of this section enables VLESS client capability advertisement
+/// (`CAP_V1`) unless `enabled: false` (or alias `enable: false`) is set.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct RawHints {
+    /// Enable/disable advertising In-Band Hints on VLESS outbounds.
+    /// Defaults to `true` when the `hints:` section is present.
+    #[serde(alias = "enable")]
+    pub enabled: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, UnknownYamlValue>,
+}
+
+/// Whether outbound VLESS requests should advertise In-Band Hints (`CAP_V1`).
+///
+/// Returns `true` ONLY when a `hints:` section is present in the config and
+/// its `enabled` flag is not explicitly `false`.
+pub fn hints_enabled(raw: Option<&RawHints>) -> bool {
+    raw.is_some_and(|h| h.enabled.unwrap_or(true))
 }
 
 /// The `profile:` section — mihomo's two persistence switches (issue
@@ -2405,5 +2433,30 @@ mod tests {
         yaml.push_str("    K32:\n      ports: [notaport]\n");
         let err = serde_saphyr::from_str::<RawConfig>(&yaml).unwrap_err();
         assert!(err.to_string().contains("exceeds 32"), "msg: {err}");
+    }
+
+    #[test]
+    fn hints_section_is_strictly_opt_in() {
+        // Absent -> disabled (compat with pre-1.5x xrust servers).
+        let absent: RawConfig = serde_saphyr::from_str("mixed-port: 7890\n").unwrap();
+        assert!(absent.hints.is_none());
+        assert!(!super::hints_enabled(absent.hints.as_ref()));
+
+        // Present empty mapping (`hints: {}`) -> enabled.
+        let empty: RawConfig = serde_saphyr::from_str("hints: {}\n").unwrap();
+        assert!(empty.hints.is_some());
+        assert!(super::hints_enabled(empty.hints.as_ref()));
+
+        // Explicit enabled: true / enable: true -> enabled.
+        let on1: RawConfig = serde_saphyr::from_str("hints:\n  enabled: true\n").unwrap();
+        assert!(super::hints_enabled(on1.hints.as_ref()));
+        let on2: RawConfig = serde_saphyr::from_str("hints:\n  enable: true\n").unwrap();
+        assert!(super::hints_enabled(on2.hints.as_ref()));
+
+        // Explicit enabled: false / enable: false -> disabled.
+        let off1: RawConfig = serde_saphyr::from_str("hints:\n  enabled: false\n").unwrap();
+        assert!(!super::hints_enabled(off1.hints.as_ref()));
+        let off2: RawConfig = serde_saphyr::from_str("hints:\n  enable: false\n").unwrap();
+        assert!(!super::hints_enabled(off2.hints.as_ref()));
     }
 }

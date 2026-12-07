@@ -90,6 +90,10 @@ pub struct ProxyProvider {
     /// inherit it at parse, so a changed global must fail `matches_def`
     /// and rebuild the provider rather than reuse stale adapters.
     global_client_fingerprint: Option<String>,
+    /// Whether the config's top-level `hints:` section enables VLESS In-Band
+    /// Hints advertisement (TASK-1.5c). Baked into VLESS adapters at parse
+    /// time, so flipping it fails `matches_def_with_hints` and rebuilds.
+    hints_enabled: bool,
     /// Registry every provider node's `dialer-proxy` resolves against
     /// (issue #489). Unlike the per-build registry handed to static proxies,
     /// this handle is republished on every routing install, so provider
@@ -451,6 +455,35 @@ impl ProxyProvider {
         global_client_fingerprint: Option<&str>,
         dns_cell: Option<meow_dns::DnsOutboundCell>,
     ) -> Result<Self, String> {
+        Self::new_with_options(
+            name,
+            raw,
+            cache_dir,
+            ipv6,
+            strict,
+            dialer_registry,
+            global_client_fingerprint,
+            dns_cell,
+            false,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is an independent provider-build input; bundling \
+                  them would only rename the same list"
+    )]
+    pub(crate) fn new_with_options(
+        name: &str,
+        raw: &RawProxyProvider,
+        cache_dir: Option<&Path>,
+        ipv6: bool,
+        strict: bool,
+        dialer_registry: meow_proxy::dialer::ProxyRegistry,
+        global_client_fingerprint: Option<&str>,
+        dns_cell: Option<meow_dns::DnsOutboundCell>,
+        hints_enabled: bool,
+    ) -> Result<Self, String> {
         // Any on-disk location (read or write) must stay inside `cache_dir`
         // (issue #429): `path:` — and the provider *name* feeding the implicit
         // cache location — are attacker-influenced when the config document
@@ -650,6 +683,7 @@ impl ProxyProvider {
             global_client_fingerprint: crate::proxy_parser::normalize_client_fingerprint(
                 global_client_fingerprint,
             ),
+            hints_enabled,
             dialer_registry,
             download_proxy,
             dns_cell: dns_cell.unwrap_or_else(meow_dns::new_dns_outbound_cell),
@@ -705,7 +739,18 @@ impl ProxyProvider {
         ipv6: bool,
         global_client_fingerprint: Option<&str>,
     ) -> bool {
+        self.matches_def_with_hints(def, ipv6, global_client_fingerprint, false)
+    }
+
+    pub(crate) fn matches_def_with_hints(
+        &self,
+        def: &RawProxyProvider,
+        ipv6: bool,
+        global_client_fingerprint: Option<&str>,
+        hints_enabled: bool,
+    ) -> bool {
         self.ipv6 == ipv6
+            && self.hints_enabled == hints_enabled
             && self.global_client_fingerprint.as_deref()
                 == crate::proxy_parser::normalize_client_fingerprint(global_client_fingerprint)
                     .as_deref()
@@ -1580,13 +1625,14 @@ impl ProxyProvider {
                      the leaf owns no transport to chain"
                 );
             }
-            return proxy_parser::parse_proxy_provider_node_with_fp_typed(
+            return proxy_parser::parse_proxy_provider_node_with_fp_and_hints_typed(
                 raw_map,
                 self.ipv6,
                 self.allow_external_plugin,
                 &direct,
                 self.global_client_fingerprint.as_deref(),
                 Some(&self.dns_cell),
+                self.hints_enabled,
             );
         }
         let node_dialer = match raw_map.get("dialer-proxy") {
@@ -1630,26 +1676,28 @@ impl ProxyProvider {
             .or(self.provider_dialer.as_deref())
             .or(node_dialer)
         else {
-            return proxy_parser::parse_proxy_provider_node_with_fp_typed(
+            return proxy_parser::parse_proxy_provider_node_with_fp_and_hints_typed(
                 raw_map,
                 self.ipv6,
                 self.allow_external_plugin,
                 &direct,
                 self.global_client_fingerprint.as_deref(),
                 Some(&self.dns_cell),
+                self.hints_enabled,
             );
         };
         // `override.dialer-proxy: ""` is the upstream "clear the chain"
         // knob — the override wrote over both lower levels, so the node
         // dials direct by operator intent, not by a missing field.
         if dialer_name.is_empty() {
-            return proxy_parser::parse_proxy_provider_node_with_fp_typed(
+            return proxy_parser::parse_proxy_provider_node_with_fp_and_hints_typed(
                 raw_map,
                 self.ipv6,
                 self.allow_external_plugin,
                 &direct,
                 self.global_client_fingerprint.as_deref(),
                 Some(&self.dns_cell),
+                self.hints_enabled,
             );
         }
         // A `dialer-proxy` chain is a transport knob a `type: rematch` or
@@ -1667,13 +1715,14 @@ impl ProxyProvider {
                  the leaf owns no transport to chain",
                 node_type = node_type.unwrap_or("?")
             );
-            return proxy_parser::parse_proxy_provider_node_with_fp_typed(
+            return proxy_parser::parse_proxy_provider_node_with_fp_and_hints_typed(
                 raw_map,
                 self.ipv6,
                 self.allow_external_plugin,
                 &direct,
                 self.global_client_fingerprint.as_deref(),
                 Some(&self.dns_cell),
+                self.hints_enabled,
             );
         }
         if dialer_name == raw_name {
@@ -1685,13 +1734,14 @@ impl ProxyProvider {
         let target = meow_proxy::dialer::DialerTarget::new(dialer_name, &self.dialer_registry);
         let chained: Arc<dyn meow_proxy::dialer::TcpDialer> =
             Arc::new(meow_proxy::dialer::NamedProxyDialer::new(target.clone()).owned_by(raw_name));
-        let proxy = match proxy_parser::parse_proxy_provider_node_with_fp_typed(
+        let proxy = match proxy_parser::parse_proxy_provider_node_with_fp_and_hints_typed(
             raw_map,
             self.ipv6,
             self.allow_external_plugin,
             &chained,
             self.global_client_fingerprint.as_deref(),
             Some(&self.dns_cell),
+            self.hints_enabled,
         ) {
             // The `ChainedProxy` marker pins the #969 fail-closed verdict
             // on injected entries, identical to the static `proxies:`
@@ -1704,13 +1754,14 @@ impl ProxyProvider {
                 // The adapter type cannot carry an injected dialer — or the
                 // node is unparseable, in which case the direct re-parse
                 // surfaces the real error.
-                let inner = proxy_parser::parse_proxy_provider_node_with_fp_typed(
+                let inner = proxy_parser::parse_proxy_provider_node_with_fp_and_hints_typed(
                     raw_map,
                     self.ipv6,
                     self.allow_external_plugin,
                     &direct,
                     self.global_client_fingerprint.as_deref(),
                     Some(&self.dns_cell),
+                    self.hints_enabled,
                 )?;
                 warn!(
                     provider = %self.name,
@@ -1933,10 +1984,42 @@ pub async fn load_proxy_providers_within(
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
     dropped: &mut DroppedProviders,
 ) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
+    load_proxy_providers_within_with_hints(
+        raw_map,
+        cache_dir,
+        ipv6,
+        strict,
+        dialer_registry,
+        global_client_fingerprint,
+        deadline,
+        dns_cell,
+        dropped,
+        false,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent config-build input; bundling \
+              them would only rename the same list"
+)]
+pub(crate) async fn load_proxy_providers_within_with_hints(
+    raw_map: &HashMap<String, RawProxyProvider>,
+    cache_dir: Option<&Path>,
+    ipv6: bool,
+    strict: bool,
+    dialer_registry: &meow_proxy::dialer::ProxyRegistry,
+    global_client_fingerprint: Option<&str>,
+    deadline: Option<Duration>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    dropped: &mut DroppedProviders,
+    hints_enabled: bool,
+) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
     let mut result = HashMap::new();
     let mut fetches = Vec::new();
     for (name, raw) in raw_map {
-        let provider = match ProxyProvider::new_with_client_fingerprint(
+        let provider = match ProxyProvider::new_with_options(
             name,
             raw,
             cache_dir,
@@ -1945,6 +2028,7 @@ pub async fn load_proxy_providers_within(
             dialer_registry.clone(),
             global_client_fingerprint,
             dns_cell.cloned(),
+            hints_enabled,
         ) {
             Ok(provider) => Arc::new(provider),
             Err(e) if strict => {
