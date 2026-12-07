@@ -1888,6 +1888,40 @@ async fn run(
     // start at all over a third-party feed being down.
     meow_config::proxy_provider::spawn_deferred_initial_fetches(&proxy_providers);
 
+    // Fast Rebind (TASK-1.4b): on a network change (OS monitor on Linux,
+    // `POST /network/changed` everywhere) tear down every session opened on
+    // the old network so traffic recovers at once instead of after
+    // keepalive/idle timeouts. Other consumers (system/DHCP DNS refresh)
+    // subscribe to `meow_common::net_change` on their own.
+    {
+        let tunnel = tunnel.clone();
+        let proxy_providers = Arc::clone(&proxy_providers);
+        let monitor = match meow_common::net_change::spawn_monitor() {
+            Ok(monitor) => Some(monitor),
+            Err(e) => {
+                info!("network change monitor unavailable ({e}); relying on POST /network/changed");
+                None
+            }
+        };
+        let mut changes = meow_common::net_change::subscribe();
+        tokio::spawn(async move {
+            let _monitor = monitor;
+            while changes.changed().await.is_ok() {
+                let change = *changes.borrow_and_update();
+                info!(
+                    "network change #{} ({:?}): fast rebind",
+                    change.generation, change.source
+                );
+                // Collected first: no DashMap shard lock across the flush.
+                let provider_members: Vec<Arc<dyn meow_common::Proxy>> = proxy_providers
+                    .iter()
+                    .flat_map(|entry| entry.value().proxies())
+                    .collect();
+                tunnel.flush_for_network_change(provider_members);
+            }
+        });
+    }
+
     // Start subscription background refresh task
     {
         let raw_config = Arc::clone(&raw_config);
