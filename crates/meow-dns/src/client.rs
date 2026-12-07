@@ -6,6 +6,7 @@
 //! ships its own DNS client instead of relying on `hickory-resolver`.
 
 use crate::cache::QueryFamilies;
+use crate::dynamic::DynamicUpstream;
 #[cfg(feature = "quic-dns")]
 use crate::quic::{QuicMode, QuicUpstream};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
@@ -729,6 +730,8 @@ enum Transport {
     RCode {
         code: ResponseCode,
     },
+    /// Dynamically-discovered OS (`system`) or per-interface (`dhcp://<iface>`) DNS.
+    Dynamic(Arc<DynamicUpstream>),
 }
 
 impl Transport {
@@ -744,6 +747,7 @@ impl Transport {
             #[cfg(feature = "quic-dns")]
             Self::Doq { addr, .. } | Self::Doh3 { addr, .. } => *addr,
             Self::RCode { .. } => unreachable!("rcode transport has no dial address"),
+            Self::Dynamic(_) => unreachable!("dynamic transport resolves its dial address per query"),
         }
     }
 }
@@ -803,8 +807,45 @@ impl DnsClient {
 
     /// Synthetic DNS response with a fixed response code and no answers.
     pub fn rcode(code: ResponseCode) -> Self {
+        Self::from_transport(Transport::RCode { code })
+    }
+
+    /// OS system DNS resolvers (`system`), refreshed automatically on network changes.
+    pub fn system() -> Self {
+        Self::from_transport(Transport::Dynamic(DynamicUpstream::new_system()))
+    }
+
+    /// Per-interface DHCP DNS resolvers (`dhcp://<iface>`), refreshed automatically
+    /// on network changes and DHCP lease updates.
+    pub fn dhcp(iface: &str) -> Self {
+        Self::from_transport(Transport::Dynamic(DynamicUpstream::new_dhcp(iface)))
+    }
+
+    /// Test helper: build a `system` dynamic client backed by a custom discovery callback.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn system_with_fetcher(fetcher: crate::dynamic::DynamicFetcher) -> Self {
+        Self::from_transport(Transport::Dynamic(DynamicUpstream::new_with_fetcher(
+            crate::dynamic::DynamicKind::System,
+            fetcher,
+        )))
+    }
+
+    /// Test helper: build a `dhcp://<iface>` dynamic client backed by a custom discovery callback.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn dhcp_with_fetcher(iface: &str, fetcher: crate::dynamic::DynamicFetcher) -> Self {
+        Self::from_transport(Transport::Dynamic(DynamicUpstream::new_with_fetcher(
+            crate::dynamic::DynamicKind::Dhcp {
+                iface: Arc::from(iface),
+            },
+            fetcher,
+        )))
+    }
+
+    fn from_transport(transport: Transport) -> Self {
         Self {
-            transport: Transport::RCode { code },
+            transport,
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
             proxy_target: None,
@@ -1131,6 +1172,9 @@ impl DnsClient {
     /// Non-blocking. Returns the idle conns closed now. UDP opens a socket
     /// per query and pools nothing.
     pub fn reset_connections(&self) -> usize {
+        if let Transport::Dynamic(dyn_up) = &self.transport {
+            dyn_up.mark_dirty();
+        }
         // The QUIC driver re-dials on its next query; the connection itself
         // is closed by the task, so this stays non-blocking.
         #[cfg(feature = "quic-dns")]
@@ -1188,6 +1232,7 @@ impl DnsClient {
                     None => socket_label(*addr, 53),
                 },
                 Transport::RCode { code } => format!("rcode:{code:?}"),
+                Transport::Dynamic(dyn_up) => dyn_up.label(),
                 #[cfg(feature = "encrypted")]
                 Transport::Dot { addr, sni, .. } => {
                     if sni.is_empty() {
@@ -1558,6 +1603,7 @@ impl DnsClient {
     fn proxy_dial_network(&self) -> meow_common::Network {
         match &self.transport {
             Transport::Udp { .. } => meow_common::Network::Udp,
+            Transport::Dynamic(_) => meow_common::Network::Udp,
             #[cfg(feature = "quic-dns")]
             Transport::Doq { .. } => meow_common::Network::Udp,
             _ => meow_common::Network::Tcp,
@@ -2106,6 +2152,9 @@ impl DnsClient {
         wire: &[u8],
         expected: &ExpectedResponse,
     ) -> Result<Message, ClientError> {
+        if let Transport::Dynamic(dyn_up) = &self.transport {
+            return self.dynamic_exchange(dyn_up, wire, expected).await;
+        }
         if let Some(proxy) = self.proxy.as_ref() {
             if let Transport::Udp { addr } = &self.transport {
                 // The UDP-associate path is only safe for a hostname upstream
@@ -2132,6 +2181,7 @@ impl DnsClient {
                         "rcode transport should not perform network exchange",
                     ));
                 }
+                Transport::Dynamic(_) => unreachable!("handled before proxy dispatch"),
                 #[cfg(feature = "encrypted")]
                 Transport::Dot { .. } | Transport::Doh { .. } => {
                     return self.tls_exchange_pooled(wire, expected).await;
@@ -2150,6 +2200,7 @@ impl DnsClient {
             Transport::RCode { .. } => Err(ClientError::Protocol(
                 "rcode transport should not perform network exchange",
             )),
+            Transport::Dynamic(_) => unreachable!("handled before transport dispatch"),
             #[cfg(feature = "encrypted")]
             Transport::Dot { .. } | Transport::Doh { .. } => {
                 self.tls_exchange_pooled(wire, expected).await
@@ -2159,6 +2210,80 @@ impl DnsClient {
             #[cfg(feature = "quic-dns")]
             Transport::Doh3 { .. } => self.doh3_exchange(wire, expected).await,
         }
+    }
+
+    async fn dynamic_exchange(
+        &self,
+        dyn_up: &Arc<DynamicUpstream>,
+        wire: &[u8],
+        expected: &ExpectedResponse,
+    ) -> Result<Message, ClientError> {
+        let (servers, bound_iface) = dyn_up.resolve_servers().await;
+        if servers.is_empty() {
+            return Err(ClientError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no DNS servers discovered for {}", dyn_up.label()),
+            )));
+        }
+
+        let mut last_err: Option<ClientError> = None;
+        for addr in servers {
+            let result = if let Some(proxy) = self.proxy.as_ref() {
+                if proxy.support_udp() {
+                    proxy_udp_exchange(self, proxy, addr, wire, expected).await
+                } else {
+                    proxy_tcp_exchange_to(proxy, addr, wire)
+                        .await
+                        .and_then(|resp| decode_validated_response(&resp, expected))
+                }
+            } else if let Some(ref iface) = bound_iface {
+                if addr.ip().is_loopback() {
+                    udp_exchange(addr, wire, expected).await
+                } else {
+                    let opts = meow_common::socket_protect::DialerOpts {
+                        interface_name: Some(Arc::clone(iface)),
+                        ..Default::default()
+                    };
+                    match meow_common::socket_protect::dialer_opts_scope(
+                        opts,
+                        udp_exchange(addr, wire, expected),
+                    )
+                    .await
+                    {
+                        Ok(msg) => Ok(msg),
+                        Err(ClientError::Io(ref e))
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+                            ) =>
+                        {
+                            tracing::debug!(
+                                upstream = %dyn_up.label(),
+                                iface = %iface,
+                                error = %e,
+                                "interface-bound DNS socket unavailable; retrying unbound"
+                            );
+                            udp_exchange(addr, wire, expected).await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            } else {
+                udp_exchange(addr, wire, expected).await
+            };
+
+            match result {
+                Ok(msg) => return Ok(msg),
+                Err(e) => last_err = prefer_errno(last_err, Some(e)),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            ClientError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("all DNS servers failed for {}", dyn_up.label()),
+            ))
+        }))
     }
 
     /// One DoQ exchange through the per-upstream connection driver.
@@ -2660,6 +2785,30 @@ fn family_set_from_ip_lookup(result: &IpLookupResult, source: String) -> FamilyS
         v6: result.v6.clone(),
         source,
     }
+}
+
+async fn proxy_tcp_exchange_to(
+    proxy: &DnsProxy,
+    addr: SocketAddr,
+    wire: &[u8],
+) -> Result<Vec<u8>, ClientError> {
+    use meow_common::{ConnType, Metadata, Network};
+    let addr = meow_common::canonical_socket_addr(addr);
+    let metadata = Metadata {
+        network: Network::Tcp,
+        conn_type: ConnType::Inner,
+        host: smol_str::SmolStr::from(addr.ip().to_string()),
+        dst_ip: Some(addr.ip()),
+        dst_port: addr.port(),
+        internal: true,
+        ..Default::default()
+    };
+    let mut stream =
+        meow_common::socket_protect::dns_via_proxy_dial_scope(proxy.dial_tcp(&metadata))
+            .await
+            .map_err(|e| ClientError::Io(e.into_io_error("dns-via-proxy dial")))?;
+    write_lp(&mut stream, wire).await?;
+    read_lp(&mut stream).await
 }
 
 async fn udp_exchange(

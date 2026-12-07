@@ -6,6 +6,7 @@
 pub mod answer_hook;
 pub mod cache;
 pub mod client;
+pub mod dynamic;
 pub mod fakeip;
 pub mod host_resolver_hook;
 pub mod resolver;
