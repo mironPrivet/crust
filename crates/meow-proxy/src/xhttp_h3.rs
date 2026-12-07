@@ -40,6 +40,7 @@ pub struct XhttpH3Endpoint {
     config: XhttpConfig,
     _dialer: Arc<dyn TcpDialer>,
     download_opener: Option<Arc<dyn XhttpDownloadOpener>>,
+    finalmask_udp: xcommon::finalmask::udp::UdpLayers,
     session: Arc<Mutex<Option<H3SessionHandle>>>,
 }
 
@@ -60,12 +61,18 @@ impl XhttpH3Endpoint {
             config,
             _dialer: dialer,
             download_opener: None,
+            finalmask_udp: xcommon::finalmask::udp::UdpLayers::default(),
             session: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn with_download_opener(mut self, opener: Arc<dyn XhttpDownloadOpener>) -> Self {
         self.download_opener = Some(opener);
+        self
+    }
+
+    pub fn with_finalmask_udp(mut self, layers: xcommon::finalmask::udp::UdpLayers) -> Self {
+        self.finalmask_udp = layers;
         self
     }
 
@@ -121,7 +128,14 @@ impl XhttpH3Endpoint {
 
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let (ready_tx, ready_rx) = oneshot::channel();
-        tokio::spawn(run_h3_driver(socket, peer, conn, cmd_rx, ready_tx));
+        tokio::spawn(run_h3_driver(
+            socket,
+            peer,
+            conn,
+            self.finalmask_udp.clone(),
+            cmd_rx,
+            ready_tx,
+        ));
 
         tokio::time::timeout(HANDSHAKE_TIMEOUT, ready_rx)
             .await
@@ -350,6 +364,7 @@ async fn run_h3_driver(
     socket: UdpSocket,
     peer: SocketAddr,
     mut conn: quiche::Connection,
+    finalmask_udp: xcommon::finalmask::udp::UdpLayers,
     mut cmd_rx: mpsc::Receiver<H3Cmd>,
     ready_tx: oneshot::Sender<Result<(), String>>,
 ) {
@@ -361,7 +376,7 @@ async fn run_h3_driver(
     let mut body_buf = vec![0u8; 16384];
 
     // Send initial QUIC flight.
-    flush_quic_writes(&socket, peer, &mut conn, &mut send_buf).await;
+    flush_quic_writes(&socket, peer, &mut conn, &finalmask_udp, &mut send_buf).await;
 
     loop {
         if conn.is_closed() {
@@ -502,7 +517,7 @@ async fn run_h3_driver(
             }
         }
 
-        flush_quic_writes(&socket, peer, &mut conn, &mut send_buf).await;
+        flush_quic_writes(&socket, peer, &mut conn, &finalmask_udp, &mut send_buf).await;
 
         let timeout = conn
             .timeout()
@@ -516,7 +531,13 @@ async fn run_h3_driver(
                         from,
                         to: socket.local_addr().unwrap_or(peer),
                     };
-                    let _ = conn.recv(&mut recv_buf[..len], info);
+                    if !finalmask_udp.is_empty() {
+                        if let Some(mut unmasked) = finalmask_udp.open(from, &recv_buf[..len]) {
+                            let _ = conn.recv(&mut unmasked, info);
+                        }
+                    } else {
+                        let _ = conn.recv(&mut recv_buf[..len], info);
+                    }
                 }
             }
             cmd = cmd_rx.recv(), if h3_conn.is_some() => {
@@ -541,7 +562,7 @@ async fn run_h3_driver(
                     }
                     None => {
                         let _ = conn.close(true, 0, b"done");
-                        flush_quic_writes(&socket, peer, &mut conn, &mut send_buf).await;
+                        flush_quic_writes(&socket, peer, &mut conn, &finalmask_udp, &mut send_buf).await;
                         return;
                     }
                 }
@@ -557,12 +578,22 @@ async fn flush_quic_writes(
     socket: &UdpSocket,
     peer: SocketAddr,
     conn: &mut quiche::Connection,
+    finalmask_udp: &xcommon::finalmask::udp::UdpLayers,
     send_buf: &mut [u8],
 ) {
     loop {
         match conn.send(send_buf) {
             Ok((written, _info)) => {
-                let _ = socket.send_to(&send_buf[..written], peer).await;
+                if !finalmask_udp.is_empty() {
+                    if let Ok((noise_out, sealed)) = finalmask_udp.seal(peer, &send_buf[..written]) {
+                        for noise in noise_out {
+                            let _ = socket.send_to(&noise, peer).await;
+                        }
+                        let _ = socket.send_to(&sealed, peer).await;
+                    }
+                } else {
+                    let _ = socket.send_to(&send_buf[..written], peer).await;
+                }
             }
             Err(quiche::Error::Done) => break,
             Err(_) => break,
@@ -972,7 +1003,14 @@ mod tests {
                             }
                         }
                     }
-                    flush_quic_writes(&socket, peer, c, &mut out).await;
+                    flush_quic_writes(
+                        &socket,
+                        peer,
+                        c,
+                        &xcommon::finalmask::udp::UdpLayers::default(),
+                        &mut out,
+                    )
+                    .await;
                 }
             }
         });

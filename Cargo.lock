@@ -2580,6 +2580,7 @@ dependencies = [
  "regex",
  "rustls",
  "rustls-native-certs",
+ "serde_json",
  "sha1",
  "sha2",
  "socket2 0.5.10",
@@ -2593,6 +2594,7 @@ dependencies = [
  "tracing-subscriber",
  "webpki-root-certs",
  "x25519-dalek",
+ "xcommon",
  "zeroize",
 ]
 
@@ -5226,7 +5228,10 @@ dependencies = [
 name = "xcommon"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "ipnet",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

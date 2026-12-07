@@ -63,6 +63,9 @@ pub struct Hy2Options {
     /// (the parser already warns past 4). Widens aggregate throughput
     /// across flows — a single stream still rides one connection.
     pub quic_connections: Option<usize>,
+    /// Xray `finalmask.udp` per-datagram layers (`noise`, `header-*`, `mkcp-*`,
+    /// `filter`, `sudoku`, `xdns`, `xicmp`, `realm`, `xmc`).
+    pub finalmask_udp: xcommon::finalmask::udp::UdpLayers,
 }
 
 impl Hy2Options {
@@ -133,6 +136,7 @@ impl Hy2Options {
             pin_sha256: self.fingerprint.unwrap_or_default(),
             fast_open: self.fast_open,
             windows: self.windows,
+            finalmask_udp: self.finalmask_udp,
         };
         Ok((addr, self.udp, cfg))
     }
@@ -523,6 +527,7 @@ mod tests {
             fast_open: true,
             windows: Default::default(),
             quic_connections: None,
+            finalmask_udp: Default::default(),
         }
     }
 

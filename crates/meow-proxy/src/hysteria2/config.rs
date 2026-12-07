@@ -15,6 +15,10 @@ pub struct Config {
     /// QUIC flow-control windows (mihomo's `*-receive-window`); `None` picks
     /// the default.
     pub windows: ReceiveWindows,
+    /// Xray `finalmask.udp` per-datagram layers (`noise`, `header-*`, `mkcp-*`,
+    /// `filter`, `sudoku`, `xdns`, `xicmp`, `realm`, `xmc`), applied inside
+    /// `obfs` (`salamander` / `gecko`) just as xrust does.
+    pub finalmask_udp: xcommon::finalmask::udp::UdpLayers,
 }
 
 /// mihomo's `initial-/max-stream-receive-window` and

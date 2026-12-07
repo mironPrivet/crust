@@ -52,7 +52,7 @@ meow-dns = { workspace = true }
 # VLESS Encryption framing/padding, byte-context BLAKE3 and Gecko framing,
 # shared with xrust.
 xcommon = { workspace = true }
-meow-transport = { workspace = true, features = ["tls", "ws"] }
+meow-transport = { workspace = true, features = ["tls", "ws", "finalmask"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true, optional = true }
 yamux = { workspace = true, optional = true }

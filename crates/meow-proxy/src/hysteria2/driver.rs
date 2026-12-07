@@ -306,6 +306,7 @@ struct State {
     socket: DriverSocket,
     local: SocketAddr,
     obfs: Option<Obfs>,
+    finalmask_udp: xcommon::finalmask::udp::UdpLayers,
     hop: Option<HopState>,
     cmd_tx: mpsc::WeakSender<Cmd>,
     cmd_rx: mpsc::Receiver<Cmd>,
@@ -343,6 +344,7 @@ pub(crate) async fn spawn(
     let read_notify = Arc::new(Notify::new());
     let closed = Arc::new(AtomicBool::new(false));
     let obfs = cfg.obfs.as_ref().map(Obfs::new);
+    let finalmask_udp = cfg.finalmask_udp.clone();
     let hop = match &socket {
         // An injected connected endpoint is bound to one front association —
         // there is no second port to hop to. The parser already clears
@@ -361,6 +363,7 @@ pub(crate) async fn spawn(
         socket,
         local,
         obfs,
+        finalmask_udp,
         hop,
         cmd_tx: cmd_tx.downgrade(),
         cmd_rx,
@@ -1037,6 +1040,20 @@ async fn flush_send(
             "hysteria2 transmitting QUIC packet"
         );
         let packet = &out[..write];
+        let masked_buf;
+        let packet = if !st.finalmask_udp.is_empty() {
+            let (noise_out, sealed) = st
+                .finalmask_udp
+                .seal(dest, packet)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            for noise in noise_out {
+                st.socket.send_to(&noise, dest).await?;
+            }
+            masked_buf = sealed;
+            masked_buf.as_slice()
+        } else {
+            packet
+        };
         match st.obfs.as_mut() {
             Some(obfs) => {
                 for datagram in obfs.encode(packet).datagrams() {
@@ -1075,13 +1092,27 @@ fn recv_batch(
 /// the datagram was rejected.
 fn accept(st: &mut State, conn: &mut quiche::Connection, pkt: &mut [u8], from: SocketAddr) -> u32 {
     let from = st.hop.as_ref().map_or(from, |h| h.normalize_source(from));
+    if !st.finalmask_udp.is_empty() && !st.finalmask_udp.permits(from.ip()) {
+        return 0;
+    }
     let info = quiche::RecvInfo { from, to: st.local };
-    let accepted = match st.obfs.as_mut() {
+    let unmasked = match st.obfs.as_mut() {
         Some(obfs) => match obfs.decode(pkt, from) {
-            Some(mut dgram) => conn.recv(&mut dgram, info),
+            Some(dgram) => Some(dgram),
             None => return 0,
         },
-        None => conn.recv(pkt, info),
+        None => None,
+    };
+    let accepted = if !st.finalmask_udp.is_empty() {
+        let wire = unmasked.as_deref().unwrap_or(pkt);
+        match st.finalmask_udp.open(from, wire) {
+            Some(mut dgram) => conn.recv(&mut dgram, info),
+            None => return 0,
+        }
+    } else if let Some(mut dgram) = unmasked {
+        conn.recv(&mut dgram, info)
+    } else {
+        conn.recv(pkt, info)
     };
     match accepted {
         Ok(_) => 1,

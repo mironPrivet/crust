@@ -108,6 +108,31 @@ pub fn compile_tcp(list: &[serde_json::Value]) -> std::result::Result<TcpMasks, 
     Ok(TcpMasks::new(CRYPTO, masks))
 }
 
+/// Compiles a `finalmask.udp` list, skipping `salamander` and `udphop` (which
+/// are handled by the caller's UDP/QUIC socket). Unknown types are an error.
+pub fn compile_udp(
+    list: &[serde_json::Value],
+    client: bool,
+) -> std::result::Result<UdpLayers, String> {
+    let mut layers = Vec::new();
+    for entry in list {
+        let kind = entry
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("finalmask.udp entry without a type")?;
+        if matches!(kind, "salamander" | "udphop") {
+            continue;
+        }
+        let settings = entry.get("settings").unwrap_or(&serde_json::Value::Null);
+        match UdpLayer::compile(CRYPTO, kind, settings, client) {
+            Ok(Some(layer)) => layers.push(layer),
+            Ok(None) => return Err(format!("unsupported finalmask.udp type {kind:?}")),
+            Err(e) => return Err(format!("finalmask.udp {kind}: {e}")),
+        }
+    }
+    Ok(UdpLayers { layers })
+}
+
 /// Client-side transport layer applying the masks to the connection under
 /// it (put it under TLS, over any fragment layer).
 pub struct FinalmaskLayer {
@@ -308,6 +333,20 @@ mod tests {
         assert_eq!(masks.masks().len(), 1);
         assert!(compile_tcp(&[serde_json::json!({"type": "lua"})]).is_err());
         assert!(compile_tcp(&[serde_json::json!({"settings": {}})]).is_err());
+    }
+
+    #[test]
+    fn compile_udp_skips_salamander_and_udphop_and_refuses_unknown() {
+        let list = serde_json::json!([
+            {"type": "salamander", "settings": {"password": "pw"}},
+            {"type": "udphop", "settings": {"mode": "intervalRemote"}},
+            {"type": "header-srtp", "settings": {}},
+            {"type": "xicmp", "settings": {}}
+        ]);
+        let layers = compile_udp(list.as_array().unwrap(), true).unwrap();
+        assert_eq!(layers.layers.len(), 2);
+        assert!(compile_udp(&[serde_json::json!({"type": "bogus"})], true).is_err());
+        assert!(compile_udp(&[serde_json::json!({"settings": {}})], true).is_err());
     }
 
     #[tokio::test]
