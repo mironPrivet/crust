@@ -175,7 +175,7 @@ impl FallbackGroup {
                 fallback = Some(Arc::clone(p));
             }
             if p.alive() {
-                if !p.health().is_overloaded_or_draining() {
+                if !p.health().is_degraded_or_overloaded() {
                     return Some(Arc::clone(p));
                 }
                 if first_alive_any.is_none() {
@@ -190,7 +190,7 @@ impl FallbackGroup {
                     fallback = Some(Arc::clone(p));
                 }
                 if p.alive() {
-                    if !p.health().is_overloaded_or_draining() {
+                    if !p.health().is_degraded_or_overloaded() {
                         return Some(Arc::clone(p));
                     }
                     if first_alive_any.is_none() {

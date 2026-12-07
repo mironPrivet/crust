@@ -166,11 +166,12 @@ impl UrlTestGroup {
         let current_name: Option<SmolStr> = self.fastest.read().clone();
 
         let mut best_proxy: Option<Arc<dyn Proxy>> = None;
-        let mut best_delay: u32 = u32::MAX;
+        let mut best_score: u32 = u32::MAX;
+        let mut best_unhealthy = true;
         let mut current_proxy: Option<Arc<dyn Proxy>> = None;
-        let mut current_delay: u32 = u32::MAX;
+        let mut current_score: u32 = u32::MAX;
         let mut current_alive = false;
-        let mut current_overloaded = false;
+        let mut current_unhealthy = false;
         let mut first_healthy_alive: Option<Arc<dyn Proxy>> = None;
         let mut first_any: Option<Arc<dyn Proxy>> = None;
 
@@ -183,22 +184,28 @@ impl UrlTestGroup {
                     first_any = Some(Arc::clone(p));
                 }
                 if p.alive() {
-                    let overloaded = p.health().is_overloaded_or_draining();
-                    if !overloaded && first_healthy_alive.is_none() {
+                    let unhealthy = p.health().is_degraded_or_overloaded();
+                    if !unhealthy && first_healthy_alive.is_none() {
                         first_healthy_alive = Some(Arc::clone(p));
                     }
-                    let d = p.health().effective_delay_u32(p.last_delay());
+                    let d = p.health().effective_score_u32(p.last_delay());
                     if let Some(ref n) = current_name {
                         if p.name() == n.as_str() {
                             current_alive = true;
-                            current_delay = if d > 0 { d } else { u32::MAX };
-                            current_overloaded = overloaded;
+                            current_score = if d > 0 { d } else { u32::MAX };
+                            current_unhealthy = unhealthy;
                             current_proxy = Some(Arc::clone(p));
                         }
                     }
-                    if d > 0 && d < best_delay {
-                        best_delay = d;
-                        best_proxy = Some(Arc::clone(p));
+                    if d > 0 {
+                        let beats_best = best_proxy.is_none()
+                            || (!unhealthy && best_unhealthy)
+                            || (unhealthy == best_unhealthy && d < best_score);
+                        if beats_best {
+                            best_score = d;
+                            best_unhealthy = unhealthy;
+                            best_proxy = Some(Arc::clone(p));
+                        }
                     }
                 }
             }};
@@ -215,13 +222,14 @@ impl UrlTestGroup {
         }
 
         if let Some(bp) = best_proxy.as_ref() {
-            if best_delay.saturating_add(u32::from(self.tolerance)) < current_delay
-                || !current_alive
-            {
+            let urgent_switch = !current_alive || (current_unhealthy && !best_unhealthy);
+            let tolerance_switch =
+                best_score.saturating_add(u32::from(self.tolerance)) < current_score;
+            if urgent_switch || tolerance_switch {
                 *self.fastest.write() = Some(SmolStr::from(bp.name()));
                 return Some(Arc::clone(bp));
             }
-        } else if !current_alive || (current_overloaded && first_healthy_alive.is_some()) {
+        } else if !current_alive || (current_unhealthy && first_healthy_alive.is_some()) {
             let fb = first_healthy_alive.or_else(|| first_any.clone());
             *self.fastest.write() = fb.as_ref().map(|p| SmolStr::from(p.name()));
             return fb;
@@ -250,11 +258,17 @@ impl UrlTestGroup {
             carrier,
             || {
                 let mut members = self.member_proxy_list();
-                // Fastest first (combining measured ping with cached overload
-                // hints); an unprobed member (delay 0) last.
-                members.sort_by_key(|p| match p.health().effective_delay_u32(p.last_delay()) {
-                    0 => u32::MAX,
-                    d => d,
+                // Fastest healthy member first (combining EWMA ping, reactive
+                // loss/handshake penalties, and cached overload hints); an
+                // unprobed member (score 0) last.
+                members.sort_by_key(|p| {
+                    (
+                        p.health().is_degraded_or_overloaded(),
+                        match p.health().effective_score_u32(p.last_delay()) {
+                            0 => u32::MAX,
+                            d => d,
+                        },
+                    )
                 });
                 members
             },

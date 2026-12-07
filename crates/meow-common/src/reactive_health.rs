@@ -263,7 +263,6 @@ impl ReactiveHealth {
             (None, _) | (_, None) => {
                 s.ewma_ms = Some(sample);
                 s.baseline_ms = Some(sample);
-                s.push_outcome(true, now);
                 s.note_healthy_progress(now);
             }
             (Some(ewma), Some(baseline)) => {
@@ -287,7 +286,6 @@ impl ReactiveHealth {
                         s.spike_until = None;
                         s.spike_penalty_ms = 0.0;
                     }
-                    s.push_outcome(true, now);
                     s.note_healthy_progress(now);
                 }
             }

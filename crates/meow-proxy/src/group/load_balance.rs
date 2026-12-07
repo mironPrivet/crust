@@ -222,14 +222,14 @@ impl LoadBalanceGroup {
             self.eligible(p, udp_only) && !blocked.iter().any(|(name, _)| name == p.name())
         };
         let members = self.member_proxies().unwrap_or_default();
-        // Prefer non-overloaded, non-draining members when at least one
-        // healthy usable alternative exists; if all usable members are
-        // overloaded/draining, keep routing across all of them.
+        // Prefer healthy (non-overloaded, non-draining, non-degraded) members
+        // when at least one healthy usable alternative exists; if all usable
+        // members are degraded/overloaded, keep routing across all of them.
         let has_healthy = members
             .iter()
-            .any(|p| usable(p) && !p.health().is_overloaded_or_draining());
+            .any(|p| usable(p) && !p.health().is_degraded_or_overloaded());
         let preferred = |p: &Arc<dyn Proxy>| {
-            usable(p) && (!has_healthy || !p.health().is_overloaded_or_draining())
+            usable(p) && (!has_healthy || !p.health().is_degraded_or_overloaded())
         };
         match self.strategy {
             LbStrategy::RoundRobin => {
