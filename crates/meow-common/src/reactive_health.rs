@@ -207,9 +207,12 @@ impl ReactiveState {
     fn note_healthy_progress(&mut self, now: Instant) {
         self.consecutive_successes = self.consecutive_successes.saturating_add(1);
         self.consecutive_failures = 0;
-        if self.consecutive_successes >= RECOVERY_SUCCESSES
-            || self.cooldown_until.is_some_and(|u| now >= u)
-        {
+        if self.consecutive_successes >= RECOVERY_SUCCESSES {
+            self.cooldown_until = None;
+            self.handshake_bits = 0;
+            self.handshake_count = 0;
+            self.last_handshake_at = None;
+        } else if self.cooldown_until.is_some_and(|u| now >= u) {
             self.cooldown_until = None;
         }
     }
@@ -506,5 +509,160 @@ impl ReactiveHealth {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *s = ReactiveState::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcommon::hints::NodeHint;
+
+    #[test]
+    fn ewma_smooths_micro_spike_without_triggering_spike_degradation() {
+        let h = ReactiveHealth::new();
+        let t0 = Instant::now();
+        for i in 0..4 {
+            h.record_probe_delay_at(50, t0 + Duration::from_secs(i));
+        }
+        assert!((h.ewma_delay_ms().unwrap() - 50.0).abs() < 0.1);
+
+        // Single moderate micro-spike (+50 ms, 2.0x) is smoothed, not flagged as a spike.
+        h.record_probe_delay_at(100, t0 + Duration::from_secs(5));
+        assert!(!h.in_spike_at(t0 + Duration::from_secs(5)));
+        assert!(!h.is_degraded_at(t0 + Duration::from_secs(5)));
+        let ewma = h.ewma_delay_ms().unwrap();
+        assert!(
+            (65.0..=70.0).contains(&ewma),
+            "expected smoothed EWMA ~67.5ms, got {ewma}"
+        );
+    }
+
+    #[test]
+    fn sharp_rtt_spike_triggers_immediate_degradation_and_recovers_on_healthy_sample() {
+        let h = ReactiveHealth::new();
+        let hint = NodeHintSlot::new();
+        let t0 = Instant::now();
+        h.record_probe_delay_at(40, t0);
+        h.record_probe_delay_at(40, t0 + Duration::from_secs(1));
+
+        // Sudden 40 ms -> 300 ms jump (>= 2.5x and >= +150 ms).
+        let t_spike = t0 + Duration::from_secs(2);
+        h.record_probe_delay_at(300, t_spike);
+        assert!(h.in_spike_at(t_spike));
+        assert!(h.is_degraded_at(t_spike));
+        let spike_score = h.effective_score_at(300, &hint, t_spike);
+        assert!(
+            spike_score >= 300,
+            "sharp spike score should include fast-tracked EWMA + spike penalty, got {spike_score}"
+        );
+
+        // Healthy probe returns near baseline -> spike clears immediately.
+        let t_ok = t0 + Duration::from_secs(3);
+        h.record_probe_delay_at(42, t_ok);
+        assert!(!h.in_spike_at(t_ok));
+        assert!(!h.is_degraded_at(t_ok));
+    }
+
+    #[test]
+    fn rolling_loss_rate_triggers_after_min_samples_and_penalizes_score() {
+        let h = ReactiveHealth::new();
+        let hint = NodeHintSlot::new();
+        let t0 = Instant::now();
+        h.record_probe_delay_at(20, t0);
+
+        // 4 soft timeouts alone are below MIN_LOSS_SAMPLES (preserving mihomo 5-failure rule).
+        for i in 1..=4 {
+            h.record_dial_failure_at(DialFailureKind::Timeout, t0 + Duration::from_millis(i * 10));
+        }
+        assert!(!h.is_degraded_at(t0 + Duration::from_millis(50)));
+
+        // Interleave successes + timeouts: 6 ok, 4 timeout -> 10 samples, 40% loss (streak never hits 5).
+        h.reset();
+        h.record_probe_delay_at(20, t0);
+        for i in 0..10u64 {
+            let t = t0 + Duration::from_millis(i * 50);
+            if i % 5 < 2 {
+                h.record_dial_failure_at(DialFailureKind::Timeout, t);
+            } else {
+                h.record_dial_success_at(Some(20), t);
+            }
+        }
+        let t_check = t0 + Duration::from_secs(1);
+        assert!((h.loss_rate_at(t_check) - 0.40).abs() < 0.01);
+        assert!(h.is_degraded_at(t_check));
+        let score = h.effective_score_at(20, &hint, t_check);
+        assert!(
+            score > 300,
+            "40% loss should heavily penalize a 20ms node, got {score}"
+        );
+    }
+
+    #[test]
+    fn handshake_failure_arms_exponential_cooldown_and_requires_recovery_hysteresis() {
+        let h = ReactiveHealth::new();
+        let t0 = Instant::now();
+        h.record_probe_delay_at(30, t0);
+
+        // 1st TLS/QUIC handshake failure -> immediate 2s cooldown.
+        h.record_dial_failure_at(DialFailureKind::Handshake, t0);
+        assert!(h.in_cooldown_at(t0 + Duration::from_secs(1)));
+        assert!(!h.in_cooldown_at(t0 + Duration::from_secs(3)));
+
+        // 2nd consecutive failure -> 4s cooldown.
+        h.record_dial_failure_at(DialFailureKind::Handshake, t0 + Duration::from_secs(1));
+        assert!(h.in_cooldown_at(t0 + Duration::from_secs(4)));
+        assert!(!h.in_cooldown_at(t0 + Duration::from_secs(6)));
+
+        // Recovery hysteresis: 1 healthy success does not clear active cooldown; 2nd does.
+        let t1 = t0 + Duration::from_secs(2);
+        h.record_dial_success_at(Some(30), t1);
+        assert!(
+            h.in_cooldown_at(t1),
+            "single success must not clear active cooldown immediately"
+        );
+        h.record_dial_success_at(Some(30), t1 + Duration::from_millis(10));
+        assert!(
+            !h.in_cooldown_at(t1 + Duration::from_millis(10)),
+            "two consecutive successes clear cooldown"
+        );
+    }
+
+    #[test]
+    fn effective_score_combines_ewma_ping_with_server_overload_hint_and_penalties() {
+        let h = ReactiveHealth::new();
+        let hint = NodeHintSlot::new();
+        let t0 = Instant::now();
+        h.record_probe_delay_at(30, t0);
+        let base = h.effective_score_at(30, &hint, t0);
+        assert_eq!(base, 30);
+
+        // Light hint preserves low ping.
+        let light = NodeHint::from_metrics(Some(0.10), 0.10, 0.10, 0.05, false, 15, 1);
+        hint.record_at(light, t0);
+        let light_score = h.effective_score_at(30, &hint, t0);
+        assert!(light_score < 50, "light hint keeps ping low: {light_score}");
+
+        // Overloaded hint (BW + CPU) dramatically raises combined score.
+        let hot = NodeHint::from_metrics(Some(0.95), 0.92, 0.50, 0.30, false, 15, 2);
+        hint.record_at(hot, t0);
+        let hot_score = h.effective_score_at(30, &hint, t0);
+        assert!(
+            hot_score > 200,
+            "overloaded hint must raise effective score above healthy backup: {hot_score}"
+        );
+    }
+
+    #[test]
+    fn stale_outcome_windows_expire_cleanly() {
+        let h = ReactiveHealth::new();
+        let t0 = Instant::now();
+        for _ in 0..6 {
+            h.record_dial_failure_at(DialFailureKind::Timeout, t0);
+        }
+        assert!(h.is_degraded_at(t0 + Duration::from_secs(1)));
+        // Past OUTCOME_STALE_AGE (60s), ancient failures expire.
+        let t_later = t0 + Duration::from_secs(65);
+        assert_eq!(h.loss_rate_at(t_later), 0.0);
+        assert!(!h.is_degraded_at(t_later));
     }
 }
