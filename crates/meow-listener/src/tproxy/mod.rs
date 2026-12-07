@@ -60,17 +60,7 @@ pub struct TProxyListener {
     route_override: Option<InboundRouteOverride>,
 }
 
-/// Abort the UDP multiplexer if the TCP listener frame exits or is
-/// cancelled; otherwise the detached spawn would outlive its listener.
-#[cfg(target_os = "linux")]
-struct AbortUdpTaskOnDrop(tokio::task::AbortHandle);
-
-#[cfg(target_os = "linux")]
-impl Drop for AbortUdpTaskOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
+// UDP multiplexer abort-on-drop guard uses `crate::AbortOnDrop`.
 
 /// Fallible setup artifacts held on the listener between
 /// [`TProxyListener::prepare`] and [`TProxyListener::run_on`]. `Drop` on
@@ -398,7 +388,7 @@ impl TProxyListener {
                 )
                 .await;
             });
-            _udp_task = Some(AbortUdpTaskOnDrop(task.abort_handle()));
+            _udp_task = Some(crate::AbortOnDrop(task.abort_handle()));
             info!(
                 "TProxy listener '{}': UDP TPROXY active on {} (external rules \
                  must steer LAN datagrams here — see docs/tproxy-gateway.md)",
@@ -517,12 +507,21 @@ where
     } else {
         None
     };
+    let mut conns = tokio::task::JoinSet::new();
     let mut warned_saturated = false;
     // A persistent accept failure (fd exhaustion) must not spin the loop
     // or flood the log; a transient one must not be delayed meaningfully.
     let mut accept_backoff = meow_common::ErrorBackoff::new();
 
     loop {
+        while let Some(res) = conns.try_join_next() {
+            if let Err(e) = res {
+                if e.is_panic() {
+                    error!("TProxy listener '{}' connection task panicked: {e}", name);
+                }
+            }
+        }
+
         let permit = if let Some(sem) = &conn_limit {
             let sem = Arc::clone(sem);
             if sem.available_permits() == 0 && !warned_saturated {
@@ -532,15 +531,30 @@ where
                 );
                 warned_saturated = true;
             }
-            match sem.acquire_owned().await {
-                Ok(p) => {
-                    if warned_saturated {
-                        debug!("TProxy listener '{}' has free capacity again", name);
-                        warned_saturated = false;
+            let acquire = sem.acquire_owned();
+            tokio::pin!(acquire);
+            loop {
+                tokio::select! {
+                    reaped = conns.join_next(), if !conns.is_empty() => {
+                        if let Some(Err(e)) = reaped {
+                            if e.is_panic() {
+                                error!("TProxy listener '{}' connection task panicked: {e}", name);
+                            }
+                        }
                     }
-                    Some(p)
+                    res = &mut acquire => {
+                        match res {
+                            Ok(p) => {
+                                if warned_saturated {
+                                    debug!("TProxy listener '{}' has free capacity again", name);
+                                    warned_saturated = false;
+                                }
+                                break Some(p);
+                            }
+                            Err(_) => return Ok(()), // semaphore closed → shutdown
+                        }
+                    }
                 }
-                Err(_) => return Ok(()), // semaphore closed → shutdown
             }
         } else {
             None
@@ -552,7 +566,19 @@ where
         // with it. Loud only when the backoff engaged (socket-level failure,
         // error! so fd-exhaustion events are visible at default log levels);
         // per-connection errors are queue progress and stay at debug!.
-        let (stream, src_addr) = match listener.accept().await {
+        let accepted = loop {
+            tokio::select! {
+                reaped = conns.join_next(), if !conns.is_empty() => {
+                    if let Some(Err(e)) = reaped {
+                        if e.is_panic() {
+                            error!("TProxy listener '{}' connection task panicked: {e}", name);
+                        }
+                    }
+                }
+                res = listener.accept() => break res,
+            }
+        };
+        let (stream, src_addr) = match accepted {
             Ok(v) => {
                 accept_backoff.succeeded();
                 v
@@ -569,7 +595,7 @@ where
         };
 
         let fut = handle(stream, src_addr);
-        tokio::spawn(async move {
+        conns.spawn(async move {
             fut.await;
             drop(permit);
         });
@@ -867,6 +893,7 @@ async fn handle_tproxy_flow(
         dst_port: orig_dst.port(),
         in_name: name.into(),
         in_port: listen_addr.port(),
+        dscp: Some(0),
         ..Default::default()
     };
     // The named listener's `proxy:`/`rule:` override stamps before the

@@ -329,6 +329,7 @@ fn build_udp_metadata(
         in_name: ctx.in_name.into(),
         in_port: ctx.in_port,
         in_user: Some(ctx.user.clone()),
+        dscp: Some(0),
         ..Default::default()
     };
     if let Some(ov) = ctx.route_override {
