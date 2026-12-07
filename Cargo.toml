@@ -18,6 +18,10 @@ members = [
     "crates/meow-bench",
     "crates/meow-cli",
 ]
+# Shared verbatim with xrust (canonical copy there); it has its own empty
+# `[workspace]`, so it is a path dependency, not a member. Check the copy
+# with `python3 crates/xcommon/sync.py --check`.
+exclude = ["crates/xcommon"]
 
 [profile.release]
 lto = true
@@ -329,6 +333,7 @@ proptest = "1"
 # default-features = false on feature-gated crates so each consumer controls
 # which optional protocols/listeners are compiled (M2.E feature-flag infra).
 meow-common = { path = "crates/meow-common", version = "0.30.0" }
+xcommon = { path = "crates/xcommon", version = "0.1.0" }
 meow-trie = { path = "crates/meow-trie", version = "0.30.0" }
 meow-wireguard = { path = "crates/meow-wireguard", version = "0.30.0" }
 meow-wgstack = { path = "crates/meow-wgstack", version = "0.30.0" }

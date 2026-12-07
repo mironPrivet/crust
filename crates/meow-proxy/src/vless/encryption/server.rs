@@ -15,8 +15,8 @@ use meow_common::{MeowError, Result};
 use meow_transport::Stream;
 
 use super::aead::{
-    blake3_sum256, create_padding, decode_length, encode_length, new_ctr, parse_padding, Aead,
-    Padding, MLKEM768_CT_LEN, MLKEM768_EK_LEN, X25519_LEN,
+    blake3_sum256, create_padding, decode_length, encode_length, new_ctr, parse_padding,
+    rand_between, Aead, Padding, MLKEM768_CT_LEN, MLKEM768_EK_LEN, X25519_LEN,
 };
 use super::client::{spawn_relay, DataPhase};
 
@@ -364,13 +364,6 @@ fn rand_array<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     rand::Rng::fill(&mut rand::rng(), &mut b[..]);
     b
-}
-
-fn rand_between(from: i64, to: i64) -> i64 {
-    if to <= from {
-        return from;
-    }
-    from + (rand::random::<u64>() % (to - from) as u64) as i64
 }
 
 fn server_err(msg: &str) -> MeowError {

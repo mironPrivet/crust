@@ -2532,6 +2532,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "x25519-dalek",
+ "xcommon",
  "yamux",
 ]
 
@@ -2549,6 +2550,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "xcommon",
  "zstd",
 ]
 
@@ -5218,6 +5220,13 @@ dependencies = [
  "getrandom 0.4.3",
  "rand_core 0.10.1",
  "zeroize",
+]
+
+[[package]]
+name = "xcommon"
+version = "0.1.0"
+dependencies = [
+ "ipnet",
 ]
 
 [[package]]

@@ -15,20 +15,18 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-const SALAMANDER_SALT_LEN: usize = 8;
+use xcommon::gecko;
+
+const SALAMANDER_SALT_LEN: usize = gecko::SALAMANDER_SALT_LEN;
 const HY2_MIN_HOP_INTERVAL_SECS: u64 = 5;
 const HY2_DEFAULT_HOP_INTERVAL_SECS: u64 = 30;
 
-/// First-byte bit of a Gecko fragment frame. It is also the QUIC long-header
-/// bit, so the sender fragments exactly the long-header (handshake) packets.
-const GECKO_FRAGMENT: u8 = 0x80;
-const GECKO_HEADER_LEN: usize = 5;
-const GECKO_MIN_CHUNKS: u8 = 2;
-const GECKO_MAX_CHUNKS: u8 = 8;
+// The Gecko frame format (header, chunking, padding sizes) is shared with
+// xrust in `xcommon::gecko`; the defaults and reassembly bounds below are
+// this client's policy.
 const GECKO_DEFAULT_MIN_PACKET: u16 = 512;
 const GECKO_DEFAULT_MAX_PACKET: u16 = 1200;
-const GECKO_MAX_PACKET: u16 = 2048;
-const GECKO_REASSEMBLY_TTL: Duration = Duration::from_secs(8);
+const GECKO_MAX_PACKET: u16 = gecko::MAX_PACKET as u16;
 /// Messages one connection reassembles at once. Only handshake packets are
 /// fragmented, so a handshake has a few in flight at most.
 const GECKO_MAX_PARTIALS: usize = 8;
@@ -212,68 +210,49 @@ impl Gecko {
     }
 
     fn encode(&mut self, packet: &[u8]) -> Wire {
-        if packet.first().is_none_or(|b| b & GECKO_FRAGMENT == 0) {
+        if !gecko::is_fragmented(packet) {
             return Wire::One(self.salamander.encode(packet));
         }
         let mut rng = rand::rng();
-        let total = rng.random_range(GECKO_MIN_CHUNKS..=GECKO_MAX_CHUNKS);
+        let total = gecko::chunk_count(rng.random());
         let msg_id = self.next_msg_id;
         self.next_msg_id = msg_id.wrapping_add(1);
-        let chunk_len = packet.len() / usize::from(total);
         let datagrams = (0..total)
             .map(|index| {
-                let start = usize::from(index) * chunk_len;
-                let end = if index + 1 == total {
-                    packet.len()
-                } else {
-                    start + chunk_len
-                };
-                let chunk = &packet[start..end];
-                let pad_len = self.pad_len(&mut rng, chunk.len());
-                let mut frame = Vec::with_capacity(GECKO_HEADER_LEN + pad_len + chunk.len());
-                frame.extend_from_slice(&[GECKO_FRAGMENT, msg_id, (index << 4) | total]);
-                frame.extend_from_slice(&(pad_len as u16).to_be_bytes());
-                frame.resize(GECKO_HEADER_LEN + pad_len, 0);
-                // Padding must be random: Salamander XORs it with a repeating
-                // key, so constant padding would show that key on the wire.
-                rng.fill_bytes(&mut frame[GECKO_HEADER_LEN..]);
-                frame.extend_from_slice(chunk);
+                let chunk = &packet[gecko::chunk_range(packet.len(), total, index)];
+                let pad_len = gecko::pad_len(
+                    self.min_packet,
+                    self.max_packet,
+                    chunk.len(),
+                    |low, high| rng.random_range(low..=high),
+                );
+                let mut frame = Vec::new();
+                gecko::write_frame(&mut frame, msg_id, index, total, pad_len, chunk, |pad| {
+                    rng.fill_bytes(pad);
+                });
                 self.salamander.encode(&frame)
             })
             .collect();
         Wire::Fragments(datagrams)
     }
 
-    /// Padding that puts the datagram (salt + header + padding + chunk) at a
-    /// random size in `[min_packet, max_packet]`; none when the chunk alone
-    /// already exceeds `max_packet`.
-    fn pad_len(&self, rng: &mut impl Rng, chunk_len: usize) -> usize {
-        let base = SALAMANDER_SALT_LEN + GECKO_HEADER_LEN + chunk_len;
-        let low = self.min_packet.max(base);
-        if low > self.max_packet {
-            return 0;
-        }
-        rng.random_range(low..=self.max_packet) - base
-    }
-
     fn decode(&mut self, datagram: &[u8], from: SocketAddr, now: Instant) -> Option<Vec<u8>> {
         let mut frame = self.salamander.decode(datagram)?;
-        if frame.first()? & GECKO_FRAGMENT == 0 {
+        if !gecko::is_fragmented(&frame) {
             return Some(frame);
         }
-        let header = frame.get(..GECKO_HEADER_LEN)?;
-        let msg_id = header[1];
-        let (index, total) = (header[2] >> 4, header[2] & 0x0f);
-        let start = GECKO_HEADER_LEN + usize::from(u16::from_be_bytes([header[3], header[4]]));
         // The official peer reads fragments into a 2048-byte buffer, so none
         // is larger; the cap bounds what junk datagrams can park here.
-        if datagram.len() > usize::from(GECKO_MAX_PACKET)
-            || !(GECKO_MIN_CHUNKS..=GECKO_MAX_CHUNKS).contains(&total)
-            || index >= total
-            || start > frame.len()
-        {
+        if datagram.len() > gecko::MAX_PACKET {
             return None;
         }
+        let gecko::Frame {
+            msg_id,
+            index,
+            total,
+            chunk,
+        } = gecko::parse_frame(&frame)?;
+        let start = frame.len() - chunk.len();
         frame.drain(..start);
         self.reassemble(
             from,
@@ -312,7 +291,7 @@ impl Gecko {
                 msg_id,
                 chunks: vec![None; total],
                 missing: total,
-                expires: now + GECKO_REASSEMBLY_TTL,
+                expires: now + gecko::REASSEMBLY_TTL,
             });
             self.partials.len() - 1
         };
@@ -517,6 +496,7 @@ fn parse_port(raw: &str) -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcommon::gecko::{FRAGMENT_FLAG as GECKO_FRAGMENT, REASSEMBLY_TTL as GECKO_REASSEMBLY_TTL};
 
     #[test]
     fn hop_ports_expansion_bounded() {

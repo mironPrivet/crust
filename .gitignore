@@ -33,3 +33,6 @@ website/node_modules
 website/.vitepress/cache
 website/.vitepress/dist
 .spec-inputs/
+
+# Standalone test builds of the shared crate (outside the workspace).
+/crates/xcommon/Cargo.lock

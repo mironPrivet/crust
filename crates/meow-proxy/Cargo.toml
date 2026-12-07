@@ -49,6 +49,9 @@ wireguard = [
 [dependencies]
 meow-common = { workspace = true }
 meow-dns = { workspace = true }
+# VLESS Encryption framing/padding, byte-context BLAKE3 and Gecko framing,
+# shared with xrust.
+xcommon = { workspace = true }
 meow-transport = { workspace = true, features = ["tls", "ws"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true, optional = true }
