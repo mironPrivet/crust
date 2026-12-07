@@ -119,6 +119,16 @@ jobs:
       - name: Doc check
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
+      # crates/xcommon is shared verbatim with xrust and has its own empty
+      # [workspace] (excluded above), so the workspace runs do not cover it.
+      # Drift against the canonical xrust copy (`crates/xcommon/sync.py
+      # --check`) needs both checkouts and is part of the release checklist.
+      - name: xcommon (shared with xrust) fmt, clippy, tests
+        run: |
+          cargo fmt --manifest-path crates/xcommon/Cargo.toml -- --check
+          cargo clippy --manifest-path crates/xcommon/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path crates/xcommon/Cargo.toml
+
   test:
     # Ubuntu 26.04, which `ubuntu-latest` is moving to, no longer packages
     # simple-obfs (installed below for the SS integration tests); return to
