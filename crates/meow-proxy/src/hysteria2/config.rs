@@ -19,6 +19,8 @@ pub struct Config {
     /// `filter`, `sudoku`, `xdns`, `xicmp`, `realm`, `xmc`), applied inside
     /// `obfs` (`salamander` / `gecko`) just as xrust does.
     pub finalmask_udp: xcommon::finalmask::udp::UdpLayers,
+    /// Optional browser QUIC / HTTP/3 transport-parameter fingerprint profile.
+    pub quic_profile: Option<xcommon::quic_fingerprint::QuicProfile>,
 }
 
 /// mihomo's `initial-/max-stream-receive-window` and

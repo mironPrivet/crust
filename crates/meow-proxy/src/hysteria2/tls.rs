@@ -94,6 +94,40 @@ fn mem_total() -> Option<u64> {
     })
 }
 
+/// Apply a browser [`xcommon::quic_fingerprint::QuicProfileSpec`] onto a `quiche::Config`.
+///
+/// When `preserve_windows` is true, explicit user flow-control window overrides
+/// are kept; otherwise the profile's `initial_max_data` and stream windows are
+/// applied directly.
+pub(crate) fn apply_quic_profile(
+    quic: &mut quiche::Config,
+    spec: &xcommon::quic_fingerprint::QuicProfileSpec,
+    preserve_windows: bool,
+    enable_dgram: bool,
+) -> std::result::Result<(), quiche::Error> {
+    quic.set_application_protos(spec.alpn)?;
+    quic.set_max_idle_timeout(spec.max_idle_timeout_ms);
+    quic.set_max_recv_udp_payload_size(spec.max_udp_payload_size.min(65527) as usize);
+    quic.set_max_send_udp_payload_size((spec.max_udp_payload_size.min(1452) as usize).max(1200));
+    if !preserve_windows {
+        quic.set_initial_max_data(spec.initial_max_data);
+        quic.set_initial_max_stream_data_bidi_local(spec.initial_max_stream_data_bidi_local);
+        quic.set_initial_max_stream_data_bidi_remote(spec.initial_max_stream_data_bidi_remote);
+        quic.set_initial_max_stream_data_uni(spec.initial_max_stream_data_uni);
+    }
+    quic.set_initial_max_streams_bidi(spec.initial_max_streams_bidi);
+    quic.set_initial_max_streams_uni(spec.initial_max_streams_uni);
+    quic.set_ack_delay_exponent(spec.ack_delay_exponent);
+    quic.set_max_ack_delay(spec.max_ack_delay_ms);
+    quic.set_active_connection_id_limit(spec.active_connection_id_limit);
+    quic.set_disable_active_migration(spec.disable_active_migration);
+    quic.grease(spec.grease_quic_bit);
+    if enable_dgram && spec.max_datagram_frame_size.is_some() {
+        quic.enable_dgram(true, DGRAM_QUEUE_LEN, DGRAM_QUEUE_LEN);
+    }
+    Ok(())
+}
+
 /// Build a client `quiche::Config` for the given hysteria2 config.
 pub fn build_quiche_config(config: &Config) -> Result<quiche::Config> {
     let mut ssl = SslContextBuilder::new(SslMethod::tls())
@@ -134,10 +168,18 @@ pub fn build_quiche_config(config: &Config) -> Result<quiche::Config> {
     quic.set_max_stream_window(w.max_stream);
     quic.set_initial_max_streams_bidi(MAX_CONCURRENT_STREAMS);
     quic.set_initial_max_streams_uni(MAX_CONCURRENT_STREAMS);
-    // hysteria2 disables the QUIC bit greasing.
+    // hysteria2 disables the QUIC bit greasing unless a browser QUIC profile is selected.
     quic.grease(false);
     // UDP relay rides QUIC datagrams.
     quic.enable_dgram(true, DGRAM_QUEUE_LEN, DGRAM_QUEUE_LEN);
+    if let Some(profile) = config.quic_profile {
+        let has_window_override = config.windows.initial_conn.is_some()
+            || config.windows.max_conn.is_some()
+            || config.windows.initial_stream.is_some()
+            || config.windows.max_stream.is_some();
+        apply_quic_profile(&mut quic, profile.spec(), has_window_override, false)
+            .map_err(|e| Error::tls(format!("quiche quic profile: {e}")))?;
+    }
     // Hysteria 2 clients run BBR or, with a bandwidth set, Brutal —
     // which quiche lacks, so meow always runs BBRv2, never a
     // loss-driven CC: quiche's default CUBIC collapses its window on
@@ -587,5 +629,131 @@ mod tests {
         .await;
         let err = result.expect_err("an unrelated leaf must be rejected");
         assert!(is_tls_alert(&err), "expected a TLS alert, got {err}");
+    }
+
+    #[test]
+    fn captured_quiche_initial_matches_all_browser_profiles() {
+        let server_cert = self_signed("hy2.example");
+        let client_addr: std::net::SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        let server_addr: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+        for profile in xcommon::quic_fingerprint::QuicProfile::ALL {
+            let spec = profile.spec();
+            let mut cfg = client_config("hy2.example", true, &server_cert.pin);
+            cfg.quic_profile = Some(profile);
+            let mut client_qcfg = build_quiche_config(&cfg).expect("build_quiche_config");
+
+            let scid = quiche::ConnectionId::from_ref(&[0x11; 8]);
+            let mut client =
+                quiche::connect(Some("hy2.example"), &scid, client_addr, server_addr, &mut client_qcfg)
+                    .expect("quiche connect");
+
+            // Feed all client Initial datagrams to a real quiche server and drive
+            // one server flight so BoringSSL parses the TLS ClientHello + QUIC
+            // transport parameters extension.
+            let mut server_qcfg = quiche::Config::with_boring_ssl_ctx_builder(
+                quiche::PROTOCOL_VERSION,
+                server_ssl(&server_cert, None),
+            )
+            .unwrap();
+            server_qcfg.set_application_protos(spec.alpn).unwrap();
+            server_qcfg.set_max_idle_timeout(30_000);
+            server_qcfg.set_initial_max_data(1 << 20);
+            server_qcfg.set_initial_max_streams_bidi(16);
+            server_qcfg.set_initial_max_streams_uni(16);
+            server_qcfg.set_initial_max_stream_data_bidi_remote(64 * 1024);
+            server_qcfg.set_initial_max_stream_data_uni(64 * 1024);
+            server_qcfg.enable_dgram(true, 16, 16);
+
+            let srv_scid = quiche::ConnectionId::from_ref(&[0x22; 8]);
+            let mut server =
+                quiche::accept(&srv_scid, None, server_addr, client_addr, &mut server_qcfg)
+                    .expect("quiche accept");
+
+            let mut saw_initial = false;
+            let mut pkt = vec![0u8; 2048];
+            while let Ok((len, _)) = client.send(&mut pkt) {
+                let initial = &mut pkt[..len];
+                assert!(initial.len() >= 1200, "RFC 9000 min Initial size");
+                let hdr = quiche::Header::from_slice(initial, quiche::MAX_CONN_ID_LEN)
+                    .expect("parse QUIC Initial header");
+                if !saw_initial {
+                    assert_eq!(hdr.ty, quiche::Type::Initial);
+                    assert_eq!(hdr.version, spec.version, "profile {:?}: QUIC version", profile);
+                    saw_initial = true;
+                }
+                server
+                    .recv(
+                        initial,
+                        quiche::RecvInfo {
+                            from: client_addr,
+                            to: server_addr,
+                        },
+                    )
+                    .expect("server recv Initial");
+            }
+            assert!(saw_initial, "expected at least one Initial datagram");
+            let _ = server.send(&mut pkt);
+
+            let tp = server
+                .peer_transport_params()
+                .expect("server decoded client transport parameters");
+            assert_eq!(tp.max_idle_timeout, spec.max_idle_timeout_ms, "profile {:?}", profile);
+            assert_eq!(tp.initial_max_data, spec.initial_max_data, "profile {:?}", profile);
+            assert_eq!(
+                tp.initial_max_stream_data_bidi_local,
+                spec.initial_max_stream_data_bidi_local,
+                "profile {:?}",
+                profile
+            );
+            assert_eq!(
+                tp.initial_max_stream_data_bidi_remote,
+                spec.initial_max_stream_data_bidi_remote,
+                "profile {:?}",
+                profile
+            );
+            assert_eq!(
+                tp.initial_max_stream_data_uni,
+                spec.initial_max_stream_data_uni,
+                "profile {:?}",
+                profile
+            );
+            assert_eq!(
+                tp.initial_max_streams_bidi,
+                spec.initial_max_streams_bidi,
+                "profile {:?}",
+                profile
+            );
+            assert_eq!(
+                tp.initial_max_streams_uni,
+                spec.initial_max_streams_uni,
+                "profile {:?}",
+                profile
+            );
+            assert_eq!(
+                tp.active_conn_id_limit,
+                spec.active_connection_id_limit,
+                "profile {:?}",
+                profile
+            );
+            assert_eq!(
+                tp.max_udp_payload_size,
+                spec.max_udp_payload_size,
+                "profile {:?}",
+                profile
+            );
+            assert_eq!(
+                tp.disable_active_migration,
+                spec.disable_active_migration,
+                "profile {:?}",
+                profile
+            );
+            assert_eq!(
+                tp.max_datagram_frame_size.is_some(),
+                spec.max_datagram_frame_size.is_some(),
+                "profile {:?}",
+                profile
+            );
+        }
     }
 }

@@ -41,6 +41,7 @@ pub struct XhttpH3Endpoint {
     _dialer: Arc<dyn TcpDialer>,
     download_opener: Option<Arc<dyn XhttpDownloadOpener>>,
     finalmask_udp: xcommon::finalmask::udp::UdpLayers,
+    quic_profile: Option<xcommon::quic_fingerprint::QuicProfile>,
     session: Arc<Mutex<Option<H3SessionHandle>>>,
 }
 
@@ -62,8 +63,30 @@ impl XhttpH3Endpoint {
             _dialer: dialer,
             download_opener: None,
             finalmask_udp: xcommon::finalmask::udp::UdpLayers::default(),
+            quic_profile: Some(xcommon::quic_fingerprint::QuicProfile::Chrome),
             session: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_quic_profile(
+        mut self,
+        profile: Option<xcommon::quic_fingerprint::QuicProfile>,
+    ) -> Self {
+        self.quic_profile = profile;
+        self
+    }
+
+    /// Resolve a `client-fingerprint` string (e.g. `"chrome"`, `"firefox"`,
+    /// `"safari"`, `"edge"`, `"random"`) into a QUIC Initial browser profile.
+    pub fn with_client_fingerprint(mut self, fingerprint: Option<&str>) -> Self {
+        if let Some(fp) = fingerprint {
+            if let Some(profile) =
+                xcommon::quic_fingerprint::QuicProfile::resolve(fp, || rand::random::<u8>())
+            {
+                self.quic_profile = Some(profile);
+            }
+        }
+        self
     }
 
     pub fn with_download_opener(mut self, opener: Arc<dyn XhttpDownloadOpener>) -> Self {
@@ -118,7 +141,7 @@ impl XhttpH3Endpoint {
             .map_err(TransportError::Io)?;
         let local = socket.local_addr().map_err(TransportError::Io)?;
 
-        let mut qcfg = build_quiche_config(self.skip_cert_verify)?;
+        let mut qcfg = build_quiche_config(self.skip_cert_verify, self.quic_profile)?;
         let mut scid_bytes = [0u8; quiche::MAX_CONN_ID_LEN];
         rand::fill(&mut scid_bytes);
         let scid = quiche::ConnectionId::from_ref(&scid_bytes);
@@ -244,7 +267,10 @@ impl XhttpDownloadOpener for XhttpH3Endpoint {
 
 // ─── quiche TLS / H3 config ───────────────────────────────────────────────────
 
-fn build_quiche_config(skip_cert_verify: bool) -> meow_transport::Result<quiche::Config> {
+fn build_quiche_config(
+    skip_cert_verify: bool,
+    quic_profile: Option<xcommon::quic_fingerprint::QuicProfile>,
+) -> meow_transport::Result<quiche::Config> {
     let mut ssl = SslContextBuilder::new(SslMethod::tls())
         .map_err(|e| TransportError::Tls(format!("xhttp h3 ssl init: {e}")))?;
     if skip_cert_verify {
@@ -264,17 +290,22 @@ fn build_quiche_config(skip_cert_verify: bool) -> meow_transport::Result<quiche:
     }
     let mut qcfg = quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, ssl)
         .map_err(|e| TransportError::Tls(format!("xhttp h3 quiche cfg: {e}")))?;
-    qcfg.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
-        .map_err(|e| TransportError::Tls(format!("xhttp h3 alpn: {e}")))?;
-    qcfg.set_max_idle_timeout(MAX_IDLE_TIMEOUT_MS);
-    qcfg.set_max_recv_udp_payload_size(MAX_UDP_PAYLOAD);
-    qcfg.set_max_send_udp_payload_size(MAX_UDP_PAYLOAD);
-    qcfg.set_initial_max_data(16 * 1024 * 1024);
-    qcfg.set_initial_max_stream_data_bidi_local(4 * 1024 * 1024);
-    qcfg.set_initial_max_stream_data_bidi_remote(4 * 1024 * 1024);
-    qcfg.set_initial_max_stream_data_uni(1024 * 1024);
-    qcfg.set_initial_max_streams_bidi(128);
-    qcfg.set_initial_max_streams_uni(16);
+    if let Some(profile) = quic_profile {
+        crate::hysteria2::tls::apply_quic_profile(&mut qcfg, profile.spec(), false, true)
+            .map_err(|e| TransportError::Tls(format!("xhttp h3 quic profile: {e}")))?;
+    } else {
+        qcfg.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .map_err(|e| TransportError::Tls(format!("xhttp h3 alpn: {e}")))?;
+        qcfg.set_max_idle_timeout(MAX_IDLE_TIMEOUT_MS);
+        qcfg.set_max_recv_udp_payload_size(MAX_UDP_PAYLOAD);
+        qcfg.set_max_send_udp_payload_size(MAX_UDP_PAYLOAD);
+        qcfg.set_initial_max_data(16 * 1024 * 1024);
+        qcfg.set_initial_max_stream_data_bidi_local(4 * 1024 * 1024);
+        qcfg.set_initial_max_stream_data_bidi_remote(4 * 1024 * 1024);
+        qcfg.set_initial_max_stream_data_uni(1024 * 1024);
+        qcfg.set_initial_max_streams_bidi(128);
+        qcfg.set_initial_max_streams_uni(16);
+    }
     Ok(qcfg)
 }
 

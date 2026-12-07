@@ -66,6 +66,9 @@ pub struct Hy2Options {
     /// Xray `finalmask.udp` per-datagram layers (`noise`, `header-*`, `mkcp-*`,
     /// `filter`, `sudoku`, `xdns`, `xicmp`, `realm`, `xmc`).
     pub finalmask_udp: xcommon::finalmask::udp::UdpLayers,
+    /// Optional browser fingerprint name (`client-fingerprint`) selecting QUIC
+    /// Initial transport parameters (Chrome / Firefox / Safari / Edge).
+    pub client_fingerprint: Option<String>,
 }
 
 impl Hy2Options {
@@ -123,6 +126,20 @@ impl Hy2Options {
             max_secs: 0,
         });
         let addr = hy2_server_addr(&self.server, self.port);
+        let quic_profile = match self.client_fingerprint.as_deref() {
+            Some(fp) if !fp.trim().is_empty() => {
+                Some(
+                    xcommon::quic_fingerprint::QuicProfile::resolve(fp, || rand::random::<u8>())
+                        .ok_or_else(|| {
+                            format!(
+                                "hysteria2[{}]: unsupported client-fingerprint '{fp}'",
+                                self.name
+                            )
+                        })?,
+                )
+            }
+            _ => None,
+        };
         let cfg = crate::hysteria2::Config {
             server_addr: addr.clone(),
             server_name: self.sni.unwrap_or_default(),
@@ -137,6 +154,7 @@ impl Hy2Options {
             fast_open: self.fast_open,
             windows: self.windows,
             finalmask_udp: self.finalmask_udp,
+            quic_profile,
         };
         Ok((addr, self.udp, cfg))
     }
@@ -528,6 +546,7 @@ mod tests {
             windows: Default::default(),
             quic_connections: None,
             finalmask_udp: Default::default(),
+            client_fingerprint: None,
         }
     }
 

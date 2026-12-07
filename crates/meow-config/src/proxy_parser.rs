@@ -1184,7 +1184,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             // kill legal group fronts at parse time. A UDP-less front
             // fails `dial_udp_conn` at runtime, closed like any other
             // endpoint bind error.
-            let adapter = parse_hysteria2(name, config, dialer)?;
+            let adapter = parse_hysteria2(name, config, dialer, global_client_fingerprint)?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter))
                     .with_node_dialer_opts(node_opts)
@@ -2347,6 +2347,7 @@ fn parse_hysteria2(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
     dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
+    global_client_fingerprint: Option<&str>,
 ) -> std::result::Result<meow_proxy::Hy2Adapter, String> {
     use meow_proxy::{Hy2HopInterval, Hy2Options};
 
@@ -2430,6 +2431,8 @@ fn parse_hysteria2(
         max_conn: window("max-connection-receive-window")?,
     };
     let quic_connections = parse_hy2_quic_connections(name, config.get("quic-connections"))?;
+    let client_fingerprint =
+        resolve_node_client_fingerprint(config, name, global_client_fingerprint, false)?;
 
     meow_proxy::Hy2Adapter::new(
         Hy2Options {
@@ -2452,6 +2455,7 @@ fn parse_hysteria2(
             windows,
             quic_connections,
             finalmask_udp,
+            client_fingerprint,
         },
         Some(Arc::clone(dialer)),
     )
@@ -3537,7 +3541,7 @@ fn parse_vless(
         let mut tls_cfg = TlsConfig::new(sni);
         tls_cfg.skip_cert_verify = skip_cert_verify;
         tls_cfg.alpn = default_transport_alpn(network, alpn);
-        tls_cfg.fingerprint = client_fingerprint;
+        tls_cfg.fingerprint = client_fingerprint.clone();
         tls_cfg.reality = reality;
 
         // ── ECH opts ────────────────────────────────────────────────────
@@ -3745,7 +3749,8 @@ fn parse_vless(
                     skip_cert_verify,
                     xhttp_cfg,
                     Arc::clone(dialer),
-                );
+                )
+                .with_client_fingerprint(client_fingerprint.as_deref());
                 let finalmask_udp = parse_finalmask_udp_opts(config)?;
                 if !finalmask_udp.is_empty() {
                     ep = ep.with_finalmask_udp(finalmask_udp);
