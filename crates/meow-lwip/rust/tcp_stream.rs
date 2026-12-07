@@ -79,29 +79,49 @@ impl AsyncRead for TcpStream {
             return Poll::Ready(Ok(()));
         }
         let mut has_read_data = false;
+        let mut recved: usize = 0;
         loop {
             match me.read_rx.poll_recv(cx) {
                 Poll::Ready(Some(data)) => {
                     if data.is_empty() {
                         // EOF marker from tcp_recv_cb.
                         me.eof = true;
+                        if recved > 0 {
+                            let _ = me.cmd_tx.send(Cmd::Recved(me.id, recved));
+                        }
                         return Poll::Ready(Ok(()));
                     }
-                    // Open the receive window for what we consumed. Ignoring
-                    // a send error is fine: the core being gone means the
-                    // pcb is gone too.
-                    let _ = me.cmd_tx.send(Cmd::Recved(me.id, data.len()));
+                    // Coalesce window credit across every chunk pulled in this
+                    // poll into one `Cmd::Recved` send.
+                    recved += data.len();
                     let to_read = min(buf.remaining(), data.len());
                     buf.put_slice(&data[..to_read]);
                     has_read_data = true;
                     if to_read < data.len() {
                         me.leftover.extend_from_slice(&data[to_read..]);
+                        let _ = me.cmd_tx.send(Cmd::Recved(me.id, recved));
+                        return Poll::Ready(Ok(()));
+                    }
+                    if buf.remaining() == 0 {
+                        let _ = me.cmd_tx.send(Cmd::Recved(me.id, recved));
                         return Poll::Ready(Ok(()));
                     }
                 }
                 // Channel closed without EOF: tcp_err_cb dropped the sender.
-                Poll::Ready(None) => return Poll::Ready(Err(broken_pipe())),
+                Poll::Ready(None) => {
+                    if recved > 0 {
+                        let _ = me.cmd_tx.send(Cmd::Recved(me.id, recved));
+                    }
+                    return if has_read_data {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Ready(Err(broken_pipe()))
+                    };
+                }
                 Poll::Pending => {
+                    if recved > 0 {
+                        let _ = me.cmd_tx.send(Cmd::Recved(me.id, recved));
+                    }
                     return if has_read_data {
                         Poll::Ready(Ok(()))
                     } else {

@@ -3,7 +3,10 @@ use std::{io, pin::Pin};
 use futures::sink::Sink;
 use futures::stream::Stream;
 use futures::task::{Context, Poll};
-use tokio::sync::{mpsc::Receiver, watch};
+use tokio::sync::{
+    mpsc::{error::TrySendError, Receiver, Sender},
+    watch,
+};
 use tokio_util::sync::PollSender;
 
 use super::core::LwipCore;
@@ -36,7 +39,7 @@ impl NetStack {
     /// Use the TUN device's MTU for both IP families. Values below the
     /// IPv6 minimum (1280) are rejected before touching the global stack.
     pub fn with_mtu(mtu: u16) -> Result<(Self, TcpListener, Box<UdpSocket>), Error> {
-        Self::with_buffer_size_and_mtu(512, 64, mtu)
+        Self::with_buffer_size_and_mtu(2048, 512, mtu)
     }
 
     /// Build the stack and spawn the single-owner core task on the current
@@ -82,6 +85,61 @@ impl NetStack {
     /// constructing a successor generation.
     pub fn core_done(&self) -> watch::Receiver<bool> {
         self.done_rx.clone()
+    }
+
+    /// Split into independent lock-free ingress/egress channel handles.
+    ///
+    /// Unlike `futures::StreamExt::split`, which wraps `NetStack` in a shared
+    /// `BiLock` mutex between the inbound and outbound pumps, `split_io` hands
+    /// each pump its own underlying mpsc half with batch `recv_many` and
+    /// `try_send` support. Dropping [`StackIngress`] closes the core's ingress
+    /// channel and triggers deterministic teardown just like dropping
+    /// `NetStack`.
+    pub fn split_io(self) -> (StackIngress, StackEgress) {
+        let tx = self.ingress.get_ref().cloned();
+        drop(self.ingress);
+        (StackIngress { tx }, StackEgress { rx: self.egress_rx })
+    }
+}
+
+/// Lock-free ingress half returned by [`NetStack::split_io`].
+pub struct StackIngress {
+    tx: Option<Sender<Vec<u8>>>,
+}
+
+impl StackIngress {
+    /// Enqueue one IP frame without awaiting when buffer space is available.
+    pub fn try_send(&self, frame: Vec<u8>) -> Result<(), TrySendError<Vec<u8>>> {
+        match &self.tx {
+            Some(tx) => tx.try_send(frame),
+            None => Err(TrySendError::Closed(frame)),
+        }
+    }
+
+    /// Enqueue one IP frame, awaiting backpressure if the ingress queue is full.
+    pub async fn send(&self, frame: Vec<u8>) -> io::Result<()> {
+        let Some(tx) = &self.tx else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "netstack core gone",
+            ));
+        };
+        tx.send(frame)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "netstack core gone"))
+    }
+}
+
+/// Lock-free egress half returned by [`NetStack::split_io`].
+pub struct StackEgress {
+    rx: Receiver<Vec<u8>>,
+}
+
+impl StackEgress {
+    /// Receive up to `limit` egress IP frames into `buf` in a single wakeup.
+    /// Returns `0` only when the netstack core has exited.
+    pub async fn recv_many(&mut self, buf: &mut Vec<Vec<u8>>, limit: usize) -> usize {
+        self.rx.recv_many(buf, limit).await
     }
 }
 

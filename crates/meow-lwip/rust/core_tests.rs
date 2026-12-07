@@ -781,3 +781,130 @@ async fn tcp_replies_obey_mtu() {
             .unwrap();
     }
 }
+
+/// Exercises the lock-free `NetStack::split_io()` batching path (`try_send` +
+/// `recv_many`), large writes exceeding `u16::MAX` under `LWIP_WND_SCALE`,
+/// coalesced `Cmd::Recved` on multi-segment reads, and deterministic teardown
+/// on dropping `StackIngress`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_io_batched_bulk_transfer_and_teardown() {
+    const PORT: u16 = 46000;
+    const BULK_LEN: usize = 96 * 1024; // > u16::MAX, exercises chunk clamping + windowing
+
+    let _serial = STACK_LOCK.lock().await;
+    let (stack, mut listener, _udp) = NetStack::with_mtu(1500).unwrap();
+    let mut core_done = stack.core_done();
+    let (ingress, mut egress) = stack.split_io();
+
+    // Handshake via StackIngress::try_send + StackEgress::recv_many.
+    ingress
+        .try_send(tcp_frame(PORT, CLIENT_ISN, 0, SYN, &[]))
+        .unwrap();
+    let mut batch = Vec::with_capacity(64);
+    let syn_ack = loop {
+        batch.clear();
+        let n = timeout(STEP_TIMEOUT, egress.recv_many(&mut batch, 64))
+            .await
+            .expect("SYN-ACK timed out");
+        assert!(n > 0, "egress closed before SYN-ACK");
+        if let Some(seg) = batch
+            .iter()
+            .filter_map(|f| parse(f))
+            .find(|s| s.dport == PORT && s.flags & (SYN | ACK) == SYN | ACK)
+        {
+            break seg;
+        }
+    };
+    let server_isn = syn_ack.seq;
+    let mut peer_seq = CLIENT_ISN + 1;
+    let peer_ack = server_isn.wrapping_add(1);
+    ingress
+        .try_send(tcp_frame(PORT, peer_seq, peer_ack, ACK, &[]))
+        .unwrap();
+
+    let (mut stream, _, _) = timeout(STEP_TIMEOUT, listener.next())
+        .await
+        .expect("accept timed out")
+        .expect("listener closed");
+
+    // Client -> lwIP burst (16 segments back-to-back) to exercise core batch
+    // drain and TcpStream::poll_read coalesced Cmd::Recved.
+    let mut expected_in = Vec::with_capacity(16 * 1024);
+    for i in 0..16u8 {
+        let seg = vec![i; 1024];
+        expected_in.extend_from_slice(&seg);
+        ingress
+            .send(tcp_frame(PORT, peer_seq, peer_ack, PSH | ACK, &seg))
+            .await
+            .unwrap();
+        peer_seq = peer_seq.wrapping_add(seg.len() as u32);
+    }
+    let mut got_in = vec![0u8; expected_in.len()];
+    timeout(STEP_TIMEOUT, stream.read_exact(&mut got_in))
+        .await
+        .expect("bulk read timed out")
+        .unwrap();
+    assert_eq!(got_in, expected_in);
+
+    // lwIP -> client bulk write > 64 KiB, drained in batches via recv_many.
+    let payload: Vec<u8> = (0..BULK_LEN).map(|i| (i % 251) as u8).collect();
+    let write_task = tokio::spawn({
+        let payload = payload.clone();
+        async move {
+            stream.write_all(&payload).await.unwrap();
+            stream
+        }
+    });
+
+    let mut received = vec![0u8; BULK_LEN];
+    let mut high_water = peer_ack;
+    let deadline = Instant::now() + STEP_TIMEOUT;
+    loop {
+        let covered = high_water.wrapping_sub(peer_ack) as usize;
+        if covered >= BULK_LEN {
+            break;
+        }
+        batch.clear();
+        let n = timeout_at(deadline, egress.recv_many(&mut batch, 64))
+            .await
+            .expect("bulk egress timed out");
+        assert!(n > 0, "egress closed mid-transfer");
+        let mut advanced = false;
+        for frame in &batch {
+            if let Some(seg) = parse(frame) {
+                if seg.dport == PORT && seg.len > 0 {
+                    let ihl = usize::from(frame[0] & 0x0f) * 4;
+                    let total = usize::from(u16::from_be_bytes([frame[2], frame[3]]));
+                    let doff = usize::from(frame[ihl + 12] >> 4) * 4;
+                    let data = &frame[ihl + doff..total];
+                    let off = seg.seq.wrapping_sub(peer_ack) as usize;
+                    if off + data.len() <= BULK_LEN {
+                        received[off..off + data.len()].copy_from_slice(data);
+                    }
+                    let end = seg.seq.wrapping_add(seg.len as u32);
+                    if end.wrapping_sub(high_water) as i32 > 0 {
+                        high_water = end;
+                        advanced = true;
+                    }
+                }
+            }
+        }
+        if advanced {
+            ingress
+                .send(tcp_frame(PORT, peer_seq, high_water, ACK, &[]))
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(received, payload);
+
+    let stream = write_task.await.unwrap();
+    drop(stream);
+    drop(listener);
+    // Dropping StackIngress closes ingress_rx and triggers core teardown.
+    drop(ingress);
+    timeout(STEP_TIMEOUT, core_done.wait_for(|done| *done))
+        .await
+        .expect("core teardown timed out")
+        .unwrap();
+}

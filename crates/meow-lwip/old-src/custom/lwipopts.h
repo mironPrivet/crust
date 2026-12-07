@@ -98,18 +98,31 @@
 #define LWIP_CHKSUM_ALGORITHM 3
 
 #define TCP_MSS 1460
-#define TCP_WND (32 * TCP_MSS)
-#define TCP_SND_BUF (16 * TCP_MSS)
-
 #if defined __APPLE__
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
+#define LWIP_WND_SCALE 0
+#define TCP_RCV_SCALE 0
+#define TCP_WND (32 * TCP_MSS)
+#define TCP_SND_BUF (16 * TCP_MSS)
 #define MEM_SIZE (512 * 1024)
 #else
-#define MEM_SIZE (2 * 1024 * 1024)
+#define LWIP_WND_SCALE 1
+#define TCP_RCV_SCALE 4
+#define TCP_WND (256 * TCP_MSS)
+#define TCP_SND_BUF (128 * TCP_MSS)
+#define TCP_SNDLOWAT (16 * TCP_MSS)
+#define TCP_WND_UPDATE_THRESHOLD (16 * TCP_MSS)
+#define MEM_SIZE (8 * 1024 * 1024)
 #endif
 #else
-#define MEM_SIZE (2 * 1024 * 1024)
+#define LWIP_WND_SCALE 1
+#define TCP_RCV_SCALE 4
+#define TCP_WND (256 * TCP_MSS)
+#define TCP_SND_BUF (128 * TCP_MSS)
+#define TCP_SNDLOWAT (16 * TCP_MSS)
+#define TCP_WND_UPDATE_THRESHOLD (16 * TCP_MSS)
+#define MEM_SIZE (8 * 1024 * 1024)
 #endif
 
 #define MEMP_NUM_TCP_SEG 4096
