@@ -44,6 +44,7 @@ pub mod nftset;
 pub mod outbound_iface;
 pub mod process_lookup;
 pub mod protocol_clock;
+pub mod reactive_health;
 pub mod replay_window;
 pub mod rule;
 pub mod sniffer;
@@ -93,6 +94,7 @@ pub use process_lookup::{
     ProcessLookupMode, ProcessLookupPolicy,
 };
 pub use protocol_clock::{protocol_now, set_protocol_offset_ns};
+pub use reactive_health::{DialFailureKind, ReactiveHealth};
 pub use replay_window::ReplayWindow;
 pub use rule::{MatchDemand, Rule, RuleMatchHelper, RuleType, TargetCheck, TargetProbe};
 pub use sniffer::SnifferConfig;

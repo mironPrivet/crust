@@ -3,6 +3,7 @@ use crate::conn::{ProxyConn, ProxyPacketConn};
 use crate::error::Result;
 use crate::metadata::Metadata;
 use crate::network::Network;
+use crate::reactive_health::{DialFailureKind, ReactiveHealth};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -222,7 +223,8 @@ impl NodeHintSlot {
     }
 }
 
-/// Per-adapter liveness + rolling delay history + cached server overload hint.
+/// Per-adapter liveness + rolling delay history + cached server overload hint +
+/// reactive telemetry (EWMA latency, spike detection, loss/handshake stability).
 /// Owned by every concrete adapter and accessed via [`ProxyAdapter::health`].
 /// Writers use interior mutability so the trait method can return `&ProxyHealth`.
 pub struct ProxyHealth {
@@ -230,6 +232,7 @@ pub struct ProxyHealth {
     history: RwLock<VecDeque<DelayHistory>>,
     max_history: usize,
     hint: Arc<NodeHintSlot>,
+    reactive: ReactiveHealth,
 }
 
 impl ProxyHealth {
@@ -239,7 +242,37 @@ impl ProxyHealth {
             history: RwLock::new(VecDeque::new()),
             max_history: 10,
             hint: Arc::new(NodeHintSlot::new()),
+            reactive: ReactiveHealth::new(),
         }
+    }
+
+    /// Per-node reactive health telemetry (EWMA, spike, loss, handshake stability).
+    pub fn reactive(&self) -> &ReactiveHealth {
+        &self.reactive
+    }
+
+    /// Record a successful live dial, optionally with its duration in ms.
+    pub fn record_dial_success(&self, dial_ms: Option<u32>) {
+        self.reactive.record_dial_success(dial_ms);
+    }
+
+    /// Record a non-exempt live dial failure for reactive scoring/cooldown.
+    pub fn record_dial_failure(&self, kind: DialFailureKind) {
+        self.reactive.record_dial_failure(kind);
+    }
+
+    /// Whether the node is currently overloaded/draining (from server hints)
+    /// OR reactively degraded (hard-failure cooldown, sharp RTT spike, high
+    /// loss rate, or TLS/QUIC handshake instability).
+    pub fn is_degraded_or_overloaded(&self) -> bool {
+        self.hint.is_overloaded_or_draining() || self.reactive.is_degraded()
+    }
+
+    /// Unified selection score (ms, lower is better) combining EWMA ping,
+    /// server overload hints, RTT spike penalty, loss rate, TLS/QUIC handshake
+    /// instability, and active reactive cooldown. Preserves `0` for unprobed.
+    pub fn effective_score_u32(&self, measured_ms: u16) -> u32 {
+        self.reactive.effective_score(measured_ms, &self.hint)
     }
 
     /// Cloneable handle to this node's cached server overload hint slot.
@@ -326,6 +359,7 @@ impl ProxyHealth {
             history.pop_front();
         }
         self.alive.store(delay > 0, Ordering::Relaxed);
+        self.reactive.record_probe_delay(delay);
     }
 
     pub fn state(&self) -> ProxyState {
