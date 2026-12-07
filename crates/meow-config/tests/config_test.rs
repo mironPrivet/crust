@@ -4398,6 +4398,7 @@ strict-bogus-key: 1
             "geox-url",
             "global-client-fingerprint",
             "global-ua",
+            "hints",
             "hosts",
             "interface-name",
             "ipv6",
