@@ -87,6 +87,11 @@ simple-obfs = ["dep:base64", "dep:rand"]
 # `SO_RCVBUF`/`SO_SNDBUF`/`TOS` plumbing — the only socket2 consumer here).
 # Used by the hysteria2 QUIC driver.
 datagram = ["dep:socket2"]
+# finalmask: Xray `finalmask.tcp` masks other than `fragment` (noise,
+# header-custom, header/http, header/dns, filter, sudoku, realm, xmc) and the
+# crust crypto the UDP layers use too. The masks are in `xcommon`, shared
+# with xrust.
+finalmask = ["dep:xcommon", "dep:serde_json", "dep:rand"]
 
 [dependencies]
 # certificate decompression (RFC 8879) for the native browser-hello TLS path
@@ -122,6 +127,10 @@ x25519-dalek = { workspace = true, optional = true }
 # HKDF chain and Finished intermediates).  zeroize's volatile-write Drop is
 # the part a plain `fill(0)` cannot guarantee the compiler keeps.
 zeroize = { version = "1.9", optional = true }
+
+# finalmask feature: the masks shared with xrust, and their JSON settings.
+xcommon = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 # `SO_RCVBUF`/`SO_SNDBUF`/`TOS` on the datagram `UdpSocket` impl
 # (`sockbuf`/`dscp`); pulled in by the `datagram` feature.
