@@ -648,6 +648,7 @@ mod tests {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            hint_slot: None,
         };
         (VisionConn::new(vless, UUID), server)
     }

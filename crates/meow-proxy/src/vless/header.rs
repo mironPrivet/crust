@@ -109,10 +109,25 @@ pub(crate) enum Cmd {
 /// Caller must have validated domain length (≤ 255 bytes) before calling.
 ///
 /// upstream: transport/vless/encoding.go::EncodeRequestHeader
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_request(
     dst: &mut BytesMut,
     uuid_bytes: &[u8; 16],
     flow: Option<&str>,
+    cmd: Cmd,
+    dst_port: u16,
+    addr: &VlessAddr,
+) {
+    encode_request_with_hints(dst, uuid_bytes, flow, 0, cmd, dst_port, addr);
+}
+
+/// Encode a VLESS request header into `dst`, optionally advertising In-Band
+/// Hints capability (`hint_cap = xcommon::hints::CAP_V1`) in Protobuf field 14.
+pub(crate) fn encode_request_with_hints(
+    dst: &mut BytesMut,
+    uuid_bytes: &[u8; 16],
+    flow: Option<&str>,
+    hint_cap: u8,
     cmd: Cmd,
     dst_port: u16,
     addr: &VlessAddr,
@@ -124,7 +139,7 @@ pub(crate) fn encode_request(
     dst.put_slice(uuid_bytes);
 
     // addon (shared with the Mux request encoder below)
-    put_flow_addon(dst, flow);
+    put_request_addons(dst, flow, hint_cap);
 
     // command
     dst.put_u8(cmd as u8);
@@ -151,20 +166,23 @@ pub(crate) fn encode_request(
     }
 }
 
-/// Append the flow addon block (length byte + protobuf blob, if any).
+/// Append the request addon block (length byte + protobuf blob, if any).
 ///
-/// NOT prost — two hardcoded bytes + string copy (spec §Addon encoding).
-fn put_flow_addon(dst: &mut BytesMut, flow: Option<&str>) {
-    match flow {
-        Some("xtls-rprx-vision") => {
-            dst.put_u8(18); // addon_length = 18
-            dst.put_u8(0x0A); // protobuf field 1, wire type 2
-            dst.put_u8(0x10); // varint 16  (len("xtls-rprx-vision") = 16)
-            dst.put_slice(b"xtls-rprx-vision");
-        }
-        _ => {
-            dst.put_u8(0x00); // addon_length = 0
-        }
+/// Uses `xcommon::hints::encode_request_addons` so wire bytes stay identical
+/// between `xrust` and `crust`:
+/// - `hint_cap == 0` and `flow == None` → `[0x00]` (stock Xray)
+/// - `hint_cap == 0` and `flow == Some("xtls-rprx-vision")` → `[18, 0x0A, 0x10, b"xtls-rprx-vision"]`
+/// - `hint_cap == CAP_V1` → appends Protobuf field 14 (`[0x70, 0x01]`).
+fn put_request_addons(dst: &mut BytesMut, flow: Option<&str>, hint_cap: u8) {
+    let flow_wire = match flow {
+        Some("xtls-rprx-vision") => "xtls-rprx-vision",
+        _ => "",
+    };
+    let addons = xcommon::hints::encode_request_addons(flow_wire, hint_cap);
+    debug_assert!(addons.len() <= u8::MAX as usize);
+    dst.put_u8(addons.len() as u8);
+    if !addons.is_empty() {
+        dst.put_slice(&addons);
     }
 }
 
@@ -177,10 +195,22 @@ fn put_flow_addon(dst: &mut BytesMut, flow: Option<&str>) {
 /// vless/protocol.go::ReadRequest mirrors it by skipping the address parse
 /// for `CommandMux`.
 #[cfg(feature = "mux")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_mux_request(dst: &mut BytesMut, uuid_bytes: &[u8; 16], flow: Option<&str>) {
+    encode_mux_request_with_hints(dst, uuid_bytes, flow, 0);
+}
+
+/// Encode a VLESS Mux.Cool session request with optional In-Band Hints capability.
+#[cfg(feature = "mux")]
+pub(crate) fn encode_mux_request_with_hints(
+    dst: &mut BytesMut,
+    uuid_bytes: &[u8; 16],
+    flow: Option<&str>,
+    hint_cap: u8,
+) {
     dst.put_u8(0x00); // version
     dst.put_slice(uuid_bytes);
-    put_flow_addon(dst, flow);
+    put_request_addons(dst, flow, hint_cap);
     dst.put_u8(Cmd::Mux as u8); // command — signals the Mux.Cool session
 }
 
@@ -473,5 +503,40 @@ mod tests {
             ..Default::default()
         };
         assert!(addr_from_metadata(&m).is_ok());
+    }
+
+    #[test]
+    fn header_encode_with_hints_advertises_cap_v1() {
+        let mut plain = BytesMut::new();
+        encode_request_with_hints(
+            &mut plain,
+            &TEST_UUID,
+            None,
+            xcommon::hints::CAP_V1,
+            Cmd::Tcp,
+            443,
+            &VlessAddr::Ipv4([1, 2, 3, 4]),
+        );
+        // addon_length = 2, addon = [0x70, 0x01], cmd = 0x01
+        assert_eq!(plain[17], 2);
+        assert_eq!(&plain[18..20], &[0x70, 0x01]);
+        assert_eq!(plain[20], 0x01);
+
+        let mut vision = BytesMut::new();
+        encode_request_with_hints(
+            &mut vision,
+            &TEST_UUID,
+            Some("xtls-rprx-vision"),
+            xcommon::hints::CAP_V1,
+            Cmd::Tcp,
+            443,
+            &VlessAddr::Ipv4([1, 2, 3, 4]),
+        );
+        // addon_length = 20 (18 vision + 2 hints_cap)
+        assert_eq!(vision[17], 20);
+        let decoded = xcommon::hints::decode_request_addons(&vision[18..38]).unwrap();
+        assert_eq!(decoded.flow, "xtls-rprx-vision");
+        assert_eq!(decoded.hint_cap, xcommon::hints::CAP_V1);
+        assert_eq!(vision[38], 0x01);
     }
 }
