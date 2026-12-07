@@ -1464,7 +1464,14 @@ async fn build_policy_resolvers(
                     // Fail closed: an unproxied client here would silently
                     // dial a `respect-rules` upstream direct, which is the
                     // one thing the flag must never do.
-                    None if respect_rules => {
+                    None if respect_rules
+                        && !matches!(
+                            entry.url,
+                            NameServerUrl::RCode { .. }
+                                | NameServerUrl::System
+                                | NameServerUrl::Dhcp { .. }
+                        ) =>
+                    {
                         rule_routed = true;
                         Some(
                             proxy_registry
@@ -1543,9 +1550,17 @@ fn apply_respect_rules(entries: Vec<NameServerEntry>) -> Vec<NameServerEntry> {
     entries
         .into_iter()
         .map(|mut entry| {
-            // An explicit tag is the operator's own route decision; `rcode://`
-            // entries never dial at all.
-            if entry.proxy.is_none() && !matches!(entry.url, NameServerUrl::RCode { .. }) {
+            // An explicit tag is the operator's own route decision; `rcode://`,
+            // `system`, and `dhcp://<iface>` entries are local/interface-bound
+            // and must not be rerouted by `respect-rules`.
+            if entry.proxy.is_none()
+                && !matches!(
+                    entry.url,
+                    NameServerUrl::RCode { .. }
+                        | NameServerUrl::System
+                        | NameServerUrl::Dhcp { .. }
+                )
+            {
                 entry.proxy = Some(meow_dns::RESPECT_RULES_PROXY.to_string());
             }
             entry
@@ -5676,5 +5691,62 @@ dns:
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn system_and_dhcp_upstreams_parse_and_skip_respect_rules() {
+        let yaml = r#"
+dns:
+  enable: true
+  respect-rules: true
+  proxy-server-nameserver:
+    - system
+  default-nameserver:
+    - system
+    - dhcp://eth0
+  nameserver:
+    - system
+    - dhcp://eth0
+    - dhcp://system
+  nameserver-policy:
+    '+.corp.local': 'dhcp://eth0'
+    '+.home.arpa': 'system'
+"#;
+        let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let cfg = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let labels: Vec<String> = cfg
+            .resolver
+            .main_nameservers()
+            .iter()
+            .map(|c| c.upstream_label())
+            .collect();
+        assert_eq!(labels, vec!["system", "dhcp://eth0", "dhcp://system"]);
+        // Neither `system` nor `dhcp://` should be wrapped in RESPECT_RULES_PROXY.
+        for client in cfg.resolver.main_nameservers() {
+            assert!(
+                !client.is_proxied(),
+                "{} must not be wrapped in respect-rules proxy",
+                client.upstream_label()
+            );
+        }
+        let policy = cfg.resolver.nameserver_policy().unwrap();
+        assert_eq!(
+            policy.lookup("a.corp.local").unwrap().nameservers[0].upstream_label(),
+            "dhcp://eth0"
+        );
+        assert_eq!(
+            policy.lookup("a.home.arpa").unwrap().nameservers[0].upstream_label(),
+            "system"
+        );
     }
 }
