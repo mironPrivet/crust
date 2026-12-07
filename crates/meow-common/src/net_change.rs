@@ -431,10 +431,12 @@ mod linux {
                 let current = snapshot();
                 if is_change(baseline.as_ref(), current.as_ref(), &events) {
                     tracing::info!(
-                        "network changed ({} rtnetlink events): {:?} -> {:?}",
+                        "network changed ({} rtnetlink events): defaults {:?} addrs {:?} -> defaults {:?} addrs {:?}",
                         events.messages,
                         baseline.as_ref().map(|f| &f.defaults),
-                        current.as_ref().map(|f| &f.defaults)
+                        baseline.as_ref().map(|f| &f.addrs),
+                        current.as_ref().map(|f| &f.defaults),
+                        current.as_ref().map(|f| &f.addrs),
                     );
                     notify(ChangeSource::Os);
                 }
