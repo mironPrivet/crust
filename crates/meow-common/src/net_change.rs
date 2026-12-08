@@ -32,18 +32,23 @@
 //!   callback (Android `ConnectivityManager.NetworkCallback`, iOS
 //!   `NWPathMonitor`), exposed over the REST API as
 //!   `POST /network/changed`. Fires immediately (0 ms).
-//! - [`spawn_monitor`] — on Linux, an rtnetlink listener (link, address and
-//!   route groups, IPv4 and IPv6). Event bursts are coalesced with a
-//!   trailing-edge debounce ([`DEFAULT_DEBOUNCE`], capped at
-//!   [`DEFAULT_MAX_DEBOUNCE`]), then a fingerprint of the network the host
-//!   actually uses — main-table default routes (interface, index, gateway)
-//!   and the addresses of those interfaces — is compared with the previous
-//!   one. Only a different fingerprint, or a default-route interface whose
-//!   link went down inside the window (a flap to another access point that
-//!   restored identical addresses), counts as a change. Unrelated churn
-//!   (a Docker veth, the engine's own TUN device and its policy-table or
-//!   split `/1` routes) does not. Elsewhere the monitor is unsupported and
-//!   [`notify`] is the only source.
+//! - [`spawn_monitor`] — native OS network-change monitor:
+//!   - **Linux / Android**: rtnetlink listener (link, address and route groups,
+//!     IPv4 and IPv6). Event bursts are coalesced with a trailing-edge debounce
+//!     ([`DEFAULT_DEBOUNCE`], capped at [`DEFAULT_MAX_DEBOUNCE`]), then a
+//!     fingerprint of the network the host actually uses — main-table default
+//!     routes (interface, index, gateway) and the addresses of those interfaces
+//!     — is compared with the previous one. Only a different fingerprint, or a
+//!     default-route interface whose link went down inside the window (a flap to
+//!     another access point that restored identical addresses), counts as a
+//!     change. Unrelated churn (a Docker veth, the engine's own TUN device and
+//!     its policy-table or split `/1` routes) does not.
+//!   - **Windows**: IP Helper API callbacks (`NotifyIpInterfaceChange` and
+//!     `NotifyRouteChange2`, cancelled via `CancelMibChangeNotify2` on drop),
+//!     coalesced with the same trailing-edge debounce.
+//!   - **macOS**: non-blocking `PF_ROUTE` raw routing socket via Tokio's
+//!     `AsyncFd`, coalesced with the same trailing-edge debounce.
+//!   - Elsewhere the monitor is unsupported and [`notify`] is the only source.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -126,9 +131,11 @@ impl Drop for MonitorHandle {
 }
 
 /// Start the OS network monitor on the current Tokio runtime with the
-/// default debounce. Errors with `Unsupported` off Linux, or with the
-/// socket error when rtnetlink is not available (e.g. an Android app
-/// sandbox) — callers then rely on [`notify`].
+/// default debounce. Supported on Linux/Android (`rtnetlink`), Windows
+/// (`NotifyIpInterfaceChange` / `NotifyRouteChange2`), and macOS (`PF_ROUTE`).
+/// Errors with `Unsupported` on other platforms, or with the OS error when
+/// registration is not permitted (e.g. an Android app sandbox) — callers then
+/// rely on [`notify`].
 pub fn spawn_monitor() -> std::io::Result<MonitorHandle> {
     spawn_monitor_with(DEFAULT_DEBOUNCE, DEFAULT_MAX_DEBOUNCE)
 }
@@ -144,12 +151,29 @@ pub fn spawn_monitor_with(
         let task = tokio::spawn(monitor.run(debounce, max_debounce));
         Ok(MonitorHandle { task })
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(target_os = "windows")]
+    {
+        let monitor = windows::Monitor::open()?;
+        let task = tokio::spawn(monitor.run(debounce, max_debounce));
+        Ok(MonitorHandle { task })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let monitor = macos::Monitor::open()?;
+        let task = tokio::spawn(monitor.run(debounce, max_debounce));
+        Ok(MonitorHandle { task })
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "windows",
+        target_os = "macos"
+    )))]
     {
         let _ = (debounce, max_debounce);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "network change monitor is implemented on Linux only; use notify()",
+            "network change monitor is not implemented on this OS; use notify()",
         ))
     }
 }
@@ -271,6 +295,44 @@ pub fn parse_rtnetlink(buf: &[u8], summary: &mut EventSummary) {
         }
         off += (len + 3) & !3;
     }
+}
+
+/// Parse one buffer of BSD `PF_ROUTE` messages (`rt_msghdr` / `if_msghdr` /
+/// `ifa_msghdr`) and count network-relevant events (route, address, link).
+pub fn parse_bsd_route(buf: &[u8]) -> usize {
+    const RTM_ADD: u8 = 0x1;
+    const RTM_DELETE: u8 = 0x2;
+    const RTM_CHANGE: u8 = 0x3;
+    const RTM_REDIRECT: u8 = 0x6;
+    const RTM_NEWADDR: u8 = 0xc;
+    const RTM_DELADDR: u8 = 0xd;
+    const RTM_IFINFO: u8 = 0xe;
+    const RTM_IFANNOUNCE: u8 = 0x11;
+
+    let mut off = 0usize;
+    let mut relevant = 0usize;
+    while off + 4 <= buf.len() {
+        let len = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
+        let ty = buf[off + 3];
+        if len < 4 || off.saturating_add(len) > buf.len() {
+            break;
+        }
+        if matches!(
+            ty,
+            RTM_ADD
+                | RTM_DELETE
+                | RTM_CHANGE
+                | RTM_REDIRECT
+                | RTM_NEWADDR
+                | RTM_DELADDR
+                | RTM_IFINFO
+                | RTM_IFANNOUNCE
+        ) {
+            relevant += 1;
+        }
+        off = off.saturating_add(len);
+    }
+    relevant
 }
 
 /// Whether a debounced burst is a real network change.
@@ -538,6 +600,293 @@ mod linux {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod windows {
+    use super::{notify, ChangeSource};
+    use std::ffi::c_void;
+    use std::io;
+    use std::ptr;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio::time::Instant;
+    use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        CancelMibChangeNotify2, NotifyIpInterfaceChange, NotifyRouteChange2, MIB_IPFORWARD_ROW2,
+        MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+
+    struct CallbackCtx {
+        tx: mpsc::Sender<()>,
+    }
+
+    unsafe extern "system" fn on_ip_interface_change(
+        caller_context: *const c_void,
+        _row: *const MIB_IPINTERFACE_ROW,
+        _notification_type: MIB_NOTIFICATION_TYPE,
+    ) {
+        if caller_context.is_null() {
+            return;
+        }
+        // SAFETY: `caller_context` points to a heap-allocated `CallbackCtx`
+        // kept alive until `CancelMibChangeNotify2` completes in `NotifyGuard::drop`.
+        let ctx = unsafe { &*caller_context.cast::<CallbackCtx>() };
+        let _ = ctx.tx.try_send(());
+    }
+
+    unsafe extern "system" fn on_route_change(
+        caller_context: *const c_void,
+        _row: *const MIB_IPFORWARD_ROW2,
+        _notification_type: MIB_NOTIFICATION_TYPE,
+    ) {
+        if caller_context.is_null() {
+            return;
+        }
+        // SAFETY: `caller_context` points to a heap-allocated `CallbackCtx`
+        // kept alive until `CancelMibChangeNotify2` completes in `NotifyGuard::drop`.
+        let ctx = unsafe { &*caller_context.cast::<CallbackCtx>() };
+        let _ = ctx.tx.try_send(());
+    }
+
+    struct NotifyGuard {
+        iface_handle: HANDLE,
+        route_handle: HANDLE,
+        ctx_ptr: *mut CallbackCtx,
+    }
+
+    // SAFETY: Handles are OS notification tokens cancelled via `CancelMibChangeNotify2`;
+    // `CallbackCtx` holds only `mpsc::Sender<()>` which is `Send + Sync`.
+    unsafe impl Send for NotifyGuard {}
+
+    impl Drop for NotifyGuard {
+        fn drop(&mut self) {
+            // Cancel both notifications FIRST; MSDN guarantees `CancelMibChangeNotify2`
+            // waits for any in-flight callback to return before returning.
+            if !self.iface_handle.is_null() {
+                // SAFETY: valid handle returned by `NotifyIpInterfaceChange`.
+                unsafe {
+                    CancelMibChangeNotify2(self.iface_handle);
+                }
+                self.iface_handle = ptr::null_mut();
+            }
+            if !self.route_handle.is_null() {
+                // SAFETY: valid handle returned by `NotifyRouteChange2`.
+                unsafe {
+                    CancelMibChangeNotify2(self.route_handle);
+                }
+                self.route_handle = ptr::null_mut();
+            }
+            if !self.ctx_ptr.is_null() {
+                // SAFETY: all callbacks referencing `ctx_ptr` have been cancelled above.
+                unsafe {
+                    drop(Box::from_raw(self.ctx_ptr));
+                }
+                self.ctx_ptr = ptr::null_mut();
+            }
+        }
+    }
+
+    pub(super) struct Monitor {
+        rx: mpsc::Receiver<()>,
+        _guard: NotifyGuard,
+    }
+
+    impl Monitor {
+        pub(super) fn open() -> io::Result<Self> {
+            let (tx, rx) = mpsc::channel::<()>(32);
+            let ctx_ptr = Box::into_raw(Box::new(CallbackCtx { tx }));
+            let mut guard = NotifyGuard {
+                iface_handle: ptr::null_mut(),
+                route_handle: ptr::null_mut(),
+                ctx_ptr,
+            };
+
+            // SAFETY: valid callback and heap-allocated `ctx_ptr`; `guard`
+            // cancels handles before freeing `ctx_ptr` even on early error.
+            let rc_iface = unsafe {
+                NotifyIpInterfaceChange(
+                    AF_UNSPEC,
+                    Some(on_ip_interface_change),
+                    ctx_ptr.cast::<c_void>(),
+                    false,
+                    &raw mut guard.iface_handle,
+                )
+            };
+            // SAFETY: same as above.
+            let rc_route = unsafe {
+                NotifyRouteChange2(
+                    AF_UNSPEC,
+                    Some(on_route_change),
+                    ctx_ptr.cast::<c_void>(),
+                    false,
+                    &raw mut guard.route_handle,
+                )
+            };
+
+            if rc_iface != NO_ERROR && rc_route != NO_ERROR {
+                return Err(io::Error::from_raw_os_error(rc_iface as i32));
+            }
+            if rc_iface != NO_ERROR {
+                tracing::warn!(
+                    rc_iface,
+                    "NotifyIpInterfaceChange failed; relying on route notifications"
+                );
+            }
+            if rc_route != NO_ERROR {
+                tracing::warn!(
+                    rc_route,
+                    "NotifyRouteChange2 failed; relying on interface notifications"
+                );
+            }
+
+            Ok(Self { rx, _guard: guard })
+        }
+
+        pub(super) async fn run(mut self, debounce: Duration, max_debounce: Duration) {
+            tracing::debug!("Windows IP Helper network monitor started");
+            while self.rx.recv().await.is_some() {
+                let mut count = 1usize;
+                let start = Instant::now();
+                loop {
+                    let deadline = (Instant::now() + debounce).min(start + max_debounce);
+                    match tokio::time::timeout_at(deadline, self.rx.recv()).await {
+                        Ok(Some(())) => {
+                            count += 1;
+                            if Instant::now() >= start + max_debounce {
+                                break;
+                            }
+                        }
+                        Ok(None) => return,
+                        Err(_) => break,
+                    }
+                }
+                tracing::info!("network changed ({count} Windows IP Helper events)");
+                notify(ChangeSource::Os);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::{notify, parse_bsd_route, ChangeSource};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::time::Duration;
+    use tokio::io::unix::AsyncFd;
+    use tokio::time::Instant;
+
+    pub(super) struct Monitor {
+        fd: AsyncFd<OwnedFd>,
+    }
+
+    impl Monitor {
+        pub(super) fn open() -> io::Result<Self> {
+            // SAFETY: plain socket(2) call; the result is checked.
+            let raw = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `raw` is a fresh descriptor we own.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            // SAFETY: valid fcntl calls on our owned descriptor.
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let fd_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            if fd_flags >= 0 {
+                let _ = unsafe {
+                    libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, fd_flags | libc::FD_CLOEXEC)
+                };
+            }
+            // SAFETY: `fd` is an owned, open non-blocking descriptor that lives
+            // as long as the AsyncFd wrapping it.
+            let fd = unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)?;
+            Ok(Self { fd })
+        }
+
+        fn drain(&self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut relevant = 0usize;
+            loop {
+                // SAFETY: `buf` is valid for `buf.len()` writable bytes.
+                let n = unsafe {
+                    libc::read(
+                        self.fd.get_ref().as_raw_fd(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    let e = io::Error::last_os_error();
+                    match e.raw_os_error() {
+                        Some(libc::EAGAIN) => return Ok(relevant),
+                        Some(libc::EINTR) => continue,
+                        Some(libc::ENOBUFS) => {
+                            relevant += 1;
+                            continue;
+                        }
+                        _ => return Err(e),
+                    }
+                }
+                if n == 0 {
+                    return Ok(relevant);
+                }
+                #[allow(clippy::cast_sign_loss, reason = "n > 0 checked above")]
+                {
+                    relevant += parse_bsd_route(&buf[..n as usize]);
+                }
+            }
+        }
+
+        async fn wait_and_drain(&self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut guard = self.fd.readable().await?;
+            let r = self.drain(buf);
+            guard.clear_ready();
+            r
+        }
+
+        pub(super) async fn run(self, debounce: Duration, max_debounce: Duration) {
+            let mut buf = vec![0u8; 64 * 1024];
+            tracing::debug!("macOS PF_ROUTE network monitor started");
+            loop {
+                let mut count = match self.wait_and_drain(&mut buf).await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        tracing::warn!("macOS network monitor stopped: {e}");
+                        return;
+                    }
+                };
+                if count == 0 {
+                    continue;
+                }
+                let start = Instant::now();
+                loop {
+                    let deadline = (Instant::now() + debounce).min(start + max_debounce);
+                    match tokio::time::timeout_at(deadline, self.wait_and_drain(&mut buf)).await {
+                        Ok(Ok(n)) => {
+                            count += n;
+                            if Instant::now() >= start + max_debounce {
+                                break;
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!("macOS network monitor stopped: {e}");
+                            return;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                tracing::info!("network changed ({count} PF_ROUTE events)");
+                notify(ChangeSource::Os);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,6 +1076,25 @@ eth9\t00000000\t00000000\t0200\t0\t0\t0\t00000000\t0\t0\t0\n";
             "detection latency: wifi->lte {wifi_to_lte:?}, renumber {renumber:?}, \
              flap {flap:?}, lte->wifi {lte_to_wifi:?}"
         );
+    }
+
+    #[test]
+    fn bsd_route_parser_counts_relevant_messages() {
+        fn bsd_msg(ty: u8, len: u16) -> Vec<u8> {
+            let mut b = vec![0u8; len as usize];
+            b[..2].copy_from_slice(&len.to_ne_bytes());
+            b[2] = 5;
+            b[3] = ty;
+            b
+        }
+
+        assert_eq!(parse_bsd_route(&bsd_msg(0x4, 16)), 0); // RTM_GET ignored
+        assert_eq!(parse_bsd_route(&[4, 0]), 0); // truncated
+        let mut batch = bsd_msg(0x1, 24); // RTM_ADD
+        batch.extend_from_slice(&bsd_msg(0x4, 16)); // RTM_GET (ignored)
+        batch.extend_from_slice(&bsd_msg(0xc, 20)); // RTM_NEWADDR
+        batch.extend_from_slice(&bsd_msg(0xe, 20)); // RTM_IFINFO
+        assert_eq!(parse_bsd_route(&batch), 3);
     }
 
     #[cfg(target_os = "linux")]

@@ -629,8 +629,8 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
     (
         "crates/meow-common/src/net_change.rs",
         "libc::socket(",
-        1,
-        "AF_NETLINK NETLINK_ROUTE monitor socket; kernel events only, not IP-routed",
+        2,
+        "AF_NETLINK NETLINK_ROUTE (Linux) and PF_ROUTE (macOS) monitor sockets; kernel events only, not IP-routed",
     ),
     (
         "crates/meow-app/src/arp.rs",
