@@ -553,9 +553,7 @@ impl HelloProfile {
             },
             "xray_chrome" | "chrome133" | "hellochrome_133" | "chrome_133" | "chrome131"
             | "hellochrome_131" | "chrome155" | "hellochrome_155" => Self::XrayChrome,
-            "xray_firefox" | "firefox148" | "hellofirefox_148" | "firefox_148" => {
-                Self::XrayFirefox
-            }
+            "xray_firefox" | "firefox148" | "hellofirefox_148" | "firefox_148" => Self::XrayFirefox,
             "chrome120" | "hellochrome_120" | "chrome_120" => Self::Chrome120,
             "firefox120" | "hellofirefox_120" | "firefox_120" => Self::Firefox120,
             "safari16" | "hellosafari_16_0" | "safari_16_0" | "safari16_0" | "xray_safari" => {
@@ -1331,10 +1329,7 @@ mod tests {
             HelloProfile::Safari16
         );
         assert_eq!(HelloProfile::resolve(Some("ios14")), HelloProfile::Ios14);
-        assert_eq!(
-            HelloProfile::resolve(Some("edge106")),
-            HelloProfile::Edge85
-        );
+        assert_eq!(HelloProfile::resolve(Some("edge106")), HelloProfile::Edge85);
         assert_eq!(HelloProfile::resolve(Some("360")), HelloProfile::Edge85);
         assert_eq!(HelloProfile::resolve(Some("qq")), HelloProfile::Edge85);
         for legacy in [

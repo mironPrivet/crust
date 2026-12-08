@@ -891,22 +891,18 @@ mod tests {
         let b = MockProxy::new("b");
         let g = FallbackGroup::new(
             "fb",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
         );
 
         // Both healthy -> primary A wins.
         assert_eq!(g.first_alive().unwrap().name(), "a");
 
         // Primary A overloaded -> backup B wins.
-        let hot = xcommon::hints::NodeHint::from_metrics(
-            Some(0.95),
-            0.90,
-            0.30,
-            0.20,
-            false,
-            15,
-            1,
-        );
+        let hot =
+            xcommon::hints::NodeHint::from_metrics(Some(0.95), 0.90, 0.30, 0.20, false, 15, 1);
         a.health().record_hint(hot);
         assert_eq!(g.first_alive().unwrap().name(), "b");
 

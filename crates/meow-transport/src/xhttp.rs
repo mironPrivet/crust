@@ -1344,13 +1344,25 @@ mod tests {
         };
         let one = build_request(
             &cfg,
-            &ReqSpec { method: http::Method::POST, sid: None, seq: None, grpc_ct: true, content_length: None },
+            &ReqSpec {
+                method: http::Method::POST,
+                sid: None,
+                seq: None,
+                grpc_ct: true,
+                content_length: None,
+            },
         )
         .unwrap();
         assert_eq!(one.uri().path(), "/p/");
         let up = build_request(
             &cfg,
-            &ReqSpec { method: http::Method::POST, sid: Some("sid"), seq: Some(7), grpc_ct: false, content_length: Some(3) },
+            &ReqSpec {
+                method: http::Method::POST,
+                sid: Some("sid"),
+                seq: Some(7),
+                grpc_ct: false,
+                content_length: Some(3),
+            },
         )
         .unwrap();
         assert_eq!(up.uri().path(), "/p/sid/7");

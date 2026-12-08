@@ -71,7 +71,10 @@ impl Rule for UidRule {
     }
 
     fn match_metadata(&self, metadata: &Metadata, _helper: &RuleMatchHelper) -> bool {
-        meow_common::process_lookup::uid_info_available() && metadata.uid.is_some_and(|u| (self.uid..=self.uid_end).contains(&u))
+        meow_common::process_lookup::uid_info_available()
+            && metadata
+                .uid
+                .is_some_and(|u| (self.uid..=self.uid_end).contains(&u))
     }
 
     fn adapter(&self) -> &str {

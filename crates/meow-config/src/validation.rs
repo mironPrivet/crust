@@ -217,7 +217,6 @@ const SS_NODE_KEYS: &[&str] = &[
     "mux",
 ];
 
-
 const VLESS_NODE_KEYS: &[&str] = &[
     "server",
     "port",
@@ -411,7 +410,6 @@ const SNELL_NODE_KEYS: &[&str] = &[
     "obfs-opts",
     "mode",
 ];
-
 
 /// The known-key inventory for a `proxies:` entry's `type`, or `None`
 /// when the type is unrecognized (the leaf parse reports that separately;

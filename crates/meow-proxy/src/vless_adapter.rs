@@ -211,40 +211,52 @@ impl VlessAdapter {
         #[cfg(feature = "vless-encryption")]
         let encryption = self.encryption.clone();
 
-        let dial: DialFn = StdArc::new(move || {
-            let server = server.clone();
-            let transport = StdArc::clone(&transport);
-            let dialer = Arc::clone(&dialer);
-            let hint_slot = hint_slot.clone();
-            #[cfg(feature = "vless-encryption")]
-            let encryption = encryption.clone();
-            Box::pin(async move {
-                // Mux session dial — `internal: false`: a shared mux conn
-                // exists to serve user streams regardless of which dial
-                // triggered its establishment.
-                let stream = dialer
-                    .dial(&server, port, false)
-                    .await
-                    .map_err(MeowError::Io)?;
-                let stream = transport.connect(stream).await?;
+        let dial: DialFn =
+            StdArc::new(move || {
+                let server = server.clone();
+                let transport = StdArc::clone(&transport);
+                let dialer = Arc::clone(&dialer);
+                let hint_slot = hint_slot.clone();
                 #[cfg(feature = "vless-encryption")]
-                let stream = match &encryption {
-                    Some(encryption) => encryption.handshake(stream).await?,
-                    None => stream,
-                };
-                let flow_str = match flow {
-                    #[cfg(feature = "vless-vision")]
-                    Some(VlessFlow::XtlsRprxVision) => Some("xtls-rprx-vision"),
-                    _ => None,
-                };
-                match protocol {
-                    Protocol::MuxCool => {
-                        // Vision wraps before the header: the first mux
-                        // frame (a stream's New frame) carries the VLESS
-                        // CommandMux request inside the same Vision record.
+                let encryption = encryption.clone();
+                Box::pin(async move {
+                    // Mux session dial — `internal: false`: a shared mux conn
+                    // exists to serve user streams regardless of which dial
+                    // triggered its establishment.
+                    let stream = dialer
+                        .dial(&server, port, false)
+                        .await
+                        .map_err(MeowError::Io)?;
+                    let stream = transport.connect(stream).await?;
+                    #[cfg(feature = "vless-encryption")]
+                    let stream = match &encryption {
+                        Some(encryption) => encryption.handshake(stream).await?,
+                        None => stream,
+                    };
+                    let flow_str = match flow {
                         #[cfg(feature = "vless-vision")]
-                        if flow_str.is_some() {
-                            let vless = VlessConn::new_mux_deferred_with_hints(
+                        Some(VlessFlow::XtlsRprxVision) => Some("xtls-rprx-vision"),
+                        _ => None,
+                    };
+                    match protocol {
+                        Protocol::MuxCool => {
+                            // Vision wraps before the header: the first mux
+                            // frame (a stream's New frame) carries the VLESS
+                            // CommandMux request inside the same Vision record.
+                            #[cfg(feature = "vless-vision")]
+                            if flow_str.is_some() {
+                                let vless = VlessConn::new_mux_deferred_with_hints(
+                                    stream,
+                                    &uuid_bytes,
+                                    flow_str,
+                                    hint_cap,
+                                    hint_slot,
+                                )
+                                .await?;
+                                return Ok(Box::new(VisionConn::new(vless, uuid_bytes))
+                                    as Box<dyn ProxyConn>);
+                            }
+                            let conn = VlessConn::new_mux_with_hints(
                                 stream,
                                 &uuid_bytes,
                                 flow_str,
@@ -252,31 +264,33 @@ impl VlessAdapter {
                                 hint_slot,
                             )
                             .await?;
-                            return Ok(
-                                Box::new(VisionConn::new(vless, uuid_bytes)) as Box<dyn ProxyConn>
-                            );
+                            Ok(Box::new(StreamConn(Box::new(conn))) as Box<dyn ProxyConn>)
                         }
-                        let conn = VlessConn::new_mux_with_hints(
-                            stream,
-                            &uuid_bytes,
-                            flow_str,
-                            hint_cap,
-                            hint_slot,
-                        )
-                        .await?;
-                        Ok(Box::new(StreamConn(Box::new(conn))) as Box<dyn ProxyConn>)
-                    }
-                    Protocol::Smux | Protocol::Yamux | Protocol::H2Mux => {
-                        let addr =
-                            VlessAddr::domain(MUX_DESTINATION_FQDN).expect("static mux fqdn");
-                        #[cfg(feature = "vless-vision")]
-                        // Defense-in-depth: parse_vless rejects vision+mux at
-                        // config time; this guards programmatic construction.
-                        // Match on flow_str (Some only for the Vision variant)
-                        // rather than flow.is_some(), so a future second flow
-                        // variant does not silently build a VisionConn.
-                        if flow_str.is_some() {
-                            let vless = VlessConn::new_deferred_with_hints(
+                        Protocol::Smux | Protocol::Yamux | Protocol::H2Mux => {
+                            let addr =
+                                VlessAddr::domain(MUX_DESTINATION_FQDN).expect("static mux fqdn");
+                            #[cfg(feature = "vless-vision")]
+                            // Defense-in-depth: parse_vless rejects vision+mux at
+                            // config time; this guards programmatic construction.
+                            // Match on flow_str (Some only for the Vision variant)
+                            // rather than flow.is_some(), so a future second flow
+                            // variant does not silently build a VisionConn.
+                            if flow_str.is_some() {
+                                let vless = VlessConn::new_deferred_with_hints(
+                                    stream,
+                                    &uuid_bytes,
+                                    flow_str,
+                                    hint_cap,
+                                    hint_slot,
+                                    Cmd::Tcp,
+                                    MUX_DESTINATION_PORT,
+                                    &addr,
+                                )
+                                .await?;
+                                return Ok(Box::new(VisionConn::new(vless, uuid_bytes))
+                                    as Box<dyn ProxyConn>);
+                            }
+                            let conn = VlessConn::new_with_hints(
                                 stream,
                                 &uuid_bytes,
                                 flow_str,
@@ -287,26 +301,11 @@ impl VlessAdapter {
                                 &addr,
                             )
                             .await?;
-                            return Ok(
-                                Box::new(VisionConn::new(vless, uuid_bytes)) as Box<dyn ProxyConn>
-                            );
+                            Ok(Box::new(StreamConn(Box::new(conn))) as Box<dyn ProxyConn>)
                         }
-                        let conn = VlessConn::new_with_hints(
-                            stream,
-                            &uuid_bytes,
-                            flow_str,
-                            hint_cap,
-                            hint_slot,
-                            Cmd::Tcp,
-                            MUX_DESTINATION_PORT,
-                            &addr,
-                        )
-                        .await?;
-                        Ok(Box::new(StreamConn(Box::new(conn))) as Box<dyn ProxyConn>)
                     }
-                }
-            })
-        });
+                })
+            });
         dial
     }
 

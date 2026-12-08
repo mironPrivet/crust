@@ -685,7 +685,10 @@ mod tests {
         // No flush() call needed: poll_write drains all delayed chunks before returning.
         stream.write_all(b"0123456789abcdef").await.unwrap();
         let after_first = stream.inner.writes.len();
-        assert!(after_first >= 3, "write #1 should be split, got {after_first}");
+        assert!(
+            after_first >= 3,
+            "write #1 should be split, got {after_first}"
+        );
         let joined_first: Vec<u8> = stream.inner.writes.concat();
         assert_eq!(joined_first, b"0123456789abcdef");
 

@@ -400,7 +400,6 @@ fn apply_ss_plugin(
 
 // ── vmess ───────────────────────────────────────────────────────────────
 
-
 // ── vless / trojan (shared query shape) ─────────────────────────────────
 
 fn parse_vless(rest: &str) -> Result<HashMap<String, Value>, String> {
@@ -451,7 +450,6 @@ fn parse_vless(rest: &str) -> Result<HashMap<String, Value>, String> {
     apply_transport(&mut map, &params);
     Ok(map)
 }
-
 
 /// Certificate-pin query keys. `query_map` lowercases names, so hy2's
 /// `pinSHA256`, mihomo trojan's `pcs`, and anytls `hpkp` all land here.

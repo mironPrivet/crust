@@ -59,10 +59,16 @@ async fn spawn_mock_dns(
 
 #[tokio::test]
 async fn system_upstream_resolves_and_switches_on_network_change() {
-    let (addr_a, hits_a, task_a) =
-        spawn_mock_dns(SocketAddr::from(([127, 0, 0, 1], 0)), Ipv4Addr::new(10, 1, 0, 1)).await;
-    let (addr_b, hits_b, task_b) =
-        spawn_mock_dns(SocketAddr::from(([127, 0, 0, 1], 0)), Ipv4Addr::new(10, 2, 0, 2)).await;
+    let (addr_a, hits_a, task_a) = spawn_mock_dns(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Ipv4Addr::new(10, 1, 0, 1),
+    )
+    .await;
+    let (addr_b, hits_b, task_b) = spawn_mock_dns(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Ipv4Addr::new(10, 2, 0, 2),
+    )
+    .await;
 
     let current = Arc::new(RwLock::new(vec![addr_a]));
     let current_for_fetcher = Arc::clone(&current);
@@ -102,10 +108,16 @@ async fn system_upstream_resolves_and_switches_on_network_change() {
 #[tokio::test]
 async fn dhcp_upstream_falls_back_across_servers_and_refreshes_on_reset() {
     // Bind and immediately drop a socket to get a port that refuses/fails fast or doesn't answer.
-    let (addr_b, _hits_b, task_b) =
-        spawn_mock_dns(SocketAddr::from(([127, 0, 0, 1], 0)), Ipv4Addr::new(10, 3, 0, 3)).await;
-    let (addr_c, _hits_c, task_c) =
-        spawn_mock_dns(SocketAddr::from(([127, 0, 0, 1], 0)), Ipv4Addr::new(10, 4, 0, 4)).await;
+    let (addr_b, _hits_b, task_b) = spawn_mock_dns(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Ipv4Addr::new(10, 3, 0, 3),
+    )
+    .await;
+    let (addr_c, _hits_c, task_c) = spawn_mock_dns(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Ipv4Addr::new(10, 4, 0, 4),
+    )
+    .await;
 
     // A closed UDP port on loopback produces ECONNREFUSED on Linux, causing fast fallback to addr_b.
     let closed_sock = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -143,8 +155,11 @@ async fn dhcp_upstream_falls_back_across_servers_and_refreshes_on_reset() {
 
 #[tokio::test]
 async fn dhcp_upstream_empty_discovery_errors_and_recovers_on_network_change() {
-    let (addr_a, _hits_a, task_a) =
-        spawn_mock_dns(SocketAddr::from(([127, 0, 0, 1], 0)), Ipv4Addr::new(10, 5, 0, 5)).await;
+    let (addr_a, _hits_a, task_a) = spawn_mock_dns(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Ipv4Addr::new(10, 5, 0, 5),
+    )
+    .await;
 
     let current: Arc<RwLock<Vec<SocketAddr>>> = Arc::new(RwLock::new(Vec::new()));
     let current_for_fetcher = Arc::clone(&current);
@@ -236,13 +251,17 @@ async fn netns_dhcp_inform_and_interface_switch() {
 
     // Bring up loopback and two veth pairs simulating Wi-Fi and LTE interfaces.
     run_ip(&["link", "set", "lo", "up"]);
-    run_ip(&["link", "add", "wifi0", "type", "veth", "peer", "name", "wifi0p"]);
+    run_ip(&[
+        "link", "add", "wifi0", "type", "veth", "peer", "name", "wifi0p",
+    ]);
     run_ip(&["addr", "add", "10.201.1.2/24", "dev", "wifi0"]);
     run_ip(&["addr", "add", "10.201.1.1/24", "dev", "wifi0p"]);
     run_ip(&["link", "set", "wifi0", "up"]);
     run_ip(&["link", "set", "wifi0p", "up"]);
 
-    run_ip(&["link", "add", "lte0", "type", "veth", "peer", "name", "lte0p"]);
+    run_ip(&[
+        "link", "add", "lte0", "type", "veth", "peer", "name", "lte0p",
+    ]);
     run_ip(&["addr", "add", "10.202.1.2/24", "dev", "lte0"]);
     run_ip(&["addr", "add", "10.202.1.1/24", "dev", "lte0p"]);
     run_ip(&["link", "set", "lte0", "up"]);
@@ -258,7 +277,15 @@ async fn netns_dhcp_inform_and_interface_switch() {
     }
 
     // Default route starts on wifi0.
-    run_ip(&["route", "replace", "default", "via", "10.201.1.1", "dev", "wifi0"]);
+    run_ip(&[
+        "route",
+        "replace",
+        "default",
+        "via",
+        "10.201.1.1",
+        "dev",
+        "wifi0",
+    ]);
 
     // Spawn mock DNS servers on wifi0p (10.201.1.1:53 -> 198.51.100.1) and lte0p (10.202.1.1:53 -> 198.51.100.2).
     let (_dns_w_addr, _hits_w, dns_w_task) = spawn_mock_dns(
@@ -354,7 +381,15 @@ async fn netns_dhcp_inform_and_interface_switch() {
 
     // Switch default route from wifi0 to lte0; rtnetlink monitor detects it and
     // triggers `DynamicUpstream` refresh on `dhcp://system`.
-    run_ip(&["route", "replace", "default", "via", "10.202.1.1", "dev", "lte0"]);
+    run_ip(&[
+        "route",
+        "replace",
+        "default",
+        "via",
+        "10.202.1.1",
+        "dev",
+        "lte0",
+    ]);
     tokio::time::timeout(Duration::from_secs(2), rx.changed())
         .await
         .expect("rtnetlink monitor should fire on default route switch")

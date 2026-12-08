@@ -936,42 +936,34 @@ mod tests {
         b.set_delay(60);
         let g = UrlTestGroup::new(
             "ut",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             50,
         );
 
         // Both healthy with light load: lower-ping node A wins.
-        let light = xcommon::hints::NodeHint::from_metrics(
-            Some(0.10),
-            0.10,
-            0.10,
-            0.05,
-            false,
-            15,
-            1,
-        );
+        let light =
+            xcommon::hints::NodeHint::from_metrics(Some(0.10), 0.10, 0.10, 0.05, false, 15, 1);
         a.health().record_hint(light);
         b.health().record_hint(light);
         assert_eq!(pick(&g), "a");
 
         // Node A becomes overloaded (92% CPU + 90% BW): effective delay jumps
         // well above Node B (60ms) + tolerance (50ms), so group shifts to B.
-        let hot = xcommon::hints::NodeHint::from_metrics(
-            Some(0.90),
-            0.92,
-            0.40,
-            0.20,
-            false,
-            15,
-            2,
-        );
+        let hot =
+            xcommon::hints::NodeHint::from_metrics(Some(0.90), 0.92, 0.40, 0.20, false, 15, 2);
         a.health().record_hint(hot);
         assert_eq!(pick(&g), "b");
 
         // When Node A recovers (light hint), its lower ping wins again (tolerance 20).
         let g2 = UrlTestGroup::new(
             "ut2",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             20,
         );
         a.health().record_hint(light);
@@ -980,15 +972,8 @@ mod tests {
         // Draining node A is avoided even with much lower ping (10ms vs 200ms).
         a.set_delay(10);
         b.set_delay(200);
-        let draining = xcommon::hints::NodeHint::from_metrics(
-            Some(0.05),
-            0.05,
-            0.05,
-            0.05,
-            true,
-            15,
-            3,
-        );
+        let draining =
+            xcommon::hints::NodeHint::from_metrics(Some(0.05), 0.05, 0.05, 0.05, true, 15, 3);
         a.health().record_hint(draining);
         assert_eq!(pick(&g2), "b");
     }

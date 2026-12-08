@@ -657,7 +657,15 @@ impl VlessPacketConn {
     ) -> Result<Self> {
         // Write request header with Cmd::Udp.
         let mut buf = BytesMut::new();
-        encode_request_with_hints(&mut buf, uuid_bytes, None, hint_cap, Cmd::Udp, dst_port, addr);
+        encode_request_with_hints(
+            &mut buf,
+            uuid_bytes,
+            None,
+            hint_cap,
+            Cmd::Udp,
+            dst_port,
+            addr,
+        );
         stream.write_all(&buf).await.map_err(MeowError::Io)?;
         stream.flush().await.map_err(MeowError::Io)?;
 
@@ -1538,15 +1546,8 @@ mod tests {
     #[tokio::test]
     async fn tcp_with_hints_advertises_cap_and_records_server_hint() {
         let (client, mut server) = duplex(1024);
-        let hint = xcommon::hints::NodeHint::from_metrics(
-            Some(0.92),
-            0.88,
-            0.40,
-            0.25,
-            false,
-            15,
-            7,
-        );
+        let hint =
+            xcommon::hints::NodeHint::from_metrics(Some(0.92), 0.88, 0.40, 0.25, false, 15, 7);
         let slot = Arc::new(NodeHintSlot::new());
 
         let server_task = tokio::spawn(async move {
@@ -1626,15 +1627,8 @@ mod tests {
     #[tokio::test]
     async fn udp_with_hints_advertises_cap_and_records_server_hint() {
         let (client, mut server) = duplex(1024);
-        let hint = xcommon::hints::NodeHint::from_metrics(
-            Some(0.20),
-            0.95,
-            0.30,
-            0.10,
-            false,
-            15,
-            3,
-        );
+        let hint =
+            xcommon::hints::NodeHint::from_metrics(Some(0.20), 0.95, 0.30, 0.10, false, 15, 3);
         let slot = Arc::new(NodeHintSlot::new());
 
         let server_task = tokio::spawn(async move {

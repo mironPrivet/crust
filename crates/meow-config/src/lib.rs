@@ -14107,7 +14107,10 @@ rules:
     #[test]
     fn strict_rejects_unparseable_proxy_entry() {
         let yaml = BASE
-            .replace("type: nosuchtype", "type: vless, server: 1.2.3.4, port: 1, uuid: not-a-uuid")
+            .replace(
+                "type: nosuchtype",
+                "type: vless, server: 1.2.3.4, port: 1, uuid: not-a-uuid",
+            )
             .replace(
                 "  - { name: g-broken, type: nosuchgrouptype, proxies: [ok] }\n",
                 "",
@@ -14529,7 +14532,10 @@ rules:
     fn lenient_still_skips_unparseable_entries() {
         let raw = raw_config(
             &BASE
-                .replace("type: nosuchtype", "type: vless, server: 1.2.3.4, port: 1, uuid: not-a-uuid")
+                .replace(
+                    "type: nosuchtype",
+                    "type: vless, server: 1.2.3.4, port: 1, uuid: not-a-uuid",
+                )
                 .replace("{STRICT}", "false"),
         );
         let RebuildResult { proxies, rules, .. } =

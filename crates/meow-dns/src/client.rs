@@ -747,7 +747,9 @@ impl Transport {
             #[cfg(feature = "quic-dns")]
             Self::Doq { addr, .. } | Self::Doh3 { addr, .. } => *addr,
             Self::RCode { .. } => unreachable!("rcode transport has no dial address"),
-            Self::Dynamic(_) => unreachable!("dynamic transport resolves its dial address per query"),
+            Self::Dynamic(_) => {
+                unreachable!("dynamic transport resolves its dial address per query")
+            }
         }
     }
 }

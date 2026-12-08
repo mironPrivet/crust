@@ -58,7 +58,6 @@ pub mod vless_adapter;
 #[cfg(all(feature = "vless", feature = "hysteria2"))]
 pub mod xhttp_h3;
 
-
 pub use direct::DirectAdapter;
 pub use dns_adapter::DnsAdapter;
 pub use group::dialer_proxy::DialerProxyAdapter;

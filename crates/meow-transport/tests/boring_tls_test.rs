@@ -418,7 +418,10 @@ async fn boring_safari_connects_and_ja3() {
     );
     // Safari includes X25519 (29) as its first group
     assert!(
-        ja3_str.split(',').nth(3).is_some_and(|s| s.starts_with("29")),
+        ja3_str
+            .split(',')
+            .nth(3)
+            .is_some_and(|s| s.starts_with("29")),
         "safari: X25519 (29) must be first group"
     );
 }
@@ -633,7 +636,13 @@ async fn boring_ech_connect_path_exercised() {
 #[tokio::test]
 async fn c2_all_profiles_ja3_distinct() {
     // Compute JA3 hashes for all 5 profiles
-    let profiles = vec!["firefox120", "safari16", "boring-ios", "android", "boring-edge"];
+    let profiles = vec![
+        "firefox120",
+        "safari16",
+        "boring-ios",
+        "android",
+        "boring-edge",
+    ];
     let mut hashes: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
 
     for profile in profiles {
@@ -660,10 +669,22 @@ async fn c2_all_profiles_ja3_distinct() {
     }
 
     // Verify all distinct profiles produce non-empty, distinct JA3 hashes
-    assert_ne!(hashes["firefox120"], hashes["safari16"], "firefox vs safari must differ");
-    assert_ne!(hashes["firefox120"], hashes["android"], "firefox vs android must differ");
-    assert_ne!(hashes["safari16"], hashes["android"], "safari vs android must differ");
-    assert_ne!(hashes["boring-edge"], hashes["safari16"], "edge vs safari must differ");
+    assert_ne!(
+        hashes["firefox120"], hashes["safari16"],
+        "firefox vs safari must differ"
+    );
+    assert_ne!(
+        hashes["firefox120"], hashes["android"],
+        "firefox vs android must differ"
+    );
+    assert_ne!(
+        hashes["safari16"], hashes["android"],
+        "safari vs android must differ"
+    );
+    assert_ne!(
+        hashes["boring-edge"], hashes["safari16"],
+        "edge vs safari must differ"
+    );
 
     // ios is an intentional alias for safari in v1: identical JA3 hash and sigalgs
     let safari_hash = hashes["safari16"].clone();

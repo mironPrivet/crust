@@ -346,7 +346,9 @@ impl TlsLayer {
         // (exact extension set/order); anything it cannot serve falls back
         // to BoringSSL at runtime.
         #[cfg(feature = "reality")]
-        if let Some(native) = crate::reality_tls::WebTlsLayer::try_new(&config, include_system_roots) {
+        if let Some(native) =
+            crate::reality_tls::WebTlsLayer::try_new(&config, include_system_roots)
+        {
             return Ok(Self {
                 fingerprint: config.fingerprint.clone(),
                 backend: TlsBackend::Native(Box::new(native)),

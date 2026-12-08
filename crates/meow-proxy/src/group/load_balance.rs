@@ -1560,25 +1560,24 @@ mod tests {
 
     #[test]
     fn hints_prefer_healthy_members_in_round_robin_and_consistent_hashing() {
-        let hot = xcommon::hints::NodeHint::from_metrics(
-            Some(0.95),
-            0.92,
-            0.30,
-            0.20,
-            false,
-            15,
-            1,
-        );
+        let hot =
+            xcommon::hints::NodeHint::from_metrics(Some(0.95), 0.92, 0.30, 0.20, false, 15, 1);
         let a = MockProxy::new("A");
         let b = MockProxy::new("B");
         let rr = LoadBalanceGroup::new(
             "lb-rr",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             LbStrategy::RoundRobin,
         );
         let ch = LoadBalanceGroup::new(
             "lb-ch",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             LbStrategy::ConsistentHashing,
         );
         let meta = Metadata {
