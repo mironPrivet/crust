@@ -4,8 +4,8 @@ pub mod tls;
 pub use http::sniff_http;
 pub use tls::sniff_tls;
 
-use smol_str::SmolStr;
 use ipnet::IpNet;
+use smol_str::SmolStr;
 use std::time::Duration;
 
 /// Processed sniffer configuration, built by `meow-config` from the

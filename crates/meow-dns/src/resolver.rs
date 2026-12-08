@@ -1327,9 +1327,7 @@ impl Resolver {
                     )
                 }
             }
-            NameServerUrl::RCode { .. }
-            | NameServerUrl::System
-            | NameServerUrl::Dhcp { .. } => {
+            NameServerUrl::RCode { .. } | NameServerUrl::System | NameServerUrl::Dhcp { .. } => {
                 unreachable!("non-socket nameservers return before socket client construction")
             }
         };

@@ -139,11 +139,15 @@ mod tests {
     #[test]
     fn error_classifier_distinguishes_handshake_disconnect_timeout_and_exemptions() {
         assert_eq!(
-            classify_dial_error(&MeowError::Proxy("tls handshake alert bad certificate".into())),
+            classify_dial_error(&MeowError::Proxy(
+                "tls handshake alert bad certificate".into()
+            )),
             Some(DialFailureKind::Handshake)
         );
         assert_eq!(
-            classify_dial_error(&MeowError::Proxy("quic handshake failed: alpn mismatch".into())),
+            classify_dial_error(&MeowError::Proxy(
+                "quic handshake failed: alpn mismatch".into()
+            )),
             Some(DialFailureKind::Handshake)
         );
         assert_eq!(
@@ -220,8 +224,16 @@ mod tests {
 
             // Very next dial MUST immediately route to B without waiting for url-test or 5 failures.
             let _ = g.dial_tcp(&Metadata::default()).await;
-            assert_eq!(a_ref.dials(), 1, "degraded node A must not receive dial 2 for '{err_msg}'");
-            assert_eq!(b_ref.dials(), 1, "backup node B must take dial 2 immediately for '{err_msg}'");
+            assert_eq!(
+                a_ref.dials(),
+                1,
+                "degraded node A must not receive dial 2 for '{err_msg}'"
+            );
+            assert_eq!(
+                b_ref.dials(),
+                1,
+                "backup node B must take dial 2 immediately for '{err_msg}'"
+            );
         }
     }
 
@@ -235,7 +247,10 @@ mod tests {
         b.set_delay(70);
         let g = UrlTestGroup::new(
             "ut",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             100,
         );
         let meta = Metadata::default();
@@ -257,7 +272,10 @@ mod tests {
         // Now test a live-dial latency spike between scheduled url-test intervals.
         let g2 = UrlTestGroup::new(
             "ut2",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             100,
         );
         assert_eq!(g2.unwrap_proxy(&meta, false).unwrap().name(), "a");
@@ -278,7 +296,10 @@ mod tests {
         b.set_delay(65);
         let g = UrlTestGroup::new(
             "ut",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             25,
         );
         let meta = Metadata::default();
@@ -317,7 +338,10 @@ mod tests {
         b.set_delay(55);
         let g = UrlTestGroup::new(
             "ut",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             50,
         );
         let meta = Metadata::default();
@@ -353,22 +377,18 @@ mod tests {
         b.set_delay(60);
         let g = UrlTestGroup::new(
             "ut",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             30,
         );
         let meta = Metadata::default();
         assert_eq!(g.unwrap_proxy(&meta, false).unwrap().name(), "a");
 
         // Server A reports heavy bandwidth + CPU overload via the hint channel.
-        let hot = xcommon::hints::NodeHint::from_metrics(
-            Some(0.92),
-            0.90,
-            0.50,
-            0.25,
-            false,
-            15,
-            1,
-        );
+        let hot =
+            xcommon::hints::NodeHint::from_metrics(Some(0.92), 0.90, 0.50, 0.25, false, 15, 1);
         a.health().record_hint(hot);
 
         // Selection shifts to healthy B...
@@ -427,17 +447,26 @@ mod tests {
 
         let rr = LoadBalanceGroup::new(
             "lb-rr",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             LbStrategy::RoundRobin,
         );
         let ch = LoadBalanceGroup::new(
             "lb-ch",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             LbStrategy::ConsistentHashing,
         );
         let sticky = LoadBalanceGroup::new(
             "lb-sticky",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             LbStrategy::StickySessions,
         );
         let meta = Metadata {

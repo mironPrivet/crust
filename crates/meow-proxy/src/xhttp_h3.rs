@@ -8,8 +8,8 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -17,13 +17,13 @@ use async_trait::async_trait;
 use boring::ssl::{SslContextBuilder, SslMethod, SslVerifyMode};
 use bytes::{Bytes, BytesMut};
 use meow_transport::xhttp::{
-    XhttpConfig, XhttpDownloadOpener, build_xhttp_request, generate_session_id,
+    build_xhttp_request, generate_session_id, XhttpConfig, XhttpDownloadOpener,
 };
 use meow_transport::{Stream, TransportError};
 use quiche::h3::{self, NameValue};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 
 use crate::dialer::TcpDialer;
 

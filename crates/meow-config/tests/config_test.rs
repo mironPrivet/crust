@@ -4436,6 +4436,7 @@ strict-bogus-key: 1
             "tcp-keepalive-interval",
             "tcp-keepalive-probes",
             "tls",
+            "tls-fragment",
             "tproxy-port",
             "tproxy-sni",
             "traffic-ledger",
@@ -5398,7 +5399,11 @@ proxies:
     // An unsupported or missing type is hidden; a supported type with bad
     // fields still binds as a dead placeholder.
     assert!(!config.proxies.contains_key("unknown-type"));
-    assert_dead_placeholder(&config, "missing-type", meow_common::AdapterType::Unavailable);
+    assert_dead_placeholder(
+        &config,
+        "missing-type",
+        meow_common::AdapterType::Unavailable,
+    );
     assert_dead_placeholder(&config, "bad-direct", meow_common::AdapterType::Unavailable);
 }
 

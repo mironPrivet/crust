@@ -95,16 +95,15 @@ pub async fn discover_interface_dns(iface: &str) -> Vec<SocketAddr> {
         return Vec::new();
     }
 
-    let resolved_iface = if iface.eq_ignore_ascii_case("system")
-        || iface.eq_ignore_ascii_case("auto")
-    {
-        match default_route_interface().await {
-            Some(name) => name,
-            None => return discover_system_dns().await,
-        }
-    } else {
-        iface.to_string()
-    };
+    let resolved_iface =
+        if iface.eq_ignore_ascii_case("system") || iface.eq_ignore_ascii_case("auto") {
+            match default_route_interface().await {
+                Some(name) => name,
+                None => return discover_system_dns().await,
+            }
+        } else {
+            iface.to_string()
+        };
 
     #[cfg(target_os = "macos")]
     {
@@ -584,8 +583,9 @@ pub async fn dhcp_inform_probe(
         interface_name: Some(std::sync::Arc::from(iface)),
         ..Default::default()
     };
-    let sock = crate::socket_protect::dialer_opts_scope(opts, crate::socket_protect::bind_udp(local))
-        .await?;
+    let sock =
+        crate::socket_protect::dialer_opts_scope(opts, crate::socket_protect::bind_udp(local))
+            .await?;
 
     if matches!(server_addr.ip(), IpAddr::V4(ip) if ip.is_broadcast()) {
         let _ = sock.set_broadcast(true);

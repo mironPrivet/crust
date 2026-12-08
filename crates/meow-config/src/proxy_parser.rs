@@ -700,8 +700,9 @@ pub(crate) fn node_needs_missing_plugin(config: &HashMap<String, serde_json::Val
 
 /// Names of nodes dropped because their protocol is not implemented, so a
 /// group that still lists one skips it quietly (crust).
-static DROPPED_UNSUPPORTED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(Default::default);
+static DROPPED_UNSUPPORTED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
 
 pub(crate) fn note_dropped_unsupported(name: &str) {
     if let Ok(mut set) = DROPPED_UNSUPPORTED.lock() {
@@ -1144,8 +1145,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_with_hints_typed(
                 };
             if let Some(tcp_masks) = parse_finalmask_tcp_opts(config)? {
                 ss_dialer = Arc::new(meow_proxy::dialer::FinalmaskDialer::new(
-                    ss_dialer,
-                    tcp_masks,
+                    ss_dialer, tcp_masks,
                 ));
             }
 
@@ -1186,8 +1186,13 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_with_hints_typed(
         }
         #[cfg(feature = "vless")]
         "vless" => {
-            let adapter =
-                parse_vless(name, config, dialer, global_client_fingerprint, hints_enabled)?;
+            let adapter = parse_vless(
+                name,
+                config,
+                dialer,
+                global_client_fingerprint,
+                hints_enabled,
+            )?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter))
                     .with_node_dialer_opts(node_opts)
@@ -2446,11 +2451,11 @@ fn parse_hysteria2(
     if obfs.is_some() && obfs_password.is_none() {
         return Err(format!("hysteria2[{name}]: missing obfs-password"));
     }
-    let finalmask_udp = parse_finalmask_udp_opts(config)
-        .map_err(|e| format!("hysteria2[{name}]: {e}"))?;
+    let finalmask_udp =
+        parse_finalmask_udp_opts(config).map_err(|e| format!("hysteria2[{name}]: {e}"))?;
     if obfs.is_none() {
-        if let Some((fm_obfs, fm_pw)) = parse_finalmask_udp_salamander(config)
-            .map_err(|e| format!("hysteria2[{name}]: {e}"))?
+        if let Some((fm_obfs, fm_pw)) =
+            parse_finalmask_udp_salamander(config).map_err(|e| format!("hysteria2[{name}]: {e}"))?
         {
             obfs = Some(fm_obfs);
             obfs_password = Some(fm_pw);
@@ -3317,18 +3322,6 @@ pub(crate) fn parse_lb_strategy(strategy: Option<&str>) -> std::result::Result<L
 
 // ─── Trojan WebSocket options (issue #1034) ─────────────────────────────────
 
-
-
-
-
-
-
-
-
-
-
-
-
 /// Parse `ws-opts.max-early-data`: absent → `0` (disabled); a value above
 /// the ceiling clamps with a warning (`meow-transport` re-clamps at
 /// connect for programmatic configs — issue #648).
@@ -3917,13 +3910,7 @@ fn parse_vless(
 /// Returns `None` when the block is absent or disabled; `Err` for
 /// malformed values.  Only compiled when one of its call sites
 /// (trojan / vless / ss / vmess parsing) exists.
-#[cfg(all(
-    feature = "mux",
-    any(
-        feature = "vless",
-        feature = "ss",
-    )
-))]
+#[cfg(all(feature = "mux", any(feature = "vless", feature = "ss",)))]
 fn parse_mux_options(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
@@ -3934,13 +3921,7 @@ fn parse_mux_options(
 /// [`parse_mux_options`] with the advisory warnings silenced — used by
 /// the early shape gate (`check_mux_shape`) so they only emit once, from
 /// the real parse below.
-#[cfg(all(
-    feature = "mux",
-    any(
-        feature = "vless",
-        feature = "ss",
-    )
-))]
+#[cfg(all(feature = "mux", any(feature = "vless", feature = "ss",)))]
 fn parse_mux_options_impl(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
@@ -4058,13 +4039,7 @@ fn parse_mux_options_impl(
 /// `smux:`/`mux:` block (operators would otherwise think the node is multiplexed).
 /// Only compiled when one of its call sites (trojan / vless / ss / vmess
 /// parsing) exists.
-#[cfg(all(
-    not(feature = "mux"),
-    any(
-        feature = "vless",
-        feature = "ss",
-    )
-))]
+#[cfg(all(not(feature = "mux"), any(feature = "vless", feature = "ss",)))]
 fn parse_mux_options(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
@@ -4074,13 +4049,7 @@ fn parse_mux_options(
 
 /// [`parse_mux_options`] with the not-compiled warning silenced for the
 /// early shape gate (`check_mux_shape`).
-#[cfg(all(
-    not(feature = "mux"),
-    any(
-        feature = "vless",
-        feature = "ss",
-    )
-))]
+#[cfg(all(not(feature = "mux"), any(feature = "vless", feature = "ss",)))]
 fn parse_mux_options_impl(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
@@ -4098,10 +4067,7 @@ fn parse_mux_options_impl(
     Ok(())
 }
 
-#[cfg(any(
-    feature = "vless",
-    feature = "ss",
-))]
+#[cfg(any(feature = "vless", feature = "ss",))]
 fn mux_config_block<'a>(
     name: &str,
     config: &'a HashMap<String, serde_json::Value>,
@@ -4136,10 +4102,7 @@ fn mux_config_block<'a>(
     Ok(Some(block))
 }
 
-#[cfg(any(
-    feature = "vless",
-    feature = "ss",
-))]
+#[cfg(any(feature = "vless", feature = "ss",))]
 fn mux_bool_field(
     name: &str,
     mux_cfg: &serde_json::Value,
@@ -4156,13 +4119,7 @@ fn mux_bool_field(
     }
 }
 
-#[cfg(all(
-    feature = "mux",
-    any(
-        feature = "vless",
-        feature = "ss",
-    )
-))]
+#[cfg(all(feature = "mux", any(feature = "vless", feature = "ss",)))]
 fn mux_usize_field(
     name: &str,
     mux_cfg: &serde_json::Value,
@@ -4191,13 +4148,7 @@ fn mux_usize_field(
 /// Returns `Some(MuxBrutal)` whenever `enabled` is set — including
 /// `enabled: true` with zero/unparseable rates, where the negotiation
 /// still runs (the kernel just gets rate 0, upstream parity).
-#[cfg(all(
-    feature = "mux",
-    any(
-        feature = "vless",
-        feature = "ss",
-    )
-))]
+#[cfg(all(feature = "mux", any(feature = "vless", feature = "ss",)))]
 fn parse_brutal_opts(
     name: &str,
     mux_cfg: &serde_json::Value,
@@ -4245,13 +4196,7 @@ fn parse_brutal_opts(
 /// integral `50.0`→`"50"`); bool/list/map hard-error like upstream's
 /// "expected type 'string'" failure. What the rendered text means —
 /// Mbps, Bps, garbage — is `string_to_bps`'s call, not this layer's.
-#[cfg(all(
-    feature = "mux",
-    any(
-        feature = "vless",
-        feature = "ss",
-    )
-))]
+#[cfg(all(feature = "mux", any(feature = "vless", feature = "ss",)))]
 fn brutal_weak_string(
     name: &str,
     value: Option<&serde_json::Value>,
@@ -4298,10 +4243,7 @@ fn brutal_weak_string(
 /// error — the rejection this gate exists to order before ECH I/O.
 /// Lenient mode warn-drops the node in the real parse and the document
 /// succeeds, so the gate skips the scan entirely.
-#[cfg(any(
-    feature = "vless",
-    feature = "ss",
-))]
+#[cfg(any(feature = "vless", feature = "ss",))]
 pub fn check_mux_shape(
     raw: &crate::raw::RawConfig,
     strict: bool,
@@ -4319,8 +4261,8 @@ pub fn check_mux_shape(
         // Exactly the types whose parse arms consume the block — other
         // protocols never reach it, so their `smux:` key is not ours to
         // reject here.
-        let capable = (kind == "ss" && cfg!(feature = "ss"))
-            || (kind == "vless" && cfg!(feature = "vless"));
+        let capable =
+            (kind == "ss" && cfg!(feature = "ss")) || (kind == "vless" && cfg!(feature = "vless"));
         if !capable {
             continue;
         }
@@ -4334,10 +4276,7 @@ pub fn check_mux_shape(
 }
 
 /// [`check_mux_shape`] when no mux-capable protocol is compiled in.
-#[cfg(not(any(
-    feature = "vless",
-    feature = "ss",
-)))]
+#[cfg(not(any(feature = "vless", feature = "ss",)))]
 pub fn check_mux_shape(
     _raw: &crate::raw::RawConfig,
     _strict: bool,
@@ -4408,22 +4347,29 @@ fn parse_xhttp_xmux(
         return Err("vless: xhttp-opts.xmux must be a mapping".into());
     };
     let get = |keys: &[&str]| -> Option<&serde_json::Value> {
-        keys.iter().find_map(|k| obj.get(*k)).filter(|v| !v.is_null())
+        keys.iter()
+            .find_map(|k| obj.get(*k))
+            .filter(|v| !v.is_null())
     };
-    let parse_usize_range = |keys: &[&str], label: &str| -> std::result::Result<(usize, usize), String> {
-        let Some(v) = get(keys) else {
-            return Ok((0, 0));
+    let parse_usize_range =
+        |keys: &[&str], label: &str| -> std::result::Result<(usize, usize), String> {
+            let Some(v) = get(keys) else {
+                return Ok((0, 0));
+            };
+            let (lo, hi) = parse_xhttp_range(v, label)?;
+            Ok((
+                usize::try_from(lo).map_err(|_| format!("vless: {label} too large"))?,
+                usize::try_from(hi).map_err(|_| format!("vless: {label} too large"))?,
+            ))
         };
-        let (lo, hi) = parse_xhttp_range(v, label)?;
-        Ok((
-            usize::try_from(lo).map_err(|_| format!("vless: {label} too large"))?,
-            usize::try_from(hi).map_err(|_| format!("vless: {label} too large"))?,
-        ))
-    };
-    let max_concurrency =
-        parse_usize_range(&["max-concurrency", "maxConcurrency"], "xmux.max-concurrency")?;
-    let max_connections =
-        parse_usize_range(&["max-connections", "maxConnections"], "xmux.max-connections")?;
+    let max_concurrency = parse_usize_range(
+        &["max-concurrency", "maxConcurrency"],
+        "xmux.max-concurrency",
+    )?;
+    let max_connections = parse_usize_range(
+        &["max-connections", "maxConnections"],
+        "xmux.max-connections",
+    )?;
     let c_max_reuse_times = parse_usize_range(
         &["c-max-reuse-times", "cMaxReuseTimes"],
         "xmux.c-max-reuse-times",
@@ -4541,8 +4487,10 @@ fn parse_vless_xhttp_config(
         Some(v) => {
             let (lo, hi) = parse_xhttp_range(v, "sc-max-each-post-bytes")?;
             (
-                usize::try_from(lo).map_err(|_| "vless: sc-max-each-post-bytes too large".to_string())?,
-                usize::try_from(hi).map_err(|_| "vless: sc-max-each-post-bytes too large".to_string())?,
+                usize::try_from(lo)
+                    .map_err(|_| "vless: sc-max-each-post-bytes too large".to_string())?,
+                usize::try_from(hi)
+                    .map_err(|_| "vless: sc-max-each-post-bytes too large".to_string())?,
             )
         }
     };
@@ -4568,41 +4516,31 @@ fn parse_vless_xhttp_config(
                 .as_u64()
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
                 .ok_or_else(|| "vless: invalid sc-max-buffered-posts".to_string())?;
-            usize::try_from(n)
-                .map_err(|_| "vless: sc-max-buffered-posts too large".to_string())?
+            usize::try_from(n).map_err(|_| "vless: sc-max-buffered-posts too large".to_string())?
         }
     };
-    let extra_headers: Vec<(String, String)> = match xhttp_lookup(
-        xhttp_opts,
-        extra_ref,
-        &["headers"],
-    )
-    .and_then(|h| h.as_object())
-    {
-        Some(m) => {
-            if m.len() > MAX_EXTRA_HEADERS {
-                return Err(format!(
-                    "vless: xhttp-opts.headers has {} entries (max {MAX_EXTRA_HEADERS})",
-                    m.len()
-                ));
+    let extra_headers: Vec<(String, String)> =
+        match xhttp_lookup(xhttp_opts, extra_ref, &["headers"]).and_then(|h| h.as_object()) {
+            Some(m) => {
+                if m.len() > MAX_EXTRA_HEADERS {
+                    return Err(format!(
+                        "vless: xhttp-opts.headers has {} entries (max {MAX_EXTRA_HEADERS})",
+                        m.len()
+                    ));
+                }
+                m.iter()
+                    .filter_map(|(k, v)| {
+                        let key = k.clone();
+                        let val = v.as_str()?.to_string();
+                        Some((key, val))
+                    })
+                    .collect()
             }
-            m.iter()
-                .filter_map(|(k, v)| {
-                    let key = k.clone();
-                    let val = v.as_str()?.to_string();
-                    Some((key, val))
-                })
-                .collect()
-        }
-        None => Vec::new(),
-    };
-    let no_grpc_header = xhttp_lookup(
-        xhttp_opts,
-        extra_ref,
-        &["no-grpc-header", "noGRPCHeader"],
-    )
-    .and_then(serde_json::Value::as_bool)
-    .unwrap_or(false);
+            None => Vec::new(),
+        };
+    let no_grpc_header = xhttp_lookup(xhttp_opts, extra_ref, &["no-grpc-header", "noGRPCHeader"])
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let no_sse_header = xhttp_lookup(
         xhttp_opts,
         extra_ref,
@@ -4610,11 +4548,9 @@ fn parse_vless_xhttp_config(
     )
     .and_then(serde_json::Value::as_bool)
     .unwrap_or(false);
-    let x_padding_bytes = if let Some(padding_val) = xhttp_lookup(
-        xhttp_opts,
-        extra_ref,
-        &["x-padding-bytes", "xPaddingBytes"],
-    ) {
+    let x_padding_bytes = if let Some(padding_val) =
+        xhttp_lookup(xhttp_opts, extra_ref, &["x-padding-bytes", "xPaddingBytes"])
+    {
         if let Some(s) = padding_val.as_str() {
             let parts: Vec<&str> = s.split('-').collect();
             if parts.len() != 2 {
@@ -4758,7 +4694,11 @@ fn parse_vless_xhttp_download_opener(
     let dl_skip_verify = dl_obj
         .get("skip-cert-verify")
         .or_else(|| dl_obj.get("allowInsecure"))
-        .or_else(|| dl_obj.get("tlsSettings").and_then(|s| s.get("allowInsecure")))
+        .or_else(|| {
+            dl_obj
+                .get("tlsSettings")
+                .and_then(|s| s.get("allowInsecure"))
+        })
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(primary_skip_cert_verify);
     let dl_alpn: Vec<String> = dl_obj
@@ -4778,9 +4718,14 @@ fn parse_vless_xhttp_download_opener(
         dl_map.insert(k.clone(), v.clone());
     }
     if let Some(ro) = dl_obj.get("realitySettings") {
-        dl_map.entry("reality-opts".to_string()).or_insert_with(|| ro.clone());
+        dl_map
+            .entry("reality-opts".to_string())
+            .or_insert_with(|| ro.clone());
     }
-    if let Some(xo) = dl_obj.get("xhttp-opts").or_else(|| dl_obj.get("xhttpSettings")) {
+    if let Some(xo) = dl_obj
+        .get("xhttp-opts")
+        .or_else(|| dl_obj.get("xhttpSettings"))
+    {
         dl_map.insert("xhttp-opts".to_string(), xo.clone());
     } else {
         dl_map.insert("xhttp-opts".to_string(), dl_val.clone());
@@ -5444,7 +5389,6 @@ fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
     }
 }
 
-
 pub fn parse_proxy_group(
     config: &crate::raw::RawProxyGroup,
     existing_proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
@@ -5906,13 +5850,7 @@ mod tests {
     /// Omitted `smux:` pool fields resolve to `MuxOptions::default` — the
     /// parser must not carry a second copy of the 4/4/4 constants that can
     /// drift from the runtime source of truth.
-    #[cfg(all(
-        feature = "mux",
-        any(
-            feature = "vless",
-            feature = "ss",
-        )
-    ))]
+    #[cfg(all(feature = "mux", any(feature = "vless", feature = "ss",)))]
     #[test]
     fn smux_omitted_pool_fields_use_muxoptions_default() {
         let node = proxy_config(
@@ -5924,13 +5862,7 @@ mod tests {
 
     /// A single explicit field overrides only that field; the rest still
     /// come from `MuxOptions::default`.
-    #[cfg(all(
-        feature = "mux",
-        any(
-            feature = "vless",
-            feature = "ss",
-        )
-    ))]
+    #[cfg(all(feature = "mux", any(feature = "vless", feature = "ss",)))]
     #[test]
     fn smux_partial_override_keeps_other_defaults() {
         let node = proxy_config(
@@ -5946,13 +5878,7 @@ mod tests {
 
     /// The legacy `mux:` alias feeds the same parse; `smux:` wins when both
     /// are present.
-    #[cfg(all(
-        feature = "mux",
-        any(
-            feature = "vless",
-            feature = "ss",
-        )
-    ))]
+    #[cfg(all(feature = "mux", any(feature = "vless", feature = "ss",)))]
     #[test]
     fn smux_key_takes_precedence_over_mux_alias() {
         let node = proxy_config(
@@ -5968,13 +5894,7 @@ mod tests {
 
     /// String rates parse through `string_to_bps` at parse time; the
     /// weak decoder also accepts numbers and integral floats.
-    #[cfg(all(
-        feature = "mux",
-        any(
-            feature = "vless",
-            feature = "ss",
-        )
-    ))]
+    #[cfg(all(feature = "mux", any(feature = "vless", feature = "ss",)))]
     #[test]
     fn smux_brutal_opts_parses_rates_and_weak_shapes() {
         let brutal_of = |block: &str| -> Option<meow_proxy::mux::MuxBrutal> {
@@ -6020,13 +5940,7 @@ mod tests {
 
     /// `enabled: true` yields `Some` even when both rates are zero or
     /// unparseable — the exchange still runs upstream.
-    #[cfg(all(
-        feature = "mux",
-        any(
-            feature = "vless",
-            feature = "ss",
-        )
-    ))]
+    #[cfg(all(feature = "mux", any(feature = "vless", feature = "ss",)))]
     #[test]
     fn smux_brutal_opts_enabled_with_zero_or_garbage_rates_is_some() {
         let brutal_of = |block: &str| -> Option<meow_proxy::mux::MuxBrutal> {
@@ -6063,13 +5977,7 @@ mod tests {
     /// The eager shape contract: a scalar/list `brutal-opts`, a bool or
     /// structured `up`/`down`, and a string `enabled` are hard errors —
     /// including under `smux.enabled: false`.
-    #[cfg(all(
-        feature = "mux",
-        any(
-            feature = "vless",
-            feature = "ss",
-        )
-    ))]
+    #[cfg(all(feature = "mux", any(feature = "vless", feature = "ss",)))]
     #[test]
     fn smux_brutal_opts_malformed_shapes_hard_error() {
         let err_of = |mux: &str, smux_enabled: bool| -> String {
@@ -6111,13 +6019,7 @@ mod tests {
 
     /// `brutal-opts` + `protocol: muxcool` is a node defect — the frame
     /// mux has no `_BrutalBwExchange` stream to negotiate over.
-    #[cfg(all(
-        feature = "mux",
-        any(
-            feature = "vless",
-            feature = "ss",
-        )
-    ))]
+    #[cfg(all(feature = "mux", any(feature = "vless", feature = "ss",)))]
     #[test]
     fn smux_brutal_opts_rejects_muxcool() {
         let node = proxy_config(
@@ -6131,13 +6033,7 @@ mod tests {
     /// shape decode — a malformed `brutal-opts` under `smux.enabled:
     /// false` must reject the document there too, before ECH I/O, not
     /// only in the real parse below it.
-    #[cfg(all(
-        feature = "mux",
-        any(
-            feature = "vless",
-            feature = "ss",
-        )
-    ))]
+    #[cfg(all(feature = "mux", any(feature = "vless", feature = "ss",)))]
     #[test]
     fn check_mux_shape_propagates_brutal_opts_errors() {
         // `check_mux_shape` filters nodes on their compiled `type` — pick
@@ -6193,9 +6089,6 @@ mod tests {
     }
 
     // ─── Trojan ws-opts normalization (issue #1034) ─────────────────────
-
-
-
 
     // ─── global-client-fingerprint (issue #974) ─────────────────────────
 
@@ -6358,11 +6251,7 @@ mod tests {
     /// the adapter actually baked, so a call site that dropped the global
     /// argument cannot fake it. shadow-tls v1 keeps its upstream TLS 1.2
     /// cap: even an inherited fingerprint is dropped there.
-    #[cfg(any(
-        feature = "anytls",
-        feature = "shadow-tls",
-        feature = "trusttunnel"
-    ))]
+    #[cfg(any(feature = "anytls", feature = "shadow-tls", feature = "trusttunnel"))]
     #[tokio::test]
     async fn protocol_sites_inherit_global_client_fingerprint() {
         let direct: std::sync::Arc<dyn meow_proxy::dialer::TcpDialer> =
@@ -6538,14 +6427,20 @@ mod tests {
         }
 
         for tls in ["xhttp-opts:\n  mode: auto\n", "xhttp-opts:\n  mode: ''\n"] {
-            let parsed =
-                parse_vless_xhttp_config(&proxy_config(tls), "203.0.113.7", "cdn.example.com", true)
-                    .expect("auto without REALITY is packet-up");
+            let parsed = parse_vless_xhttp_config(
+                &proxy_config(tls),
+                "203.0.113.7",
+                "cdn.example.com",
+                true,
+            )
+            .expect("auto without REALITY is packet-up");
             assert_eq!(parsed.mode, "packet-up");
         }
 
         for mode in ["stream-up", "packet-up", "stream-one"] {
-            let cfg = proxy_config(&format!("xhttp-opts:\n  mode: {mode}\n  sc-max-each-post-bytes: 512000\n"));
+            let cfg = proxy_config(&format!(
+                "xhttp-opts:\n  mode: {mode}\n  sc-max-each-post-bytes: 512000\n"
+            ));
             let parsed = parse_vless_xhttp_config(&cfg, "203.0.113.7", "cdn.example.com", true)
                 .expect("explicit mode parses");
             assert_eq!(parsed.mode, mode);
@@ -9748,7 +9643,10 @@ tls: true
 
         let cfg_range = proxy_config("fragment:\n  packets: 1-3\n  length: 20-40\n  delay: 0\n");
         let frag_range = parse_fragment_opts(&cfg_range).unwrap().unwrap();
-        assert_eq!(frag_range.packets, FragmentPackets::Range { from: 1, to: 3 });
+        assert_eq!(
+            frag_range.packets,
+            FragmentPackets::Range { from: 1, to: 3 }
+        );
 
         let cfg_all_zero = proxy_config("fragment:\n  packets: 0\n  lengths: [\"1-3\", \"5-10\", \"20-40\"]\n  intervals: [\"1-2\", \"5-10\"]\n");
         let frag_all = parse_fragment_opts(&cfg_all_zero).unwrap().unwrap();
@@ -9786,9 +9684,8 @@ tls: true
     fn parse_direct_with_fragment_wires_adapter() {
         use meow_transport::fragment::{FragmentPackets, FragmentRange};
 
-        let cfg = proxy_config(
-            "tls-fragment:\n  packets: tlshello\n  length: 10-30\n  interval: 2-5\n",
-        );
+        let cfg =
+            proxy_config("tls-fragment:\n  packets: tlshello\n  length: 10-30\n  interval: 2-5\n");
         let adapter = parse_direct("direct-frag", &cfg, true, None).unwrap();
         let frag = adapter.fragment_config().expect("direct fragment wired");
         assert_eq!(frag.packets, FragmentPackets::TlsHello);

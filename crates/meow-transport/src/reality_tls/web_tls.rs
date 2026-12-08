@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::*;
-use crate::tls::{TlsConfig, boring_backend};
+use crate::tls::{boring_backend, TlsConfig};
 
 const HS_COMPRESSED_CERTIFICATE: u8 = 25;
 const HS_CERTIFICATE_REQUEST: u8 = 13;
@@ -111,7 +111,9 @@ impl crate::Transport for WebTlsLayer {
             Ok(Err(WebTlsError::Incompatible(why))) => {
                 self.stage.store(2, Ordering::Relaxed);
                 self.retry_pending.store(true, Ordering::Relaxed);
-                Err(TransportError::Tls(format!("server needs the BoringSSL path: {why}")))
+                Err(TransportError::Tls(format!(
+                    "server needs the BoringSSL path: {why}"
+                )))
             }
         }
     }
@@ -335,7 +337,9 @@ fn decompress_certificate(body: &[u8]) -> Result<Vec<u8>> {
     let clen = take_u24(body, &mut p)?;
     let data = take(body, &mut p, clen)?;
     if ulen > MAX_DECOMPRESSED_CERT {
-        return Err(TransportError::ResourceLimit("certificate too large".into()));
+        return Err(TransportError::ResourceLimit(
+            "certificate too large".into(),
+        ));
     }
     let mut out = Vec::with_capacity(ulen);
     match alg {
@@ -401,7 +405,8 @@ fn verify_certificate_signature(
             };
             let mut v = Verifier::new(md, &key).map_err(e)?;
             v.set_rsa_padding(Padding::PKCS1_PSS).map_err(e)?;
-            v.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH).map_err(e)?;
+            v.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH)
+                .map_err(e)?;
             v.set_rsa_mgf1_md(md).map_err(e)?;
             v.update(&content).map_err(e)?;
             v.verify(sig).map_err(e)?
@@ -419,6 +424,8 @@ fn verify_certificate_signature(
     if ok {
         Ok(())
     } else {
-        Err(TransportError::Tls("CertificateVerify signature mismatch".into()))
+        Err(TransportError::Tls(
+            "CertificateVerify signature mismatch".into(),
+        ))
     }
 }

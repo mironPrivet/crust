@@ -13,12 +13,12 @@ the canonical, in-repo source a release is cut from.
 #### Что нового
 - Все виды маскировки `finalmask` (TCP и UDP).
 - Обновлённые QUIC/HTTP3-отпечатки браузеров.
-- Быстрое восстановление при смене сети (Wi-Fi ↔ мобильная), `POST /network/changed`.
+- Быстрое восстановление при смене сети (Wi-Fi ↔ мобильная), `POST /network/changed`, а также нативные уведомления смены сети ОС на Linux (`rtnetlink`), Windows (`NotifyIpInterfaceChange` / `NotifyRouteChange2`) и macOS (`PF_ROUTE`).
 - DNS-серверы `system` и `dhcp://<интерфейс>`.
 - Группы `url-test`, `fallback`, `load-balance` быстрее переключаются с проблемных серверов и учитывают перегруз серверов xrust.
 - Самодиагностика: `meow-cli doctor` и `GET /doctor`.
 - Улучшены входящие подключения и TUN.
-- Исправлено: снова работает VLESS Encryption.
+- Исправлено: снова работает VLESS Encryption; ограничены per-peer таблицы UDP `finalmask` и реестр слушателей VLESS.
 
 ### Added
 

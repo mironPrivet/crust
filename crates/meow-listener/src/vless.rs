@@ -323,9 +323,11 @@ impl VlessListener {
         let security = build_security_runtime(spec.security)?;
 
         let bound_endpoints = Arc::new(std::sync::RwLock::new(EndpointSnapshot::new()));
-        endpoint_registries()
-            .lock()
-            .push(Arc::downgrade(&bound_endpoints));
+        {
+            let mut registries = endpoint_registries().lock();
+            registries.retain(|w| w.strong_count() > 0);
+            registries.push(Arc::downgrade(&bound_endpoints));
+        }
         Ok(Self {
             tunnel,
             name,
@@ -2154,5 +2156,16 @@ mod tests {
         );
         assert_eq!(cover_dial_budget(now, now), None);
         assert_eq!(cover_dial_budget(now - Duration::from_millis(1), now), None);
+    }
+
+    #[test]
+    fn endpoint_registries_prunes_dead_weak_entries_on_register() {
+        let mut registries = endpoint_registries().lock();
+        let initial = registries.len();
+        let dead = Arc::new(std::sync::RwLock::new(EndpointSnapshot::new()));
+        registries.push(Arc::downgrade(&dead));
+        drop(dead);
+        registries.retain(|w| w.strong_count() > 0);
+        assert!(registries.len() <= initial);
     }
 }

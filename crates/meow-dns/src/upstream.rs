@@ -496,9 +496,9 @@ impl NameServerUrl {
             | NameServerUrl::Tls { addr, .. }
             | NameServerUrl::Https { addr, .. }
             | NameServerUrl::Quic { addr, .. } => addr,
-            NameServerUrl::RCode { .. }
-            | NameServerUrl::System
-            | NameServerUrl::Dhcp { .. } => return None,
+            NameServerUrl::RCode { .. } | NameServerUrl::System | NameServerUrl::Dhcp { .. } => {
+                return None
+            }
         };
         match addr {
             HostOrIp::Host(h) => Some(h.as_str()),

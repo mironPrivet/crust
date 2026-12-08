@@ -6,7 +6,6 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-
 /// Owns the set of running health-check tasks, keyed by group name.
 /// `reconcile` is called on every config commit (startup, `PUT /configs`,
 /// section mutations, subscription refresh): new groups get a task, removed

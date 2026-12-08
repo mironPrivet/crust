@@ -13730,7 +13730,10 @@ async fn proxies_expose_client_fingerprint_and_mlkem_diagnostics() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(all["proxies"]["rl-modern"]["clientFingerprint"], "chrome");
     assert_eq!(all["proxies"]["rl-modern"]["fingerprintMlKem"], true);
-    assert_eq!(all["proxies"]["rl-legacy"]["clientFingerprint"], "chrome120");
+    assert_eq!(
+        all["proxies"]["rl-legacy"]["clientFingerprint"],
+        "chrome120"
+    );
     assert_eq!(all["proxies"]["rl-legacy"]["fingerprintMlKem"], false);
     // DIRECT has no fingerprint — diagnostic fields are omitted for compatibility.
     assert!(all["proxies"]["DIRECT"].get("clientFingerprint").is_none());

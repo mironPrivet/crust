@@ -407,8 +407,14 @@ mod tests {
     fn utun_af_header_matches_ipv4_ipv6_and_rejects_invalid() {
         use super::{utun_af_header, UTUN_AF_INET, UTUN_AF_INET6};
 
-        assert_eq!(utun_af_header(&[0x45, 0x00, 0x00, 0x14]), Some(UTUN_AF_INET));
-        assert_eq!(utun_af_header(&[0x60, 0x00, 0x00, 0x00]), Some(UTUN_AF_INET6));
+        assert_eq!(
+            utun_af_header(&[0x45, 0x00, 0x00, 0x14]),
+            Some(UTUN_AF_INET)
+        );
+        assert_eq!(
+            utun_af_header(&[0x60, 0x00, 0x00, 0x00]),
+            Some(UTUN_AF_INET6)
+        );
         assert_eq!(utun_af_header(&[]), None);
         assert_eq!(utun_af_header(&[0x30, 0x00]), None);
     }

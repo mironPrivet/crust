@@ -50,10 +50,7 @@ async fn echo(layer: &TlsLayer, addr: std::net::SocketAddr) -> std::io::Result<(
     Ok(())
 }
 
-async fn spawn_echo(
-    names: &[&str],
-    tls12_only: bool,
-) -> (std::net::SocketAddr, Vec<u8>) {
+async fn spawn_echo(names: &[&str], tls12_only: bool) -> (std::net::SocketAddr, Vec<u8>) {
     install_crypto_provider();
     let (cert, key, _, _) = gen_cert(names);
     let der = cert.to_vec();
@@ -73,10 +70,14 @@ async fn spawn_echo(
     tokio::spawn(async move {
         // Serve several connections: the TLS 1.2 case reconnects after fallback.
         loop {
-            let Ok((tcp, _)) = listener.accept().await else { return };
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
                 let mut buf = [0u8; 4096];
                 loop {
                     match tls.read(&mut buf).await {
@@ -135,9 +136,17 @@ async fn wrong_name_is_rejected() {
 async fn tls12_only_server_falls_back_to_boringssl_on_retry() {
     let (addr, root) = spawn_echo(&["localhost"], true).await;
     let layer = TlsLayer::new(&cfg("chrome", Some(root), false)).unwrap();
-    assert!(echo(&layer, addr).await.is_err(), "first try cannot succeed natively");
-    assert!(layer.fingerprint_fallback(), "adapter must be told to retry");
-    echo(&layer, addr).await.expect("BoringSSL path serves TLS 1.2");
+    assert!(
+        echo(&layer, addr).await.is_err(),
+        "first try cannot succeed natively"
+    );
+    assert!(
+        layer.fingerprint_fallback(),
+        "adapter must be told to retry"
+    );
+    echo(&layer, addr)
+        .await
+        .expect("BoringSSL path serves TLS 1.2");
 }
 
 /// Handshake cost, native vs BoringSSL: `cargo test --release --test web_tls_test -- --ignored --nocapture`.
@@ -154,7 +163,10 @@ async fn handshake_cost_native_vs_boringssl() {
         for _ in 0..n {
             echo_small(&layer, addr).await;
         }
-        eprintln!("{fp}: {:.2} ms per connect+echo", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+        eprintln!(
+            "{fp}: {:.2} ms per connect+echo",
+            t.elapsed().as_secs_f64() * 1000.0 / n as f64
+        );
     }
 }
 

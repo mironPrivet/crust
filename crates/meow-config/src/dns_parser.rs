@@ -4774,8 +4774,6 @@ mod tests {
         );
     }
 
-
-
     /// `?proxy=` on a `proxy-server-nameserver` entry flows through the
     /// same circularity audit as `#PROXY`: tagging a hostname-node proxy
     /// there is still circular and must warn.

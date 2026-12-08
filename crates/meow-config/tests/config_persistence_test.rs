@@ -570,7 +570,10 @@ fn rebuild_from_raw_binds_invalid_proxy_dead() {
         "uuid".to_string(),
         serde_json::Value::String("not-a-uuid".into()),
     );
-    bad_proxy.insert("server".to_string(), serde_json::Value::String("1.2.3.4".into()));
+    bad_proxy.insert(
+        "server".to_string(),
+        serde_json::Value::String("1.2.3.4".into()),
+    );
     bad_proxy.insert("port".to_string(), serde_json::Value::from(1));
     raw.proxies = Some(vec![bad_proxy]);
     let proxies = rebuild_from_raw(&raw).unwrap().proxies;

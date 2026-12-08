@@ -743,7 +743,10 @@ mod tests {
             // Force next rotation.
             state.rotate(Instant::now());
         }
-        assert!(seen.len() > 1, "port hopping must rotate across configured ports");
+        assert!(
+            seen.len() > 1,
+            "port hopping must rotate across configured ports"
+        );
         // Unrelated port is not rewritten.
         let other: SocketAddr = "198.51.100.10:12345".parse().unwrap();
         assert_eq!(state.normalize_source(other), other);
@@ -751,7 +754,7 @@ mod tests {
 
     #[test]
     fn gecko_wire_compat_with_xrust_udpmask() {
-        use blake2::{Blake2b, Digest, digest::consts::U32};
+        use blake2::{digest::consts::U32, Blake2b, Digest};
 
         let password = b"xrust-interop-secret";
         let peer: SocketAddr = PEER.parse().unwrap();
@@ -775,7 +778,11 @@ mod tests {
         let mut decoded = None;
         for idx in 0..total {
             let start = usize::from(idx) * part;
-            let end = if idx + 1 == total { payload.len() } else { start + part };
+            let end = if idx + 1 == total {
+                payload.len()
+            } else {
+                start + part
+            };
             let mut frame = vec![0x80, 42, (idx << 4) | total, 0, 16];
             frame.extend_from_slice(&[0xaa; 16]);
             frame.extend_from_slice(&payload[start..end]);
@@ -795,7 +802,11 @@ mod tests {
             let mut h = Blake2b::<U32>::new_with_prefix(password);
             Digest::update(&mut h, salt);
             let key: [u8; 32] = h.finalize().into();
-            let plain: Vec<u8> = ct.iter().enumerate().map(|(i, b)| b ^ key[i % 32]).collect();
+            let plain: Vec<u8> = ct
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ key[i % 32])
+                .collect();
             assert_eq!(plain[0], 0x80);
             let idx = usize::from(plain[2] >> 4);
             let cnt = usize::from(plain[2] & 0x0f);

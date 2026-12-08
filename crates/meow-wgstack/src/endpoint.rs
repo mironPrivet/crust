@@ -2229,7 +2229,7 @@ mod tests {
     /// `pkts[sent..sent + n]` offset must stay exact — and a plain
     /// loop elsewhere. The receiver sees every datagram once, in
     /// order.
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn send_batch_chunks_past_stack_bound() {
         let a_sock = std_sock();
         let b_sock = std_sock();
@@ -2240,21 +2240,23 @@ mod tests {
 
         // > 2 × the per-call chunk ⇒ ≥3 kernel rounds on either backend
         // (mmsg chunks at `WIRE_DRAIN_BUDGET`, msgx at `MSGX_CHUNK`).
-        // Payloads stay ≤39 B so the queued batch fits a stock kernel
-        // receive buffer whole.
+        // Drain concurrently so stock Linux `net.core.rmem_max` (212 KiB)
+        // does not drop tail datagrams before the reader starts.
         const N: usize = 2 * WIRE_DRAIN_BUDGET + 2;
         let payloads: Vec<Vec<u8>> = (0..N).map(|i| vec![i as u8; 8 + i % 32]).collect();
         let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let rx = tokio::spawn(async move { drain_all(&b, N).await });
+        tokio::task::yield_now().await;
         a.writable().await.expect("sender writable");
         assert_eq!(a.send_batch(&refs, b_addr), N, "all chunks sent");
 
-        let got = drain_all(&b, N).await;
+        let got = rx.await.expect("drain task");
         assert_eq!(got, payloads, "every datagram exactly once, in order");
     }
 
     /// The unconnected half of the same pin: `send_batch_to` carries
     /// each datagram's own destination across the same chunk boundary.
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn send_batch_to_chunks_past_stack_bound() {
         let a = ep(std_sock(), false);
         let b_sock = std_sock();
@@ -2265,10 +2267,12 @@ mod tests {
         let payloads: Vec<Vec<u8>> = (0..N).map(|i| vec![i as u8; 8 + i % 32]).collect();
         let refs: Vec<(SocketAddr, &[u8])> =
             payloads.iter().map(|p| (b_addr, p.as_slice())).collect();
+        let rx = tokio::spawn(async move { drain_all(&b, N).await });
+        tokio::task::yield_now().await;
         a.writable().await.expect("sender writable");
         assert_eq!(a.send_batch_to(&refs), N, "all chunks sent");
 
-        let got = drain_all(&b, N).await;
+        let got = rx.await.expect("drain task");
         assert_eq!(got, payloads, "every datagram exactly once, in order");
     }
 

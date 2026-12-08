@@ -174,7 +174,13 @@ impl Transport for RealityTlsLayer {
     async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
         let result = match tokio::time::timeout(
             REALITY_HANDSHAKE_TIMEOUT,
-            reality_handshake(inner, &self.server_name, &self.alpn, &self.reality, self.profile),
+            reality_handshake(
+                inner,
+                &self.server_name,
+                &self.alpn,
+                &self.reality,
+                self.profile,
+            ),
         )
         .await
         {
@@ -242,52 +248,54 @@ fn complete_key_exchange(
     hybrid: Option<&HybridKeyMaterial>,
 ) -> Result<SharedSecret> {
     Ok(match parsed_server_hello.group {
-            GROUP_X25519 => {
-                let mut share = [0u8; 32];
-                share.copy_from_slice(parsed_server_hello.key_share);
-                SharedSecret::X25519(x25519(client_private, &share)?)
-            }
-            // X25519MLKEM768: server share = ML-KEM ciphertext || X25519;
-            // shared secret = ML-KEM secret || X25519 secret.
-            GROUP_X25519_MLKEM768 => {
-                let Some(hybrid) = hybrid else {
-                    return Err(TransportError::Tls(
-                        "Reality TLS: server picked X25519MLKEM768, which was not offered".into(),
-                    ));
-                };
-                let (ct, x_pub) = parsed_server_hello
-                    .key_share
-                    .split_at_checked(MLKEM768_CIPHERTEXT_BYTES)
-                    .filter(|(_, x)| x.len() == 32)
-                    .ok_or_else(|| {
-                        TransportError::Tls("Reality TLS: malformed X25519MLKEM768 share".into())
-                    })?;
-                let mut share = [0u8; 32];
-                share.copy_from_slice(x_pub);
-                let pq =
-                    Zeroizing::new(hybrid.pq_private.decapsulate(ct).map_err(|e| {
-                        TransportError::Tls(format!("ML-KEM-768 decapsulation: {e}"))
-                    })?);
-                // Construct the secret before the fallible X25519 exchange:
-                // if the peer's share is a low-order point, `?` returns with
-                // the object live and `Drop` still erases the ML-KEM half —
-                // a bare buffer built up in pieces would leak it unwiped.
-                let mut secret = SharedSecret::Hybrid(Zeroizing::new([0u8; 64]));
-                let SharedSecret::Hybrid(bytes) = &mut secret else {
-                    unreachable!("just constructed as Hybrid")
-                };
-                bytes[..32].copy_from_slice(&pq[..]);
-                drop(pq);
-                let x_shared = x25519(&hybrid.x_private, &share)?;
-                bytes[32..].copy_from_slice(&x_shared[..]);
-                secret
-            }
-            other => {
-                return Err(TransportError::Tls(format!(
-                    "Reality TLS: server key-share group 0x{other:04x} was not offered"
-                )))
-            }
-        })
+        GROUP_X25519 => {
+            let mut share = [0u8; 32];
+            share.copy_from_slice(parsed_server_hello.key_share);
+            SharedSecret::X25519(x25519(client_private, &share)?)
+        }
+        // X25519MLKEM768: server share = ML-KEM ciphertext || X25519;
+        // shared secret = ML-KEM secret || X25519 secret.
+        GROUP_X25519_MLKEM768 => {
+            let Some(hybrid) = hybrid else {
+                return Err(TransportError::Tls(
+                    "Reality TLS: server picked X25519MLKEM768, which was not offered".into(),
+                ));
+            };
+            let (ct, x_pub) = parsed_server_hello
+                .key_share
+                .split_at_checked(MLKEM768_CIPHERTEXT_BYTES)
+                .filter(|(_, x)| x.len() == 32)
+                .ok_or_else(|| {
+                    TransportError::Tls("Reality TLS: malformed X25519MLKEM768 share".into())
+                })?;
+            let mut share = [0u8; 32];
+            share.copy_from_slice(x_pub);
+            let pq = Zeroizing::new(
+                hybrid
+                    .pq_private
+                    .decapsulate(ct)
+                    .map_err(|e| TransportError::Tls(format!("ML-KEM-768 decapsulation: {e}")))?,
+            );
+            // Construct the secret before the fallible X25519 exchange:
+            // if the peer's share is a low-order point, `?` returns with
+            // the object live and `Drop` still erases the ML-KEM half —
+            // a bare buffer built up in pieces would leak it unwiped.
+            let mut secret = SharedSecret::Hybrid(Zeroizing::new([0u8; 64]));
+            let SharedSecret::Hybrid(bytes) = &mut secret else {
+                unreachable!("just constructed as Hybrid")
+            };
+            bytes[..32].copy_from_slice(&pq[..]);
+            drop(pq);
+            let x_shared = x25519(&hybrid.x_private, &share)?;
+            bytes[32..].copy_from_slice(&x_shared[..]);
+            secret
+        }
+        other => {
+            return Err(TransportError::Tls(format!(
+                "Reality TLS: server key-share group 0x{other:04x} was not offered"
+            )))
+        }
+    })
 }
 
 async fn reality_handshake(

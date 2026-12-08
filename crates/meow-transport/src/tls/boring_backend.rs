@@ -2641,7 +2641,10 @@ pub(crate) fn verify_server_chain(
             if !ctx.verify_cert()? {
                 return Ok(ctx.verify_result());
             }
-            if ctx.chain().is_some_and(super::distrust::chain_is_distrusted) {
+            if ctx
+                .chain()
+                .is_some_and(super::distrust::chain_is_distrusted)
+            {
                 return Ok(Err(boring::x509::X509VerifyError::CERT_REVOKED));
             }
             Ok(Ok(()))
