@@ -4436,6 +4436,7 @@ strict-bogus-key: 1
             "tcp-keepalive-interval",
             "tcp-keepalive-probes",
             "tls",
+            "tls-fragment",
             "tproxy-port",
             "tproxy-sni",
             "traffic-ledger",
