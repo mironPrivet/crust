@@ -885,6 +885,69 @@ async fn external_ui_serves_static_directory() {
     assert!(body_string(resp).await.contains("console.log"));
 }
 
+#[tokio::test]
+async fn external_ui_serves_nested_dashboard_subdir() {
+    let dir = tempfile::tempdir().unwrap();
+    let subdir = dir.path().join("metacubexd");
+    std::fs::create_dir_all(&subdir).unwrap();
+    std::fs::write(
+        subdir.join("index.html"),
+        "<html><body>metacubexd dashboard</body></html>",
+    )
+    .unwrap();
+
+    let resolver = Arc::new(Resolver::new(
+        vec!["8.8.8.8:53".parse().unwrap()],
+        vec![],
+        DnsMode::Normal,
+        DomainTrie::new(),
+        true,
+        true,
+    ));
+    let tunnel = Tunnel::new(resolver);
+    let raw = test_raw_config();
+    let meow_config::RebuildResult {
+        proxies,
+        rules,
+        sub_rules,
+        ..
+    } = meow_config::rebuild_from_raw(&raw).unwrap();
+    tunnel.update_proxies(proxies, Default::default());
+    tunnel.update_rules_with_sub_rules(rules, sub_rules);
+    let state = Arc::new(AppState {
+        tunnel,
+        secret: None,
+        config_path: Some(String::new()),
+        raw_config: Arc::new(RwLock::new(raw)),
+        log_tx: test_log_tx(),
+        proxy_providers: Arc::new(DashMap::new()),
+        provider_dialer_registry: Default::default(),
+        ntp_reconcile: None,
+        rule_providers: Arc::new(RwLock::new(HashMap::new())),
+        rule_provider_refresh: Default::default(),
+        proxy_provider_refresh: Default::default(),
+        listeners: vec![],
+        external_ui: Some(dir.path().to_path_buf()),
+        traffic_feed: Default::default(),
+        dns_server: Default::default(),
+        ui_storage: Default::default(),
+        listener_gate: None,
+        cors: Default::default(),
+    });
+    let app = create_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::get("/ui/metacubexd/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("metacubexd dashboard"));
+}
+
 // ── Existing endpoint tests ──────────────────────────────────────
 
 #[tokio::test]

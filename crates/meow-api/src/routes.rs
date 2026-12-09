@@ -5925,7 +5925,7 @@ async fn put_configs(
                     );
                 }
             }
-            if group.include_all_proxies.unwrap_or(false) {
+            if group.include_all.unwrap_or(false) || group.include_all_proxies.unwrap_or(false) {
                 let leaf = rematch_names.iter().chain(dns_names.iter()).next();
                 if let Some(leaf) = leaf {
                     return reload_rejected(

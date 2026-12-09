@@ -639,6 +639,7 @@ pub(crate) fn build_nft_ruleset(
             "{mark_rule}",
             "    ip daddr 127.0.0.0/8 accept\n",
             "    ip6 daddr ::1 accept\n",
+            "    fib daddr type local accept\n",
             "{bypass}",
             "    tcp dport 1-65535 redirect to :{port}\n",
             "  }}\n",
@@ -769,6 +770,21 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     // ─── nftables ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn nft_local_fib_bypass_appears_before_redirect() {
+        let ruleset = build_nft_ruleset("meow_tproxy_1_0", 7895, Some(0xff), &[]);
+        let local_pos = ruleset
+            .find("fib daddr type local accept")
+            .expect("fib daddr type local accept rule must be present");
+        let redirect_pos = ruleset
+            .find("tcp dport 1-65535 redirect to :7895")
+            .expect("redirect rule must be present");
+        assert!(
+            local_pos < redirect_pos,
+            "local address bypass must precede the catch-all redirect:\n{ruleset}"
+        );
+    }
 
     #[test]
     fn nft_ruleset_contains_expected_skeleton() {
