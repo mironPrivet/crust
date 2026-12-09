@@ -3160,7 +3160,7 @@ fn reject_group_membership_cycles(
             .map(String::as_str)
             .filter(|m| proxies.contains_key(*m))
             .collect();
-        if group.include_all_proxies.unwrap_or(false) {
+        if group.include_all.unwrap_or(false) || group.include_all_proxies.unwrap_or(false) {
             members.extend(
                 include_all_proxy_names
                     .iter()
@@ -4261,7 +4261,7 @@ fn build_proxy_layer(
                 );
             }
         }
-        if group.include_all_proxies.unwrap_or(false) {
+        if group.include_all.unwrap_or(false) || group.include_all_proxies.unwrap_or(false) {
             if let Some(hop) = include_all_proxies
                 .iter()
                 .find(|p| is_non_transport_leaf(p))
@@ -9176,7 +9176,7 @@ fn declared_group_would_land(
         .iter()
         .filter(|n| resolvable.contains(n.as_str()))
         .count();
-    if g.include_all_proxies.unwrap_or(false) {
+    if g.include_all.unwrap_or(false) || g.include_all_proxies.unwrap_or(false) {
         members += landed_leaves;
     }
     // Provider slots never supply relay members — a `use:` there is
@@ -9531,12 +9531,11 @@ fn build_named_listeners(
             "tproxy",
             ListenerSpec::TProxy {
                 sni: global_tproxy_sni,
-                // The shorthand keeps the managed-firewall default (issue
-                // #563): external management is an explicit `listeners:`
-                // opt-in only. UDP likewise stays opt-in (issue #564).
-                // mihomo's real-TPROXY `tproxy-port` is `listeners:` with
-                // `transparent: true` here.
-                firewall: true,
+                // Shorthand `tproxy-port` matches mihomo: an external manager
+                // (e.g. OpenClash on OpenWrt) owns the firewall rules, so
+                // automatic nftables/pf installation is disabled unless
+                // explicitly configured via `listeners:`.
+                firewall: false,
                 udp: false,
                 udp_timeout: default_udp_timeout_secs(),
                 transparent: false,
@@ -10390,18 +10389,13 @@ async fn build_config_inner(
     };
 
     // API config
+    // Serve `external-ui` directly at `/ui/` (matching mihomo / OpenClash,
+    // where `/ui/<external-ui-name>/` resolves to `<external-ui>/<external-ui-name>/`).
     let external_ui = raw
         .external_ui
         .as_deref()
         .filter(|s| !s.is_empty())
-        .map(|base| {
-            let mut dir = PathBuf::from(base);
-            // mihomo nests the actual files under `external-ui-name` when present.
-            if let Some(name) = raw.external_ui_name.as_deref().filter(|s| !s.is_empty()) {
-                dir.push(name);
-            }
-            dir
-        });
+        .map(PathBuf::from);
     // `external-controller-{tls,unix,pipe}` keep their strings: `-t` must
     // validate shape only, and each is resolved at endpoint bind (like
     // upstream, which never parses them into SockAddrs). `""` disables.

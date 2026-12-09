@@ -5484,7 +5484,7 @@ fn parse_proxy_group_inner(
 
     // Match mihomo: include only top-level `proxies:` entries, not built-ins
     // or proxy groups that happen to have entered the registry already.
-    if config.include_all_proxies.unwrap_or(false) {
+    if config.include_all.unwrap_or(false) || config.include_all_proxies.unwrap_or(false) {
         for p in include_all_proxies {
             if group_filter.as_ref().is_none_or(|f| f.keep(p.as_ref())) {
                 proxies.push(Arc::clone(p));

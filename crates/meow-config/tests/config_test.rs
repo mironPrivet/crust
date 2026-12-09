@@ -711,6 +711,58 @@ proxy-groups:
     );
 }
 
+#[tokio::test]
+async fn test_include_all_cyrillic_filter_and_exclude_filter_with_empty_proxies() {
+    let yaml = r#"
+proxies:
+  - name: "🇵🇱 Польша 1 XHTTP"
+    type: socks5
+    server: 127.0.0.1
+    port: 10001
+  - name: "🇵🇱 Польша МОСТ XHTTP"
+    type: socks5
+    server: 127.0.0.1
+    port: 10002
+  - name: "🇩🇪 Германия 1 XHTTP"
+    type: socks5
+    server: 127.0.0.1
+    port: 10003
+
+proxy-groups:
+  - name: poland-xhttp
+    type: select
+    include-all: true
+    filter: "(?i)Польша.*XHTTP$"
+    exclude-filter: "(?i)(МОСТ|MOCT)"
+    proxies: []
+"#;
+
+    let config = load_config_from_str(yaml).await.unwrap();
+    let group = config
+        .proxies
+        .get("poland-xhttp")
+        .expect("poland-xhttp must be built");
+    let members = group
+        .members()
+        .expect("poland-xhttp must expose its members");
+
+    assert_eq!(members, vec!["🇵🇱 Польша 1 XHTTP".to_string()]);
+}
+
+#[tokio::test]
+async fn test_external_ui_with_external_ui_name_keeps_root_path() {
+    let yaml = r#"
+external-ui: "/usr/share/openclash/ui"
+external-ui-name: metacubexd
+"#;
+
+    let config = load_config_from_str(yaml).await.unwrap();
+    assert_eq!(
+        config.api.external_ui,
+        Some(std::path::PathBuf::from("/usr/share/openclash/ui"))
+    );
+}
+
 /// mihomo's `hidden:` / `icon:` group keys reach every group type the
 /// parser builds; a group that sets neither is shown with no icon, and so
 /// is the auto-created `GLOBAL`.
@@ -2132,7 +2184,7 @@ tproxy-sni: true
         tproxy.spec,
         ListenerSpec::TProxy {
             sni: true,
-            firewall: true,
+            firewall: false,
             udp: false,
             udp_timeout: 60,
             transparent: false,
@@ -2160,7 +2212,7 @@ tproxy-sni: false
         tproxy.spec,
         ListenerSpec::TProxy {
             sni: false,
-            firewall: true,
+            firewall: false,
             udp: false,
             udp_timeout: 60,
             transparent: false,
@@ -2267,10 +2319,10 @@ listeners:
     }
 }
 
-/// `tproxy-port` shorthand cannot opt out — external management is an
-/// explicit `listeners:`-only feature.
+/// `tproxy-port` shorthand defaults to `firewall: false` for parity with
+/// mihomo (where an external manager like OpenClash manages firewall rules).
 #[tokio::test]
-async fn test_tproxy_shorthand_keeps_managed_firewall() {
+async fn test_tproxy_shorthand_disables_managed_firewall() {
     let yaml = "tproxy-port: 7893\n";
     let config = load_config_from_str(yaml).await.unwrap();
     let tproxy = config
@@ -2283,12 +2335,12 @@ async fn test_tproxy_shorthand_keeps_managed_firewall() {
         tproxy.spec,
         ListenerSpec::TProxy {
             sni: true,
-            firewall: true,
+            firewall: false,
             udp: false,
             udp_timeout: 60,
             transparent: false,
         },
-        "shorthand tproxy-port must keep the managed-firewall default"
+        "shorthand tproxy-port must default to firewall: false"
     );
 }
 
@@ -2399,7 +2451,7 @@ listeners:
 #[test]
 fn test_top_level_firewall_warns_and_is_ignored() {
     let yaml = r#"
-firewall: false
+firewall: true
 tproxy-port: 7893
 "#;
     #[derive(Clone)]
@@ -2439,7 +2491,7 @@ tproxy-port: 7893
         "expected a top-level `firewall:` warning, got: {logs}"
     );
 
-    // The shorthand listener stays managed (firewall: true).
+    // The shorthand listener stays externally managed (firewall: false).
     let tproxy = config
         .listeners
         .named
@@ -2449,7 +2501,7 @@ tproxy-port: 7893
     match &tproxy.spec {
         ListenerSpec::TProxy { firewall, .. } => {
             assert!(
-                *firewall,
+                !*firewall,
                 "top-level `firewall:` must not reach the shorthand"
             );
         }
