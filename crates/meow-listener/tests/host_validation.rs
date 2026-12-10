@@ -205,7 +205,9 @@ async fn socks5_domain_with_non_hostname_bytes_is_refused_and_undialed() {
     );
 
     let mut bad: Vec<&[u8]> = BAD_HOSTS.iter().map(|h| h.as_bytes()).collect();
-    bad.extend([&b"evil.com:443"[..], b"evil.com\0", b"evil com", b""]);
+    // `evil com` (space) is no longer refused: mihomo routes it (RT-02);
+    // an HTTP CONNECT outbound refuses whitespace in its own request line.
+    bad.extend([&b"evil.com:443"[..], b"evil.com\0", b""]);
     for host in bad {
         let reply = socks5_connect_domain(&tunnel, host).await;
         assert_eq!(
@@ -793,6 +795,145 @@ async fn http_origin_form_upgrade_websocket_declined_relays() {
     assert!(
         response.starts_with(b"HTTP/1.1 200 OK\r\n"),
         "an upgrade-nominated request must still relay: {:?}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+/// RT-02 harness: `DOMAIN-SUFFIX,reject.test,REJECT` then `MATCH,proxy`
+/// (an `http` upstream mock counting accepts).
+async fn rt02_tunnel() -> (meow_tunnel::Tunnel, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let (upstream, accepts) = common::spawn_counting_http_upstream().await;
+    let yaml = format!(
+        "proxies:\n  - name: proxy\n    type: http\n    server: 127.0.0.1\n    port: {}\n\
+         rules:\n  - DOMAIN-SUFFIX,reject.test,REJECT\n  - MATCH,proxy\n",
+        upstream.port()
+    );
+    let raw = meow_config::parse_raw_yaml(&yaml).unwrap();
+    let res = meow_config::rebuild_from_raw(&raw).unwrap();
+    let tunnel = common::direct_tunnel();
+    tunnel.set_mode(meow_common::TunnelMode::Rule);
+    tunnel.update_proxies(res.proxies, res.dialer_registry);
+    tunnel.update_rules(res.rules);
+    (tunnel, accepts)
+}
+
+/// RT-02: mihomo does no host validation on the SOCKS5 inbound, so IDN,
+/// spaces, `..`, a leading dot, `*`, `_`, over-long labels and odd-but-legal
+/// names get REP=0x00 and are routed by the rules. Only the #734 authority
+/// bytes, control bytes, empty names, `inet_aton` spellings and > 253 bytes
+/// stay refused.
+#[tokio::test]
+async fn socks5_accepts_hosts_mihomo_routes() {
+    let (tunnel, _accepts) = rt02_tunnel().await;
+    let long_label = format!("{}.test", "a".repeat(100));
+    let hosts: Vec<String> = vec![
+        "\u{43f}\u{440}\u{438}\u{43c}\u{435}\u{440}.test".into(),
+        "\u{4e2d}\u{6587}.suffix.test".into(),
+        "sp ace.suffix.test".into(),
+        " ".into(),
+        "a b".into(),
+        "a..b".into(),
+        ".suffix.test".into(),
+        "*.test".into(),
+        "-".into(),
+        "_".into(),
+        "xn--".into(),
+        "0x10.test".into(),
+        "a".repeat(253),
+        long_label,
+    ];
+    for host in &hosts {
+        let reply = socks5_connect_domain(&tunnel, host.as_bytes()).await;
+        assert_eq!(reply[..2], [5, 0x00], "{host:?} must be accepted");
+    }
+}
+
+/// RT-02: accepted odd names go through the rule engine like any other name:
+/// a suffix REJECT still catches `\u{4e2d}\u{6587}.reject.test`, and a name no rule
+/// names reaches the MATCH upstream (CONNECT line carries it verbatim).
+#[tokio::test]
+async fn socks5_odd_hosts_are_routed_by_rules() {
+    let (tunnel, accepts) = rt02_tunnel().await;
+    for host in [
+        "\u{4e2d}\u{6587}.reject.test",
+        "a..b.reject.test",
+        "sp ace.reject.test",
+        ".reject.test",
+        "WWW.REJECT.TEST",
+    ] {
+        let reply = socks5_connect_domain(&tunnel, host.as_bytes()).await;
+        assert_eq!(reply[..2], [5, 0x00], "{host:?}");
+    }
+    settle().await;
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "REJECT-matched odd hosts must not reach the upstream"
+    );
+    for (i, host) in [
+        "\u{43f}\u{440}\u{438}\u{43c}\u{435}\u{440}.test",
+        "a..b.other.test",
+        "*.other.test",
+        "_x.other.test",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let reply = socks5_connect_domain(&tunnel, host.as_bytes()).await;
+        assert_eq!(reply[..2], [5, 0x00], "{host:?}");
+        settle().await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            i + 1,
+            "{host:?} must reach the MATCH upstream"
+        );
+    }
+}
+
+/// RT-02 / LS-01: 254- and 255-byte SOCKS5 domains stay REP=0x01 (crust
+/// behaviour, mihomo panics), never panic, and the listener keeps serving.
+#[tokio::test]
+async fn socks5_overlong_domain_is_refused_without_panic_and_listener_survives() {
+    let (tunnel, accepts) = rt02_tunnel().await;
+    for len in [254usize, 255] {
+        let reply = socks5_connect_domain(&tunnel, "a".repeat(len).as_bytes()).await;
+        assert_eq!(reply[..2], [5, 0x01], "{len}-byte domain");
+    }
+    // Same tunnel still serves a normal request afterwards.
+    let reply = socks5_connect_domain(&tunnel, b"good.example").await;
+    assert_eq!(reply[..2], [5, 0x00]);
+    settle().await;
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+}
+
+/// RT-02: the HTTP inbounds relax the same way. ASCII odd names pass the
+/// CONNECT gate; an IDN in a `Host:` header (header values may carry 8-bit
+/// bytes) is routed. A non-ASCII CONNECT *request line* is still refused by
+/// the head parser (a separate strictness, not the host gate).
+#[tokio::test]
+async fn http_accepts_odd_names() {
+    let (tunnel, accepts) = rt02_tunnel().await;
+    for host in ["a..b.test", "*.test", "_x.test", "-.test"] {
+        let request = format!("CONNECT {host}:443 HTTP/1.1\r\n\r\n");
+        let response = http_exchange(&tunnel, request.as_bytes()).await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{host:?}: {:?}",
+            String::from_utf8_lossy(&response)
+        );
+    }
+    settle().await;
+    assert_eq!(accepts.load(Ordering::SeqCst), 4);
+
+    let response = http_exchange(
+        &tunnel,
+        "GET http://x.test/ HTTP/1.1\r\nHost: \u{43f}\u{440}\u{438}\u{43c}\u{435}\u{440}.test\r\n\r\n"
+            .as_bytes(),
+    )
+    .await;
+    assert!(
+        !response.starts_with(b"HTTP/1.1 400"),
+        "IDN Host header must not be refused: {:?}",
         String::from_utf8_lossy(&response)
     );
 }

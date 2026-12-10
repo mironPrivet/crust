@@ -5,7 +5,7 @@ use crate::udp::{self, NatTable};
 use meow_common::conn_note;
 use meow_common::conn_notes::ConnNotes;
 use meow_common::{
-    is_valid_host, metadata_ip_literal, AdapterType, Metadata, Network, ProcessInfo,
+    is_routable_host, is_valid_host, metadata_ip_literal, AdapterType, Metadata, Network, ProcessInfo,
     ProcessLookupMode, ProcessLookupPolicy, Proxy, ProxyAdapter, Rule, TargetCheck, TargetProbe,
     TunnelMode,
 };
@@ -400,7 +400,8 @@ impl TunnelInner {
     /// verdict (issue #618, mihomo's "fake DNS record missing").
     ///
     /// Also returns [`PreHandleVerdict::Drop`] when the flow's name is not
-    /// a hostname ([`is_valid_host`]): `host` as the inbound filled it, or
+    /// routable ([`is_routable_host`], the #734 authority-byte gate; mihomo
+    /// does no DNS-syntax validation): `host` as the inbound filled it, or
     /// the name a fake IP maps back to (a DNS query name is raw label
     /// bytes). Such a name matches rules differently from how an
     /// authority-shaped outbound peer parses it (`a@evil.com` misses
@@ -442,7 +443,7 @@ impl TunnelInner {
             }
             metadata.host = SmolStr::default();
         }
-        if !metadata.host.is_empty() && !is_valid_host(&metadata.host) {
+        if !metadata.host.is_empty() && !is_routable_host(&metadata.host) {
             debug!(
                 "pre_handle_metadata: drop non-hostname host {:?}",
                 metadata.host
@@ -474,7 +475,7 @@ impl TunnelInner {
         let resolver = self.resolver();
         if resolver.in_fake_ip_range(ip) {
             match resolver.reverse_lookup(ip) {
-                Some(host) if !is_valid_host(&host) => {
+                Some(host) if !is_routable_host(&host) => {
                     debug!("pre_handle_metadata: drop fake-ip {ip} → non-hostname {host:?}");
                     conn_note!(
                         Dns,

@@ -206,7 +206,7 @@ async fn handle_http_inner(
     if method.eq_ignore_ascii_case("CONNECT") {
         // HTTPS CONNECT
         let (host, port) = parse_host_port(target, 443);
-        if !meow_common::is_valid_host(host) {
+        if !meow_common::is_routable_host(host) {
             write_bad_request(stream).await?;
             return Err(format!("CONNECT target {target:?} is not host:port").into());
         }
@@ -314,7 +314,7 @@ async fn handle_http_inner(
             None if origin_form => ("", 0),
             None => parse_url_host_port(url),
         };
-        if !meow_common::is_valid_host(host) {
+        if !meow_common::is_routable_host(host) {
             write_bad_request(stream).await?;
             return Err(format!("request target {url:?} has no valid host").into());
         }

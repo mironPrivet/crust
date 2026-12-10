@@ -588,6 +588,44 @@ pub fn is_valid_host(host: &str) -> bool {
     }) && non_numeric
 }
 
+/// The ingress gate for a client-supplied destination name — the part of
+/// [`is_valid_host`] that is a security boundary, without its DNS-syntax
+/// opinions. mihomo's SOCKS5/HTTP inbounds do no host validation at all
+/// (`parseSocksAddr` copies the bytes), so IDN/UTF-8 names, spaces, `..`,
+/// leading dots, `*`, over-long labels and `_` all route (rules first,
+/// dial after). Refusing them is a divergence, not protection.
+///
+/// What stays refused is exactly what makes the name the rule engine saw
+/// differ from the one an authority-parsing peer reads (issue #734):
+///
+/// - the authority/URL delimiters `@ / ? # \ : % [ ]` (an IP literal, plain
+///   or `[v6]`, is accepted before this check);
+/// - control bytes and NUL (space itself is allowed; outbounds that print
+///   the name into a text line, e.g. HTTP CONNECT, refuse whitespace there);
+/// - an empty name (or only dots) — it names nothing;
+/// - more than 253 bytes after one optional trailing dot (the DNS limit;
+///   also keeps the SOCKS5 254/255-byte domain case refused — LS-01);
+/// - an all-digits-and-dots name that is not an IP literal: `2130706433`,
+///   `0177.0.0.1`, `123.456` are libc `inet_aton` spellings that a libc dial
+///   path folds into an IP the rules never saw.
+pub fn is_routable_host(host: &str) -> bool {
+    if metadata_ip_literal(host).is_some() {
+        return true;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.len() > 253 || name.bytes().all(|b| b == b'.') {
+        return false;
+    }
+    let mut non_numeric = false;
+    let clean = name.bytes().all(|b| {
+        non_numeric |= !(b.is_ascii_digit() || b == b'.');
+        !(b < 0x20
+            || b == 0x7f
+            || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\' | b':' | b'%' | b'[' | b']'))
+    });
+    clean && non_numeric
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,6 +722,72 @@ mod tests {
             m.dns_udp_dst(None),
             SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 5353)
         );
+    }
+
+    /// RT-02: names mihomo routes are accepted; the #734 authority bytes,
+    /// control bytes, empty names, inet_aton spellings and >253 bytes stay out.
+    #[test]
+    fn is_routable_host_accepts_what_mihomo_routes() {
+        for host in [
+            "example.com",
+            "example.com.",
+            "\u{43f}\u{440}\u{438}\u{43c}\u{435}\u{440}.test",
+            "\u{4e2d}\u{6587}.suffix.test",
+            "sp ace.suffix.test",
+            " ",
+            "a b",
+            "a..b",
+            ".suffix.test",
+            "-x.test",
+            "_dmarc.test",
+            "*.test",
+            "xn--",
+            "0x10.test",
+            "1e3.test",
+            "TRUE",
+            "::1",
+            "[::1]",
+            "1.2.3.4",
+        ] {
+            assert!(is_routable_host(host), "{host:?} must be accepted");
+        }
+        assert!(is_routable_host(&"a".repeat(253)));
+        // over-long label (> 63) is only a DNS-syntax matter
+        assert!(is_routable_host(&format!("{}.test", "a".repeat(100))));
+    }
+
+    #[test]
+    fn is_routable_host_keeps_the_734_boundary() {
+        for host in [
+            "",
+            ".",
+            "..",
+            "a@evil.com",
+            "user:pass@evil.com",
+            "evil.com:443",
+            "evil.com/x",
+            "evil.com?q=1",
+            "evil.com#frag",
+            "evil%2ecom",
+            "evil.com\\",
+            "evil.com\t",
+            "evil.com\r\nHost: x",
+            "evil\0.com",
+            "evil\x7f.com",
+            "[evil.com]",
+            "[::1",
+            "fe80::1%eth0",
+            "2130706433",
+            "0177.0.0.1",
+            "123.456",
+            "1.2.3.4.5",
+            "1.2.3.4.",
+            "999",
+        ] {
+            assert!(!is_routable_host(host), "{host:?} must be rejected");
+        }
+        assert!(!is_routable_host(&"a".repeat(254)));
+        assert!(!is_routable_host(&"a".repeat(255)));
     }
 
     #[test]

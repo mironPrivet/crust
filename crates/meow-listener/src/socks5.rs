@@ -215,7 +215,7 @@ async fn handle_socks5_inner(
     // `evil.com` in a CONNECT authority) is refused before any dial
     // (issue #734).
     // An empty `ATYP_DOMAIN` name names nothing and is refused the same way.
-    if dst_ip.is_none() && !meow_common::is_valid_host(&host) {
+    if dst_ip.is_none() && !meow_common::is_routable_host(&host) {
         let reply = [
             SOCKS5_VERSION,
             REP_GENERAL_FAILURE,
@@ -458,7 +458,7 @@ async fn handle_socks4_inner(
         },
     };
 
-    if dst_ip.is_none() && !meow_common::is_valid_host(&host) {
+    if dst_ip.is_none() && !meow_common::is_routable_host(&host) {
         reply[1] = SOCKS4_REJECTED;
         stream.write_all(&reply).await?;
         return Err(format!("SOCKS4a CONNECT to non-hostname {host:?}").into());

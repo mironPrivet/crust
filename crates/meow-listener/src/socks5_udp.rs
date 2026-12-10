@@ -759,7 +759,7 @@ fn parse_udp_request(buf: &[u8]) -> Result<(Option<IpAddr>, String, u16, usize),
             // A name the rules match differently from how a peer parses
             // it (`a@evil.com`, `evil.com/x`) is dropped here, before it
             // can claim the association or spawn a session (issue #734).
-            if !meow_common::is_valid_host(host) {
+            if !meow_common::is_routable_host(host) {
                 return Err(format!("domain {host:?} is not a hostname"));
             }
             let host = host.to_string();
@@ -1307,7 +1307,6 @@ mod tests {
             &b"a@evil.com"[..],
             b"evil.com/x",
             b"evil.com:1",
-            b"ev il",
             b"",
         ] {
             let mut dg = vec![0, 0, 0, ATYP_DOMAIN, bad.len() as u8];
@@ -1318,6 +1317,19 @@ mod tests {
                 "{:?} must be refused",
                 String::from_utf8_lossy(bad)
             );
+        }
+    }
+
+    /// RT-02: names mihomo routes (spaces, `..`, IDN bytes) parse; the
+    /// #734 gate is `is_routable_host`, not DNS syntax.
+    #[test]
+    fn parse_udp_request_accepts_odd_names() {
+        for ok in ["ev il", "a..b.test", "\u{43f}\u{440}.test", "*.test"] {
+            let mut dg = vec![0, 0, 0, ATYP_DOMAIN, ok.len() as u8];
+            dg.extend_from_slice(ok.as_bytes());
+            dg.extend_from_slice(&[0x01, 0xBB, b'x']);
+            let (_, host, port, _) = parse_udp_request(&dg).expect(ok);
+            assert_eq!((host.as_str(), port), (ok, 443));
         }
     }
 

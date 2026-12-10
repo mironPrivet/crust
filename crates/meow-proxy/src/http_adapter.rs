@@ -299,7 +299,7 @@ impl ProxyAdapter for HttpAdapter {
 /// inbound side already refuses such names; this keeps the authority
 /// honest for any path that bypasses it.
 fn connect_target(metadata: &Metadata) -> Result<meow_common::AddrDisplay<'_>> {
-    if !metadata.host.is_empty() && !meow_common::is_valid_host(&metadata.host) {
+    if !metadata.host.is_empty() && !meow_common::is_routable_host(&metadata.host) {
         return Err(MeowError::Proxy(format!(
             "http proxy: CONNECT host {:?} is not a hostname",
             metadata.host
