@@ -43,7 +43,7 @@ pub fn parse_rules_full(
     sub_rules: &SubRuleBlocks,
     strict: bool,
 ) -> Result<Vec<Box<dyn Rule>>, anyhow::Error> {
-    let mut rules: Vec<Box<dyn Rule>> = Vec::new();
+    let mut rules: Vec<Box<dyn Rule>> = Vec::with_capacity(raw_rules.len());
     for line in raw_rules {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {

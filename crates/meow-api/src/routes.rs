@@ -832,7 +832,7 @@ struct ProxiesResponse {
 
 async fn get_proxies(State(state): State<Arc<AppState>>) -> Json<ProxiesResponse> {
     let route = state.tunnel.route_snapshot();
-    let mut result = std::collections::HashMap::new();
+    let mut result = std::collections::HashMap::with_capacity(route.proxies.len());
     for (name, proxy) in route.proxies.iter() {
         result.insert(name.to_string(), ProxyInfo::from_proxy(proxy, ""));
     }
@@ -2066,7 +2066,12 @@ async fn dns_query_get(
     }
 
     use hickory_proto::rr::RecordType;
-    let qtype_text = params.qtype.as_deref().unwrap_or("A").to_ascii_uppercase();
+    let qtype_text = params
+        .qtype
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("A")
+        .to_ascii_uppercase();
     let Ok(record_type) = qtype_text.parse::<RecordType>() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -6487,16 +6492,35 @@ struct LogsParams {
 fn parse_requested_log_level(
     value: Option<&str>,
 ) -> Result<crate::log_stream::LogLevel, Box<Response>> {
-    let value = value.unwrap_or("info");
+    let value = value.filter(|s| !s.is_empty()).unwrap_or("info");
     match value.to_ascii_lowercase().as_str() {
         "debug" | "info" | "warning" | "warn" | "error" | "silent" => Ok(parse_log_level(value)),
         _ => Err(Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid"))),
     }
 }
 
+#[derive(Serialize)]
+struct LogWire<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    payload: &'a str,
+}
+
+#[derive(Serialize)]
+struct LogStructuredWire<'a> {
+    time: String,
+    level: &'static str,
+    message: &'a str,
+    fields: [(); 0],
+}
+
 fn log_json(msg: &LogMessage, structured: bool) -> String {
     if !structured {
-        return serde_json::json!({"type": msg.level.as_str(), "payload": msg.payload}).to_string();
+        return serde_json::to_string(&LogWire {
+            kind: msg.level.as_str(),
+            payload: &msg.payload,
+        })
+        .unwrap_or_default();
     }
     let level = if msg.level.as_str() == "warning" {
         "warn"
@@ -6504,13 +6528,13 @@ fn log_json(msg: &LogMessage, structured: bool) -> String {
         msg.level.as_str()
     };
     let t = msg.time.time();
-    serde_json::json!({
-        "time": format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second()),
-        "level": level,
-        "message": msg.payload,
-        "fields": [],
+    serde_json::to_string(&LogStructuredWire {
+        time: format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second()),
+        level,
+        message: &msg.payload,
+        fields: [],
     })
-    .to_string()
+    .unwrap_or_default()
 }
 
 // upstream: hub/route/logs.go::getLogs
@@ -7160,6 +7184,41 @@ mod tests {
         assert_eq!(parse_connections_interval(Some("101")), Some(101));
         assert_eq!(parse_connections_interval(Some("5000")), Some(5000));
         assert_eq!(parse_connections_interval(None), Some(1000));
+    }
+
+    #[test]
+    fn requested_log_level_empty_defaults_to_info() {
+        assert_eq!(
+            parse_requested_log_level(None).unwrap(),
+            crate::log_stream::LogLevel::Info
+        );
+        assert_eq!(
+            parse_requested_log_level(Some("")).unwrap(),
+            crate::log_stream::LogLevel::Info
+        );
+        assert_eq!(
+            parse_requested_log_level(Some("WARNING")).unwrap(),
+            crate::log_stream::LogLevel::Warning
+        );
+        assert!(parse_requested_log_level(Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn log_json_formats_plain_and_structured_wire_shapes() {
+        let msg = LogMessage {
+            level: crate::log_stream::LogLevel::Warning,
+            payload: "hello \"world\"".to_string(),
+            time: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let plain: serde_json::Value = serde_json::from_str(&log_json(&msg, false)).unwrap();
+        assert_eq!(plain["type"], "warning");
+        assert_eq!(plain["payload"], "hello \"world\"");
+
+        let structured: serde_json::Value = serde_json::from_str(&log_json(&msg, true)).unwrap();
+        assert_eq!(structured["time"], "00:00:00");
+        assert_eq!(structured["level"], "warn");
+        assert_eq!(structured["message"], "hello \"world\"");
+        assert_eq!(structured["fields"], serde_json::json!([]));
     }
 
     /// On `tls://` / `https://` the `#` fragment is SNI, not a proxy tag —
