@@ -42,8 +42,19 @@ impl PortRule {
         if ranges.is_empty() {
             return Err("invalid port: empty range list".to_string());
         }
+        ranges.sort_unstable_by_key(|&(lo, hi)| (lo, hi));
+        let mut merged: Vec<(u16, u16)> = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            if let Some(last) = merged.last_mut() {
+                if lo <= last.1.saturating_add(1) {
+                    last.1 = last.1.max(hi);
+                    continue;
+                }
+            }
+            merged.push((lo, hi));
+        }
         Ok(Self {
-            ranges: ranges.into_boxed_slice(),
+            ranges: merged.into_boxed_slice(),
             raw: ports.into(),
             adapter: intern_adapter(adapter),
             is_src,

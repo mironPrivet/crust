@@ -31,8 +31,17 @@ impl Rule for DomainKeywordRule {
         if host.len() < needle.len() {
             return false;
         }
-        host.windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle))
+        let first = needle[0];
+        let tail = &needle[1..];
+        let max_start = host.len() - needle.len();
+        for i in 0..=max_start {
+            if host[i].to_ascii_lowercase() == first
+                && host[i + 1..i + needle.len()].eq_ignore_ascii_case(tail)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn adapter(&self) -> &str {

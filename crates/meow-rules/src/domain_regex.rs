@@ -1,7 +1,7 @@
 use meow_common::{Metadata, Rule, RuleMatchHelper, RuleType};
 
 use crate::adapter::{intern_adapter, Adapter};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use smol_str::SmolStr;
 
 pub struct DomainRegexRule {
@@ -12,7 +12,8 @@ pub struct DomainRegexRule {
 
 impl DomainRegexRule {
     pub fn new(pattern: &str, adapter: &str) -> Result<Self, regex::Error> {
-        let regex = Regex::new(pattern)?;
+        // upstream: `rules/common/domain_regex.go` compiles with `regexp2.IgnoreCase`.
+        let regex = RegexBuilder::new(pattern).case_insensitive(true).build()?;
         Ok(Self {
             regex,
             pattern: pattern.into(),

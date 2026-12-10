@@ -1079,11 +1079,64 @@ fn parse_domain_wildcard_single_label() {
 }
 
 #[test]
-fn parse_domain_wildcard_no_match_multi_label() {
-    // upstream: rules/common/domain_wildcard.go — `*` is single-label [^.]+.
-    // NOT a match on multi-label hosts.
+fn parse_domain_wildcard_multi_label_and_question_mark() {
+    // upstream: rules/common/domain_wildcard.go + component/wildcard/wildcard.go —
+    // `*` matches zero or more bytes (including dots), `?` matches any single byte.
     let r = parse_rule("DOMAIN-WILDCARD,*.example.com,PROXY").unwrap();
-    assert!(!r.match_metadata(&meta("foo.bar.example.com", 443), &helper()));
+    assert!(r.match_metadata(&meta("foo.bar.example.com", 443), &helper()));
+    assert!(!r.match_metadata(&meta("example.com", 443), &helper()));
+
+    let q = parse_rule("DOMAIN-WILDCARD,?.example.com,PROXY").unwrap();
+    assert!(q.match_metadata(&meta("a.example.com", 443), &helper()));
+    assert!(!q.match_metadata(&meta("ab.example.com", 443), &helper()));
+}
+
+#[test]
+fn domain_regex_case_insensitive() {
+    // upstream: rules/common/domain_regex.go compiles with regexp2.IgnoreCase.
+    let r = DomainRegexRule::new(r"^www\.example\.com$", "PROXY").unwrap();
+    assert!(r.match_metadata(&meta("WWW.EXAMPLE.COM", 443), &helper()));
+    assert!(r.match_metadata(&meta("Www.Example.Com", 443), &helper()));
+}
+
+/// Ported from upstream `rules/logic_test/logic_test.go`.
+#[test]
+fn logic_upstream_mihomo_cases() {
+    let and = parse_rule(
+        "AND,((DOMAIN,baidu.com),(NETWORK,TCP),(DST-PORT,10001-65535)),DIRECT",
+    )
+    .unwrap();
+    assert_eq!(and.adapter(), "DIRECT");
+    assert!(and.match_metadata(&meta("baidu.com", 20000), &helper()));
+    assert!(!and.match_metadata(&meta("baidu.com", 80), &helper()));
+
+    // Missing opening paren errors.
+    assert!(parse_rule(
+        "AND,(DOMAIN,baidu.com),(NETWORK,TCP),(DST-PORT,10001-65535)),DIRECT"
+    )
+    .is_err());
+
+    // Nested AND parses.
+    assert!(parse_rule(
+        "AND,((AND,((DOMAIN,baidu.com),(NETWORK,TCP))),(NETWORK,TCP),(DST-PORT,10001-65535)),DIRECT"
+    )
+    .is_ok());
+
+    // NOT
+    let not = parse_rule("NOT,((DST-PORT,6000-6500)),REJECT").unwrap();
+    assert!(!not.match_metadata(&meta("example.com", 6100), &helper()));
+    assert!(not.match_metadata(&meta("example.com", 80), &helper()));
+    assert!(parse_rule("NOT,(DST-PORT,5600-6666),DIRECT").is_err());
+    assert!(parse_rule("NOT,DST-PORT,5600-6666,DIRECT").is_err());
+    assert!(parse_rule("NOT,((DST-PORT,5600-6666),(DOMAIN,baidu.com)),DIRECT").is_err());
+    assert!(parse_rule("NOT,(()),DIRECT").is_err());
+
+    // OR
+    let or = parse_rule(
+        "OR,((DOMAIN,baidu.com),(NETWORK,TCP),(DST-PORT,10001-65535)),DIRECT",
+    )
+    .unwrap();
+    assert!(or.match_metadata(&meta("other.com", 80), &helper()));
 }
 
 // ─── IP-SUFFIX (M1.D-3) ────────────────────────────────────────────
