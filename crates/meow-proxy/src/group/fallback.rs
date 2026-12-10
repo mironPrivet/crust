@@ -168,28 +168,31 @@ impl FallbackGroup {
             // the stored pin without rewriting the file.
             self.suppress_pin_if_still(&name);
         }
-        let mut fallback: Option<Arc<dyn Proxy>> = None;
-        let mut first_alive_any: Option<Arc<dyn Proxy>> = None;
+        let mut first_alive_static: Option<&Arc<dyn Proxy>> = None;
         for p in &self.static_proxies {
-            if fallback.is_none() {
-                fallback = Some(Arc::clone(p));
-            }
-            if p.alive() {
+            if p.alive_for_url(&self.test_url) {
                 if !p.health().is_degraded_or_overloaded() {
                     return Some(Arc::clone(p));
                 }
-                if first_alive_any.is_none() {
-                    first_alive_any = Some(Arc::clone(p));
+                if first_alive_static.is_none() {
+                    first_alive_static = Some(p);
                 }
             }
         }
+        if self.provider_slots.is_empty() {
+            return first_alive_static
+                .or_else(|| self.static_proxies.first())
+                .map(Arc::clone);
+        }
+        let mut fallback: Option<Arc<dyn Proxy>> = self.static_proxies.first().map(Arc::clone);
+        let mut first_alive_any: Option<Arc<dyn Proxy>> = first_alive_static.map(Arc::clone);
         for slot in &self.provider_slots {
             let guard = slot.read();
             for p in guard.iter() {
                 if fallback.is_none() {
                     fallback = Some(Arc::clone(p));
                 }
-                if p.alive() {
+                if p.alive_for_url(&self.test_url) {
                     if !p.health().is_degraded_or_overloaded() {
                         return Some(Arc::clone(p));
                     }
@@ -225,7 +228,7 @@ impl FallbackGroup {
             pick,
             None,
             || self.member_proxy_list(),
-            |p| p.alive(),
+            |p| p.alive_for_url(&self.test_url),
             dial,
         );
         Some((pick, Some(target)))

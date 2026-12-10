@@ -118,10 +118,14 @@ impl LoadBalanceGroup {
     }
 
     /// Smallest positive delay across alive members (0 = none measured).
-    fn min_alive_delay(&self, mut delay: impl FnMut(&Arc<dyn Proxy>) -> u16) -> u16 {
+    fn min_alive_delay(
+        &self,
+        mut is_alive: impl FnMut(&Arc<dyn Proxy>) -> bool,
+        mut delay: impl FnMut(&Arc<dyn Proxy>) -> u16,
+    ) -> u16 {
         let mut best = 0u16;
         self.for_each_member(|p| {
-            if p.alive() {
+            if is_alive(p) {
                 let d = delay(p);
                 if d > 0 && (best == 0 || d < best) {
                     best = d;
@@ -221,7 +225,13 @@ impl LoadBalanceGroup {
         let usable = |p: &Arc<dyn Proxy>| {
             self.eligible(p, udp_only) && !blocked.iter().any(|(name, _)| name == p.name())
         };
-        let members = self.member_proxies().unwrap_or_default();
+        let owned_members;
+        let members: &[Arc<dyn Proxy>] = if self.provider_slots.is_empty() {
+            &self.static_proxies
+        } else {
+            owned_members = self.member_proxies().unwrap_or_default();
+            &owned_members
+        };
         // Prefer healthy (non-overloaded, non-draining, non-degraded) members
         // when at least one healthy usable alternative exists; if all usable
         // members are degraded/overloaded, keep routing across all of them.
@@ -474,11 +484,11 @@ impl Proxy for LoadBalanceGroup {
     }
 
     fn last_delay(&self) -> u16 {
-        self.min_alive_delay(|p| p.last_delay())
+        self.min_alive_delay(|p| p.alive(), |p| p.last_delay())
     }
 
     fn last_delay_for_url(&self, url: &str) -> u16 {
-        self.min_alive_delay(|p| p.last_delay_for_url(url))
+        self.min_alive_delay(|p| p.alive_for_url(url), |p| p.last_delay_for_url(url))
     }
 
     fn delay_history(&self) -> Vec<DelayHistory> {

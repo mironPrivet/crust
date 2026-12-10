@@ -165,6 +165,66 @@ impl UrlTestGroup {
         }
         let current_name: Option<SmolStr> = self.fastest.read().clone();
 
+        if self.provider_slots.is_empty() {
+            let mut best_proxy: Option<&Arc<dyn Proxy>> = None;
+            let mut best_score: u32 = u32::MAX;
+            let mut best_unhealthy = true;
+            let mut current_proxy: Option<&Arc<dyn Proxy>> = None;
+            let mut current_score: u32 = u32::MAX;
+            let mut current_alive = false;
+            let mut current_unhealthy = false;
+            let mut first_healthy_alive: Option<&Arc<dyn Proxy>> = None;
+            let first_any: Option<&Arc<dyn Proxy>> = self.static_proxies.first();
+
+            for p in &self.static_proxies {
+                if p.alive_for_url(&self.test_url) {
+                    let unhealthy = p.health().is_degraded_or_overloaded();
+                    if !unhealthy && first_healthy_alive.is_none() {
+                        first_healthy_alive = Some(p);
+                    }
+                    let d = p
+                        .health()
+                        .effective_score_u32(p.last_delay_for_url(&self.test_url));
+                    if let Some(ref n) = current_name {
+                        if p.name() == n.as_str() {
+                            current_alive = true;
+                            current_score = if d > 0 { d } else { u32::MAX };
+                            current_unhealthy = unhealthy;
+                            current_proxy = Some(p);
+                        }
+                    }
+                    if d > 0 {
+                        let beats_best = best_proxy.is_none()
+                            || (!unhealthy && best_unhealthy)
+                            || (unhealthy == best_unhealthy && d < best_score);
+                        if beats_best {
+                            best_score = d;
+                            best_unhealthy = unhealthy;
+                            best_proxy = Some(p);
+                        }
+                    }
+                }
+            }
+
+            if let Some(bp) = best_proxy {
+                let urgent_switch = !current_alive || (current_unhealthy && !best_unhealthy);
+                let tolerance_switch =
+                    best_score.saturating_add(u32::from(self.tolerance)) < current_score;
+                if urgent_switch || tolerance_switch {
+                    *self.fastest.write() = Some(SmolStr::from(bp.name()));
+                    return Some(Arc::clone(bp));
+                }
+            } else if !current_alive || (current_unhealthy && first_healthy_alive.is_some()) {
+                let fb = first_healthy_alive.or(first_any);
+                *self.fastest.write() = fb.map(|p| SmolStr::from(p.name()));
+                return fb.map(Arc::clone);
+            }
+            return current_proxy
+                .or(best_proxy)
+                .or(first_any)
+                .map(Arc::clone);
+        }
+
         let mut best_proxy: Option<Arc<dyn Proxy>> = None;
         let mut best_score: u32 = u32::MAX;
         let mut best_unhealthy = true;
@@ -183,12 +243,14 @@ impl UrlTestGroup {
                 if first_any.is_none() {
                     first_any = Some(Arc::clone(p));
                 }
-                if p.alive() {
+                if p.alive_for_url(&self.test_url) {
                     let unhealthy = p.health().is_degraded_or_overloaded();
                     if !unhealthy && first_healthy_alive.is_none() {
                         first_healthy_alive = Some(Arc::clone(p));
                     }
-                    let d = p.health().effective_score_u32(p.last_delay());
+                    let d = p
+                        .health()
+                        .effective_score_u32(p.last_delay_for_url(&self.test_url));
                     if let Some(ref n) = current_name {
                         if p.name() == n.as_str() {
                             current_alive = true;
@@ -264,7 +326,10 @@ impl UrlTestGroup {
                 members.sort_by_key(|p| {
                     (
                         p.health().is_degraded_or_overloaded(),
-                        match p.health().effective_score_u32(p.last_delay()) {
+                        match p
+                            .health()
+                            .effective_score_u32(p.last_delay_for_url(&self.test_url))
+                        {
                             0 => u32::MAX,
                             d => d,
                         },
@@ -272,7 +337,7 @@ impl UrlTestGroup {
                 });
                 members
             },
-            |p| p.alive(),
+            |p| p.alive_for_url(&self.test_url),
             dial,
         );
         Some((pick, Some(target)))

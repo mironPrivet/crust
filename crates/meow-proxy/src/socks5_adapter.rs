@@ -44,6 +44,7 @@ const ATYP_DOMAIN: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
 const METHOD_NO_AUTH: u8 = 0x00;
 const METHOD_USER_PASS: u8 = 0x02;
+#[cfg(test)]
 const METHOD_NO_ACCEPTABLE: u8 = 0xFF;
 const AUTH_VERSION: u8 = 0x01;
 const AUTH_SUCCESS: u8 = 0x00;
@@ -300,41 +301,43 @@ impl Socks5Adapter {
         }
 
         let chosen = server_choice[1];
-        if chosen == METHOD_NO_ACCEPTABLE {
-            return Err(MeowError::NoAcceptableMethod);
-        }
 
         // ── Step 2: Username/password sub-negotiation (if server chose 0x02) ──
         //
-        // upstream: socks5.go::handshake — if the server picks no-auth even when
-        // credentials were offered, proceed WITHOUT sub-negotiation.
-        if chosen == METHOD_USER_PASS {
-            let (user, pass) = self
-                .auth
-                .as_ref()
-                .expect("auth set when METHOD_USER_PASS offered");
+        // upstream: transport/socks5/socks5.go::ClientHandshake — if the server
+        // picks no-auth even when credentials were offered, proceed WITHOUT
+        // sub-negotiation; reject unoffered/unsupported methods instead of
+        // panicking or silently continuing.
+        match chosen {
+            METHOD_NO_AUTH => {}
+            METHOD_USER_PASS => {
+                let Some((user, pass)) = &self.auth else {
+                    return Err(MeowError::NoAcceptableMethod);
+                };
 
-            let auth_len = 3 + user.len() + pass.len();
-            let mut auth_buf = [0u8; 515];
-            auth_buf[0] = AUTH_VERSION;
-            auth_buf[1] = user.len() as u8;
-            auth_buf[2..2 + user.len()].copy_from_slice(user.as_bytes());
-            auth_buf[2 + user.len()] = pass.len() as u8;
-            auth_buf[3 + user.len()..auth_len].copy_from_slice(pass.as_bytes());
-            stream
-                .write_all(&auth_buf[..auth_len])
-                .await
-                .map_err(MeowError::Io)?;
+                let auth_len = 3 + user.len() + pass.len();
+                let mut auth_buf = [0u8; 515];
+                auth_buf[0] = AUTH_VERSION;
+                auth_buf[1] = user.len() as u8;
+                auth_buf[2..2 + user.len()].copy_from_slice(user.as_bytes());
+                auth_buf[2 + user.len()] = pass.len() as u8;
+                auth_buf[3 + user.len()..auth_len].copy_from_slice(pass.as_bytes());
+                stream
+                    .write_all(&auth_buf[..auth_len])
+                    .await
+                    .map_err(MeowError::Io)?;
 
-            let mut auth_resp = [0u8; 2];
-            stream
-                .read_exact(&mut auth_resp)
-                .await
-                .map_err(MeowError::Io)?;
+                let mut auth_resp = [0u8; 2];
+                stream
+                    .read_exact(&mut auth_resp)
+                    .await
+                    .map_err(MeowError::Io)?;
 
-            if auth_resp[1] != AUTH_SUCCESS {
-                return Err(MeowError::ProxyAuthFailed);
+                if auth_resp[1] != AUTH_SUCCESS {
+                    return Err(MeowError::ProxyAuthFailed);
+                }
             }
+            _ => return Err(MeowError::NoAcceptableMethod),
         }
 
         Ok(())
@@ -2235,6 +2238,48 @@ mod tests {
         assert!(
             matches!(err, MeowError::NoAcceptableMethod),
             "0xFF must map to NoAcceptableMethod; got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn socks5_unoffered_user_pass_method_returns_error_not_panic() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 3];
+            let _ = sock.read_exact(&mut buf).await;
+            // Rogue server selects METHOD_USER_PASS (0x02) even though client offered only 0x00.
+            let _ = sock.write_all(&[VERSION, METHOD_USER_PASS]).await;
+        });
+
+        let adapter = make_adapter("127.0.0.1", port, None);
+        let meta = meta_with_host("example.com", 443);
+        let err = adapter.dial_tcp(&meta).await.err().expect("expected Err");
+        assert!(
+            matches!(err, MeowError::NoAcceptableMethod),
+            "unoffered 0x02 must map to NoAcceptableMethod; got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn socks5_unknown_method_returns_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 3];
+            let _ = sock.read_exact(&mut buf).await;
+            // Server selects GSSAPI (0x01), which client never offered.
+            let _ = sock.write_all(&[VERSION, 0x01]).await;
+        });
+
+        let adapter = make_adapter("127.0.0.1", port, None);
+        let meta = meta_with_host("example.com", 443);
+        let err = adapter.dial_tcp(&meta).await.err().expect("expected Err");
+        assert!(
+            matches!(err, MeowError::NoAcceptableMethod),
+            "unknown method 0x01 must map to NoAcceptableMethod; got {err:?}"
         );
     }
 
