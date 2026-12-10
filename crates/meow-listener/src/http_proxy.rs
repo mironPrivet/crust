@@ -142,40 +142,39 @@ async fn handle_http_inner(
         }
     };
 
-    // Auth check: verify Proxy-Authorization before dispatching.
-    let in_user: Option<String> = if let Some(auth) = auth
+    // Auth check — mirrors mihomo `listener/http/proxy.go authenticate`:
+    // no usable `Basic` credential => 407 + `Proxy-Authenticate: Basic`;
+    // a credential that is present but malformed or wrong => 403 (so
+    // clients stop re-prompting). The username of a decodable credential is
+    // the flow's IN-USER even when no store is configured (upstream does
+    // the same).
+    let enforce = auth
         .filter(|a| !a.credentials.is_empty())
-        .filter(|a| !a.should_skip(&src_addr.ip()))
-    {
-        match parse_proxy_authorization(&request.headers) {
-            None => {
-                stream
-                    .write_all(
-                        b"HTTP/1.1 407 Proxy Authentication Required\r\n\
-                          Proxy-Authenticate: Basic realm=\"meow-rs\"\r\n\
-                          Connection: close\r\n\
-                          Content-Length: 0\r\n\r\n",
-                    )
-                    .await?;
+        .filter(|a| !a.should_skip(&src_addr.ip()));
+    let in_user: Option<String> = match parse_basic_proxy_credentials(&request.headers) {
+        BasicCredential::Missing => {
+            if enforce.is_some() {
+                write_go_status(stream, request.version, 407, true).await?;
                 return Err("proxy authentication required".into());
             }
-            Some((username, password)) => {
+            None
+        }
+        BasicCredential::Malformed => {
+            if enforce.is_some() {
+                write_go_status(stream, request.version, 403, false).await?;
+                return Err("HTTP auth failed: malformed Basic credential".into());
+            }
+            None
+        }
+        BasicCredential::Decoded(username, password) => {
+            if let Some(auth) = enforce {
                 if !auth.credentials.verify(&username, &password) {
-                    stream
-                        .write_all(
-                            b"HTTP/1.1 407 Proxy Authentication Required\r\n\
-                              Proxy-Authenticate: Basic realm=\"meow-rs\"\r\n\
-                              Connection: close\r\n\
-                              Content-Length: 0\r\n\r\n",
-                        )
-                        .await?;
+                    write_go_status(stream, request.version, 403, false).await?;
                     return Err(format!("HTTP auth failed for user {username:?}").into());
                 }
-                Some(username)
             }
+            Some(username)
         }
-    } else {
-        None
     };
 
     let method = request.method;
@@ -1951,6 +1950,36 @@ async fn write_bad_request(stream: &mut TcpStream) -> io::Result<()> {
         .await
 }
 
+/// Bodyless error response exactly as Go's `http.Response.Write` emits it for
+/// `responseWith(request, code)` + `Close = true`: the request's HTTP version
+/// on the status line, `Connection: close` first, then the (sorted) headers,
+/// then `Content-Length: 0`.
+async fn write_go_status(
+    stream: &mut TcpStream,
+    version: &str,
+    code: u16,
+    proxy_authenticate: bool,
+) -> io::Result<()> {
+    let text = match code {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        407 => "Proxy Authentication Required",
+        _ => "Bad Gateway",
+    };
+    let mut out = String::with_capacity(128);
+    out.push_str(version);
+    out.push(' ');
+    out.push_str(&code.to_string());
+    out.push(' ');
+    out.push_str(text);
+    out.push_str("\r\nConnection: close\r\n");
+    if proxy_authenticate {
+        out.push_str("Proxy-Authenticate: Basic\r\n");
+    }
+    out.push_str("Content-Length: 0\r\n\r\n");
+    stream.write_all(out.as_bytes()).await
+}
+
 async fn write_bad_gateway(stream: &mut TcpStream) -> io::Result<()> {
     stream
         .write_all(
@@ -2040,27 +2069,51 @@ fn extract_path_from_url(url: &str) -> &str {
         .map_or("/", |i| &without_scheme[i..])
 }
 
-/// Parse `Proxy-Authorization: Basic <base64>` from parsed request headers.
-/// Returns `(username, password)` on success.
-fn parse_proxy_authorization(headers: &[HeaderField<'_>]) -> Option<(String, String)> {
-    for header in headers {
-        if !header.name.eq_ignore_ascii_case(b"proxy-authorization") {
-            continue;
-        }
-        let value = trim_ows(header.value);
-        let separator = value.iter().position(|byte| matches!(byte, b' ' | b'\t'))?;
-        if !value[..separator].eq_ignore_ascii_case(b"basic") {
-            return None;
-        }
-        let encoded = std::str::from_utf8(trim_ows(&value[separator..])).ok()?;
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .ok()?;
-        let decoded_str = String::from_utf8(decoded).ok()?;
-        let (user, pass) = decoded_str.split_once(':')?;
-        return Some((user.to_string(), pass.to_string()));
+/// Outcome of reading `Proxy-Authorization` the way mihomo does
+/// (`parseBasicProxyAuthorization` + `decodeBasicProxyAuthorization`).
+#[derive(Debug, PartialEq, Eq)]
+enum BasicCredential {
+    /// No header / not the `Basic ` scheme / empty payload -> 407.
+    Missing,
+    /// `Basic <payload>` whose payload is not padded std-base64 of
+    /// `user:pass` (or not UTF-8) -> 403.
+    Malformed,
+    Decoded(String, String),
+}
+
+/// Only the FIRST `Proxy-Authorization` field counts (Go `Header.Get`).
+/// The scheme is matched case-insensitively against the 6 bytes `Basic `;
+/// the payload is everything after them, untrimmed.
+fn parse_basic_proxy_credentials(headers: &[HeaderField<'_>]) -> BasicCredential {
+    use base64::engine::{general_purpose::GeneralPurpose, general_purpose::GeneralPurposeConfig};
+    // Go's `StdEncoding`: padding required, non-canonical trailing bits OK.
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireCanonical),
+    );
+    let Some(header) = headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(b"proxy-authorization"))
+    else {
+        return BasicCredential::Missing;
+    };
+    let value = trim_ows(header.value);
+    const PREFIX: &[u8] = b"Basic ";
+    if value.len() <= PREFIX.len() || !value[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        return BasicCredential::Missing;
     }
-    None
+    let Ok(decoded) = ENGINE.decode(&value[PREFIX.len()..]) else {
+        return BasicCredential::Malformed;
+    };
+    let Ok(decoded) = String::from_utf8(decoded) else {
+        return BasicCredential::Malformed;
+    };
+    match decoded.split_once(':') {
+        Some((user, pass)) => BasicCredential::Decoded(user.to_string(), pass.to_string()),
+        None => BasicCredential::Malformed,
+    }
 }
 
 #[cfg(test)]
@@ -2421,6 +2474,74 @@ mod tests {
         let request =
             parse_request_head(b"GET http://example.com/ HTTP/1.1\r\nX-Word: caf\xe9\r\n\r\n")
                 .unwrap();
-        assert_eq!(parse_proxy_authorization(&request.headers), None);
+        assert_eq!(
+            parse_basic_proxy_credentials(&request.headers),
+            BasicCredential::Missing
+        );
+    }
+
+    /// Classification table taken from the differential run against
+    /// mihomo v1.19.30 (`auth-http | auth GET *`): 407 only when no usable
+    /// `Basic ` credential is present, 403 when one is present but bad.
+    #[test]
+    fn proxy_authorization_classification_matches_mihomo() {
+        fn classify(header: &str) -> BasicCredential {
+            let raw = format!("GET http://e.test/ HTTP/1.1\r\n{header}\r\n\r\n");
+            let request = parse_request_head(raw.as_bytes()).unwrap();
+            parse_basic_proxy_credentials(&request.headers)
+        }
+        let d = |u: &str, p: &str| BasicCredential::Decoded(u.into(), p.into());
+        assert_eq!(classify("X-A: 1"), BasicCredential::Missing);
+        assert_eq!(classify("Proxy-Authorization:"), BasicCredential::Missing);
+        assert_eq!(
+            classify("Proxy-Authorization: Basic "),
+            BasicCredential::Missing
+        );
+        assert_eq!(
+            classify("Proxy-Authorization: Bearer abc"),
+            BasicCredential::Missing
+        );
+        assert_eq!(
+            classify("Authorization: Basic dXNlcjpwYXNz"),
+            BasicCredential::Missing
+        );
+        assert_eq!(
+            classify("Proxy-Authorization: Basic dXNlcjpwYXNz"),
+            d("user", "pass")
+        );
+        // scheme is case-insensitive
+        assert_eq!(
+            classify("Proxy-Authorization: basic dXNlcjpwYXNz"),
+            d("user", "pass")
+        );
+        // only the first colon splits; later ones belong to the password
+        assert_eq!(
+            classify("Proxy-Authorization: Basic dXNlcjI6cDphOnNz"),
+            d("user2", "p:a:ss")
+        );
+        assert_eq!(
+            classify("Proxy-Authorization: Basic dXNlcjo="),
+            d("user", "")
+        );
+        // present but undecodable / no colon / unpadded -> 403 class
+        assert_eq!(
+            classify("Proxy-Authorization: Basic !!!notb64!!!"),
+            BasicCredential::Malformed
+        );
+        assert_eq!(
+            classify("Proxy-Authorization: Basic dXNlcnBhc3M="),
+            BasicCredential::Malformed
+        );
+        assert_eq!(
+            classify("Proxy-Authorization: Basic dXNlcjo"),
+            BasicCredential::Malformed
+        );
+        // first header wins (Go `Header.Get`)
+        assert_eq!(
+            classify(
+                "Proxy-Authorization: Basic dXNlcjpiYWQ=\r\nProxy-Authorization: Basic dXNlcjpwYXNz"
+            ),
+            d("user", "bad")
+        );
     }
 }

@@ -86,7 +86,7 @@ async fn own_users_http_requires_credentials() {
     let none = http_connect(bound, echo, None).await;
     assert!(none.starts_with("HTTP/1.1 407 "), "no creds: {none:?}");
     let bad = http_connect(bound, echo, Some(&basic("u1", "nope"))).await;
-    assert!(!bad.starts_with("HTTP/1.1 200 "), "bad creds: {bad:?}");
+    assert!(bad.starts_with("HTTP/1.1 403 "), "bad creds: {bad:?}");
     let echo2 = spawn_echo_server().await;
     let ok = http_connect(bound, echo2, Some(&basic("u1", "p1"))).await;
     assert!(ok.starts_with("HTTP/1.1 200 "), "good creds: {ok:?}");
@@ -157,7 +157,7 @@ async fn own_store_ignores_skip_auth_prefixes_and_global_store() {
     assert!(none.starts_with("HTTP/1.1 407 "), "{none:?}");
     // The global credentials are not accepted on this listener.
     let g = http_connect(bound, echo, Some(&basic("g", "g"))).await;
-    assert!(!g.starts_with("HTTP/1.1 200 "), "{g:?}");
+    assert!(g.starts_with("HTTP/1.1 403 "), "{g:?}");
 }
 
 #[tokio::test]
@@ -176,4 +176,39 @@ async fn absent_users_keeps_global_store() {
     let bound = start(|l| l.with_auth(global).with_users(None)).await;
     let none = http_connect(bound, echo, None).await;
     assert!(none.starts_with("HTTP/1.1 407 "), "{none:?}");
+}
+
+/// LS-03: byte-exact error responses (mihomo `listener/http/proxy.go`,
+/// `responseWith` + `Response.Write`): `Connection: close` first, then
+/// `Proxy-Authenticate: Basic` (407 only), then `Content-Length: 0`.
+#[tokio::test]
+async fn http_auth_error_bytes_match_mihomo() {
+    let echo = spawn_echo_server().await;
+    let bound = start(|l| l.with_users(Some(creds(&[("user", "pass")])))).await;
+    assert_eq!(
+        http_connect(bound, echo, None).await,
+        "HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\n\
+         Proxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n"
+    );
+    for h in [
+        basic("user", "bad"),
+        basic("nobody", "pass"),
+        basic("user", ""),
+        "Basic !!!notb64!!!".to_string(),
+        "Basic dXNlcnBhc3M=".to_string(), // no colon
+    ] {
+        assert_eq!(
+            http_connect(bound, echo, Some(&h)).await,
+            "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "credential {h:?}"
+        );
+    }
+    // Not the Basic scheme / empty -> counted as absent -> 407.
+    for h in ["Bearer abc", "Basic "] {
+        let r = http_connect(bound, echo, Some(h)).await;
+        assert!(r.starts_with("HTTP/1.1 407 "), "credential {h:?}: {r:?}");
+    }
+    // Scheme is case-insensitive; the password may contain colons.
+    let ok = http_connect(bound, echo, Some("basic dXNlcjpwYXNz")).await;
+    assert!(ok.starts_with("HTTP/1.1 200 "), "{ok:?}");
 }
