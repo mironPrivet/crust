@@ -366,7 +366,20 @@ async fn handle_connection(
         }
     }
 
-    if peek[0] == 0x05 {
+    if peek[0] == 0x04 {
+        // SOCKS4 / SOCKS4a (upstream mixed `socks4.Version` arm)
+        socks5::handle_socks4(
+            &tunnel,
+            stream,
+            src_addr,
+            sniffer.as_deref(),
+            auth.as_deref(),
+            &name,
+            port,
+            route_override.as_ref(),
+        )
+        .await;
+    } else if peek[0] == 0x05 {
         // SOCKS5
         socks5::handle_socks5(
             &tunnel,

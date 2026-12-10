@@ -248,17 +248,58 @@ async fn handle_socks5_inner(
     stream.write_all(&reply).await?;
 
     // 4. Build metadata and hand off to tunnel
+    route_connect(
+        tunnel,
+        stream,
+        src_addr,
+        sniffer,
+        in_name,
+        in_port,
+        route_override,
+        ConnType::Socks5,
+        in_user.as_deref(),
+        &host,
+        dst_ip,
+        dst_port,
+    )
+    .await;
+
+    Ok(PostHandshake::Done)
+}
+
+/// Shared tail of a SOCKS CONNECT (v4/4a/5): the handshake reply is already
+/// written, so build the flow metadata, sniff, and hand off to the shared
+/// inbound routing+relay path.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent inbound-scoped value the \
+              handler forwards; bundling them only renames the list"
+)]
+async fn route_connect(
+    tunnel: &Tunnel,
+    stream: &mut TcpStream,
+    src_addr: SocketAddr,
+    sniffer: Option<&SnifferRuntime>,
+    in_name: &str,
+    in_port: u16,
+    route_override: Option<&InboundRouteOverride>,
+    conn_type: ConnType,
+    in_user: Option<&str>,
+    host: &str,
+    dst_ip: Option<IpAddr>,
+    dst_port: u16,
+) {
     let mut metadata = Metadata {
         network: Network::Tcp,
-        conn_type: ConnType::Socks5,
+        conn_type,
         src_ip: Some(src_addr.ip()),
         src_port: src_addr.port(),
         dst_ip,
         dst_port,
-        host: Metadata::lower_host(&host),
+        host: Metadata::lower_host(host),
         in_name: in_name.into(),
         in_port,
-        in_user: in_user.as_deref().map(Into::into),
+        in_user: in_user.map(Into::into),
         dscp: Some(0),
         ..Default::default()
     };
@@ -273,16 +314,176 @@ async fn handle_socks5_inner(
         rt.sniff(stream, &mut metadata).await;
     }
 
-    debug!("SOCKS5 CONNECT to {}", metadata.remote_address());
+    debug!("{conn_type} CONNECT to {}", metadata.remote_address());
 
-    // Hand off to the shared inbound routing+relay path: fake-IP rewrite,
-    // lazy rule match, connection tracking, dial, and bidirectional copy.
-    // `prefix` is empty — the SOCKS5 CONNECT handshake consumes exactly the
+    // `prefix` is empty — the CONNECT handshake consumes exactly the
     // request header, leaving a clean stream.
     let inner = tunnel.inner();
     route_inbound_tcp(inner, stream, metadata, &[]).await;
+}
 
-    Ok(PostHandshake::Done)
+/// SOCKS4 / SOCKS4a (mihomo `transport/socks4` `ServerHandshake`,
+/// `listener/socks/tcp.go` `HandleSocks4`). Only CONNECT exists; anything
+/// else closes silently like upstream. The 8-byte reply echoes the request's
+/// port and IPv4 field verbatim: `00 5A` granted, `00 5D` when the USERID
+/// fails the authenticator (upstream answers "identd mismatched", not 5B).
+/// A DSTIP of `0.0.0.x` (x != 0) announces a 4a domain after the USERID.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent inbound-scoped value the \
+              handler forwards; bundling them only renames the list"
+)]
+pub async fn handle_socks4(
+    tunnel: &Tunnel,
+    mut stream: TcpStream,
+    src_addr: SocketAddr,
+    sniffer: Option<&SnifferRuntime>,
+    auth: Option<&AuthConfig>,
+    in_name: &str,
+    in_port: u16,
+    route_override: Option<&InboundRouteOverride>,
+) {
+    if let Err(e) = handle_socks4_inner(
+        tunnel,
+        &mut stream,
+        src_addr,
+        sniffer,
+        auth,
+        in_name,
+        in_port,
+        route_override,
+    )
+    .await
+    {
+        debug!("SOCKS4 error from {}: {}", src_addr, e);
+    }
+}
+
+const SOCKS4_VERSION: u8 = 0x04;
+const SOCKS4_CMD_CONNECT: u8 = 0x01;
+const SOCKS4_GRANTED: u8 = 90;
+const SOCKS4_REJECTED: u8 = 91;
+const SOCKS4_IDENTD_MISMATCHED: u8 = 93;
+/// Upstream `readUntilNull` maxLen: a 257th non-NUL byte is an error.
+const SOCKS4_MAX_FIELD: usize = 256;
+
+async fn read_until_null(
+    stream: &mut TcpStream,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut out = Vec::new();
+    loop {
+        let mut b = [0u8; 1];
+        read_exact_before(stream, &mut b, deadline).await?;
+        if b[0] == 0 {
+            return Ok(out);
+        }
+        if out.len() >= SOCKS4_MAX_FIELD {
+            return Err("SOCKS4 field too long".into());
+        }
+        out.push(b[0]);
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent inbound-scoped value the \
+              handler forwards; bundling them only renames the list"
+)]
+async fn handle_socks4_inner(
+    tunnel: &Tunnel,
+    stream: &mut TcpStream,
+    src_addr: SocketAddr,
+    sniffer: Option<&SnifferRuntime>,
+    auth: Option<&AuthConfig>,
+    in_name: &str,
+    in_port: u16,
+    route_override: Option<&InboundRouteOverride>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let deadline = tokio::time::Instant::now() + crate::DEFAULT_HANDSHAKE_TIMEOUT;
+    let mut req = [0u8; 8];
+    read_exact_before(stream, &mut req, deadline).await?;
+    if req[0] != SOCKS4_VERSION {
+        return Err("invalid SOCKS4 version".into());
+    }
+    if req[1] != SOCKS4_CMD_CONNECT {
+        return Err(format!("unsupported SOCKS4 command: {}", req[1]).into());
+    }
+    let port_bytes = [req[2], req[3]];
+    let dst_port = u16::from_be_bytes(port_bytes);
+    let ip4 = Ipv4Addr::new(req[4], req[5], req[6], req[7]);
+
+    let user_raw = read_until_null(stream, deadline).await?;
+    // 4a marker: 0.0.0.x with x != 0 (upstream `isReservedIP`).
+    let domain = if req[4] == 0 && req[5] == 0 && req[6] == 0 && req[7] != 0 {
+        Some(read_until_null(stream, deadline).await?)
+    } else {
+        None
+    };
+
+    let mut reply = [0u8; 8];
+    reply[2..4].copy_from_slice(&port_bytes);
+    reply[4..8].copy_from_slice(&req[4..8]);
+
+    // SOCKS4 only has USERID auth: the authenticator is asked
+    // `Verify(userid, "")`, so a `users:` entry must carry an empty password.
+    let user_str = String::from_utf8_lossy(&user_raw);
+    if let Some(auth) = auth
+        .filter(|a| !a.credentials.is_empty())
+        .filter(|a| !a.should_skip(&src_addr.ip()))
+    {
+        if std::str::from_utf8(&user_raw).is_err() || !auth.credentials.verify(&user_str, "") {
+            reply[1] = SOCKS4_IDENTD_MISMATCHED;
+            stream.write_all(&reply).await?;
+            return Err(format!("SOCKS4 auth failed for user {user_str:?}").into());
+        }
+    }
+
+    // Upstream joins `host:port` then re-parses it with `socks5.ParseAddr`:
+    // an IP-looking 4a name becomes an address, anything else a domain; an
+    // empty name falls back to the IPv4 field; a name over 255 bytes makes
+    // upstream panic (nil addr) — here it is refused, never a panic.
+    let (host, dst_ip) = match domain.filter(|d| !d.is_empty()) {
+        None => (String::new(), Some(IpAddr::V4(ip4))),
+        Some(d) => match String::from_utf8(d) {
+            Ok(h) if h.len() <= 255 => match h.parse::<IpAddr>() {
+                Ok(ip) => (String::new(), Some(ip)),
+                Err(_) => (h, None),
+            },
+            _ => {
+                reply[1] = SOCKS4_REJECTED;
+                stream.write_all(&reply).await?;
+                return Err("SOCKS4a host is not a usable name".into());
+            }
+        },
+    };
+
+    if dst_ip.is_none() && !meow_common::is_valid_host(&host) {
+        reply[1] = SOCKS4_REJECTED;
+        stream.write_all(&reply).await?;
+        return Err(format!("SOCKS4a CONNECT to non-hostname {host:?}").into());
+    }
+
+    reply[1] = SOCKS4_GRANTED;
+    stream.write_all(&reply).await?;
+
+    let in_user = (!user_raw.is_empty()).then(|| user_str.into_owned());
+    route_connect(
+        tunnel,
+        stream,
+        src_addr,
+        sniffer,
+        in_name,
+        in_port,
+        route_override,
+        ConnType::Socks4,
+        in_user.as_deref(),
+        &host,
+        dst_ip,
+        dst_port,
+    )
+    .await;
+    Ok(())
 }
 
 async fn parse_socks5_address(

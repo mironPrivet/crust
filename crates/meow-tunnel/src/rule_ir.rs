@@ -242,6 +242,7 @@ enum ProcessPathOp {
 struct InTypeMask {
     http: bool,
     https: bool,
+    socks4: bool,
     socks5: bool,
     tproxy: bool,
     inner: bool,
@@ -1323,9 +1324,10 @@ fn dedup_fingerprint(payload: &str, op: &RuleOp) -> Option<String> {
         RuleOp::Uid(uid) => Some(uid.to_string()),
         RuleOp::Network(network) => Some(format!("{network:?}")),
         RuleOp::InType(mask) => Some(format!(
-            "{}{}{}{}{}{}",
+            "{}{}{}{}{}{}{}",
             u8::from(mask.http),
             u8::from(mask.https),
+            u8::from(mask.socks4),
             u8::from(mask.socks5),
             u8::from(mask.tproxy),
             u8::from(mask.inner),
@@ -2131,6 +2133,7 @@ fn compile_in_type(payload: &str) -> Option<InTypeMask> {
     let mut mask = InTypeMask {
         http: false,
         https: false,
+        socks4: false,
         socks5: false,
         tproxy: false,
         inner: false,
@@ -2142,6 +2145,11 @@ fn compile_in_type(payload: &str) -> Option<InTypeMask> {
             mask.https = true;
         }
         "HTTPS" => mask.https = true,
+        "SOCKS" => {
+            mask.socks4 = true;
+            mask.socks5 = true;
+        }
+        "SOCKS4" => mask.socks4 = true,
         "SOCKS5" => mask.socks5 = true,
         "TPROXY" => mask.tproxy = true,
         "INNER" => mask.inner = true,
@@ -2155,6 +2163,7 @@ fn in_type_matches(mask: InTypeMask, conn_type: ConnType) -> bool {
     match conn_type {
         ConnType::Http => mask.http,
         ConnType::Https => mask.https,
+        ConnType::Socks4 => mask.socks4,
         ConnType::Socks5 => mask.socks5,
         ConnType::TProxy => mask.tproxy,
         ConnType::Inner => mask.inner,
