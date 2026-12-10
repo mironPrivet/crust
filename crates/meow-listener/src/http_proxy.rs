@@ -215,11 +215,15 @@ async fn handle_http_inner(
 
         debug!("HTTP CONNECT to {}:{}", host, port);
 
-        // Send 200 Connection Established — the client will then send its
-        // application data (e.g., TLS ClientHello) which we can peek at.
-        stream
-            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            .await?;
+        // Send 200 Connection Established matching the client's HTTP version
+        // (HTTP/1.0 or HTTP/1.1, as mihomo does) — the client will then send
+        // its application data (e.g., TLS ClientHello) which we can peek at.
+        let established: &[u8] = if request.version == "HTTP/1.0" {
+            b"HTTP/1.0 200 Connection established\r\n\r\n"
+        } else {
+            b"HTTP/1.1 200 Connection established\r\n\r\n"
+        };
+        stream.write_all(established).await?;
 
         // Sniff TLS SNI from the client's TLS ClientHello (if applicable).
         if let Some(rt) = sniffer {

@@ -57,9 +57,9 @@ pub enum QuicSniffStep {
 struct KeyCache {
     version: u32,
     dcid: Vec<u8>,
-    key: Vec<u8>,
-    iv: Vec<u8>,
-    hp: Vec<u8>,
+    key: [u8; 16],
+    iv: [u8; 12],
+    hp: [u8; 16],
 }
 
 /// Reassembles a client's CRYPTO stream across Initial datagrams.
@@ -137,13 +137,13 @@ impl QuicSniffer {
         if covered < len + 4 {
             return QuicSniffStep::More;
         }
-        let stream = self.prefix_vec(len + 4);
-        // sniff_tls reads a TLS record: wrap the handshake message in one.
+        // sniff_tls reads a TLS record: wrap the handshake message in one
+        // directly without an intermediate stream Vec allocation.
         let mut record = Vec::with_capacity(len + 9);
         record.extend_from_slice(&[0x16, 0x03, 0x01]);
         #[allow(clippy::cast_possible_truncation, reason = "bounded by MAX_CRYPTO")]
         record.extend_from_slice(&((len + 4) as u16).to_be_bytes());
-        record.extend_from_slice(&stream);
+        self.append_prefix_to(len + 4, &mut record);
         meow_common::sniffer::sniff_tls(&record).map_or(QuicSniffStep::Done, QuicSniffStep::Name)
     }
 
@@ -298,20 +298,27 @@ impl QuicSniffer {
         }
     }
 
-    /// The stream's first `n` covered bytes owned — allocated once per
-    /// completed sniff rather than once per `feed` (review #887).
-    fn prefix_vec(&self, n: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(n);
+    /// Append the stream's first `n` covered bytes directly to `out`.
+    fn append_prefix_to(&self, n: usize, out: &mut Vec<u8>) {
+        let mut written = 0;
         for (off, data) in &self.chunks {
-            if out.len() == n || *off > out.len() {
+            if written == n || *off > written {
                 break;
             }
-            let skip = out.len() - *off;
+            let skip = written - *off;
             if skip < data.len() {
-                let take = (data.len() - skip).min(n - out.len());
+                let take = (data.len() - skip).min(n - written);
                 out.extend_from_slice(&data[skip..skip + take]);
+                written += take;
             }
         }
+    }
+
+    /// The stream's first `n` covered bytes owned.
+    #[cfg(test)]
+    fn prefix_vec(&self, n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n);
+        self.append_prefix_to(n, &mut out);
         out
     }
 }
@@ -412,19 +419,27 @@ fn skip_frame(p: &[u8]) -> Option<&[u8]> {
     Some(q)
 }
 
-fn hkdf_expand_label(secret: &[u8], label: &str, len: usize) -> Option<Vec<u8>> {
-    let full = ["tls13 ", label].concat();
-    let mut info = Vec::with_capacity(4 + full.len());
+fn hkdf_expand_label<const N: usize>(secret: &[u8], label: &str) -> Option<[u8; N]> {
+    const PREFIX: &[u8] = b"tls13 ";
+    let full_len = PREFIX.len() + label.len();
+    let info_len = 2 + 1 + full_len + 1 + 1;
+    let mut info = [0u8; 32];
+    if info_len > info.len() || N > 32 {
+        return None;
+    }
     #[allow(clippy::cast_possible_truncation, reason = "lengths of 32 or less")]
     {
-        info.extend_from_slice(&(len as u16).to_be_bytes());
-        info.push(full.len() as u8);
+        info[0..2].copy_from_slice(&(N as u16).to_be_bytes());
+        info[2] = full_len as u8;
     }
-    info.extend_from_slice(full.as_bytes());
-    info.push(0);
-    info.push(1); // T(1): every output here fits one SHA-256 block
-    let t1 = hmac_sha256(secret, &info).ok()?;
-    Some(t1[..len].to_vec())
+    info[3..3 + PREFIX.len()].copy_from_slice(PREFIX);
+    info[3 + PREFIX.len()..3 + full_len].copy_from_slice(label.as_bytes());
+    info[3 + full_len] = 0;
+    info[4 + full_len] = 1; // T(1): every output here fits one SHA-256 block
+    let t1 = hmac_sha256(secret, &info[..info_len]).ok()?;
+    let mut out = [0u8; N];
+    out.copy_from_slice(&t1[..N]);
+    Some(out)
 }
 
 /// The first packet of a datagram.
@@ -570,19 +585,19 @@ fn initial_keys<'a>(
         .as_ref()
         .is_some_and(|k| k.version == version && k.dcid == dcid);
     if !hit {
-        let (salt, prefix) = match version {
-            V1 => (&SALT_V1, "quic"),
-            V2 => (&SALT_V2, "quicv2"),
+        let (salt, key_label, iv_label, hp_label) = match version {
+            V1 => (&SALT_V1, "quic key", "quic iv", "quic hp"),
+            V2 => (&SALT_V2, "quicv2 key", "quicv2 iv", "quicv2 hp"),
             _ => return None,
         };
         let initial = hmac_sha256(salt, dcid).ok()?;
-        let client = hkdf_expand_label(&initial, "client in", 32)?;
+        let client = hkdf_expand_label::<32>(&initial, "client in")?;
         *keys = Some(KeyCache {
             version,
             dcid: dcid.to_vec(),
-            key: hkdf_expand_label(&client, &[prefix, " key"].concat(), 16)?,
-            iv: hkdf_expand_label(&client, &[prefix, " iv"].concat(), 12)?,
-            hp: hkdf_expand_label(&client, &[prefix, " hp"].concat(), 16)?,
+            key: hkdf_expand_label::<16>(&client, key_label)?,
+            iv: hkdf_expand_label::<12>(&client, iv_label)?,
+            hp: hkdf_expand_label::<16>(&client, hp_label)?,
         });
     }
     let k = keys.as_ref()?;
@@ -606,22 +621,28 @@ mod tests {
     fn rfc9001_initial_keys() {
         let dcid = hex("8394c8f03e515708");
         let initial = hmac_sha256(&SALT_V1, &dcid).unwrap();
-        let client = hkdf_expand_label(&initial, "client in", 32).unwrap();
+        let client = hkdf_expand_label::<32>(&initial, "client in").unwrap();
         assert_eq!(
-            client,
-            hex("c00cf151ca5be075ed0ebfb5c80323c4 2d6b7db67881289af4008f1f6c357aea")
+            client.as_slice(),
+            hex("c00cf151ca5be075ed0ebfb5c80323c4 2d6b7db67881289af4008f1f6c357aea").as_slice()
         );
         assert_eq!(
-            hkdf_expand_label(&client, "quic key", 16).unwrap(),
-            hex("1f369613dd76d5467730efcbe3b1a22d")
+            hkdf_expand_label::<16>(&client, "quic key")
+                .unwrap()
+                .as_slice(),
+            hex("1f369613dd76d5467730efcbe3b1a22d").as_slice()
         );
         assert_eq!(
-            hkdf_expand_label(&client, "quic iv", 12).unwrap(),
-            hex("fa044b2f42a3fd3b46fb255c")
+            hkdf_expand_label::<12>(&client, "quic iv")
+                .unwrap()
+                .as_slice(),
+            hex("fa044b2f42a3fd3b46fb255c").as_slice()
         );
         assert_eq!(
-            hkdf_expand_label(&client, "quic hp", 16).unwrap(),
-            hex("9f50449e04a0e810283a1e9933adedd2")
+            hkdf_expand_label::<16>(&client, "quic hp")
+                .unwrap()
+                .as_slice(),
+            hex("9f50449e04a0e810283a1e9933adedd2").as_slice()
         );
     }
 
@@ -671,10 +692,10 @@ mod tests {
             _ => unreachable!("test only seals v1/v2"),
         };
         let initial = hmac_sha256(salt, dcid).unwrap();
-        let client = hkdf_expand_label(&initial, "client in", 32).unwrap();
-        let key = hkdf_expand_label(&client, &[label, " key"].concat(), 16).unwrap();
-        let iv = hkdf_expand_label(&client, &[label, " iv"].concat(), 12).unwrap();
-        let hp = hkdf_expand_label(&client, &[label, " hp"].concat(), 16).unwrap();
+        let client = hkdf_expand_label::<32>(&initial, "client in").unwrap();
+        let key = hkdf_expand_label::<16>(&client, &[label, " key"].concat()).unwrap();
+        let iv = hkdf_expand_label::<12>(&client, &[label, " iv"].concat()).unwrap();
+        let hp = hkdf_expand_label::<16>(&client, &[label, " hp"].concat()).unwrap();
         let mut plain = frames.to_vec();
         plain.resize(plain.len().max(32), 0); // PADDING
         let length = pn_len + plain.len() + 16;
