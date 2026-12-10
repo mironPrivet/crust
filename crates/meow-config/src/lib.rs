@@ -1032,6 +1032,14 @@ pub struct NamedListener {
     /// bind; Linux only (warned and ignored elsewhere).
     #[serde(default)]
     pub routing_mark: Option<u32>,
+    /// `listeners[].users` on `type: mixed|http|socks`: the listener's OWN
+    /// credential store (upstream `AuthUsers.GetAuthStore`). `None` = key
+    /// absent, the global `authentication:` store applies; `Some(empty)` =
+    /// `users: []`, authentication is switched off for this listener; a
+    /// non-empty store replaces the global one and, like upstream, is
+    /// exempt from `skip-auth-prefixes` and `lan-allowed-ips`.
+    #[serde(skip)]
+    pub users: Option<std::sync::Arc<meow_common::Credentials>>,
 }
 
 /// Parsed + validated `tun:` section (issue #326). Consumed by the app
@@ -6434,6 +6442,68 @@ fn validate_tproxy_udp_listen(listen: &str, name: &str) -> Result<(), anyhow::Er
     Ok(())
 }
 
+/// `listeners[].users` on `type: mixed|http|socks` — upstream
+/// `AuthUsers.GetAuthStore`: a LIST of `{username, password}` entries.
+///
+/// * key absent → `None` (the global `authentication:` store applies);
+/// * `users: []` → `Some(empty)` (authentication off for this listener);
+/// * non-empty → the listener's own store (a later duplicate username
+///   overwrites the earlier one, like upstream's map).
+///
+/// A shape the list reader cannot honour (the anytls mapping form, a
+/// non-mapping element) is a hard error: the old "warn and ignore" left the
+/// operator's protected listener silently OPEN.
+fn build_proxy_listener_users(
+    raw_l: &raw::RawListener,
+) -> Result<Option<std::sync::Arc<meow_common::Credentials>>, anyhow::Error> {
+    let Some(users) = raw_l.users.as_ref() else {
+        return Ok(None);
+    };
+    let entries = match users {
+        raw::RawListenerUsers::List(entries) => entries,
+        raw::RawListenerUsers::Mapping(pairs) if pairs.is_empty() => {
+            return Ok(Some(std::sync::Arc::new(meow_common::Credentials::new(
+                HashMap::new(),
+            ))));
+        }
+        raw::RawListenerUsers::Mapping(_) => anyhow::bail!(
+            "listeners[{}].users: `type: {}` takes a LIST of `{{username, password}}` entries \
+             (the username → password mapping belongs to `type: anytls`)",
+            raw_l.name,
+            raw_l.listener_type
+        ),
+    };
+    let scalar = |v: Option<&serde_json::Value>| -> Option<String> {
+        match v {
+            None | Some(serde_json::Value::Null) => Some(String::new()),
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+            Some(serde_json::Value::Bool(b)) => Some(b.to_string()),
+            Some(_) => None,
+        }
+    };
+    let mut map = HashMap::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let Some(obj) = entry.as_object() else {
+            anyhow::bail!(
+                "listeners[{}].users[{idx}]: must be a mapping with `username` and `password`",
+                raw_l.name
+            );
+        };
+        let (Some(user), Some(pass)) = (
+            scalar(obj.get("username")),
+            scalar(obj.get("password")),
+        ) else {
+            anyhow::bail!(
+                "listeners[{}].users[{idx}]: `username`/`password` must be scalars",
+                raw_l.name
+            );
+        };
+        map.insert(user, pass);
+    }
+    Ok(Some(std::sync::Arc::new(meow_common::Credentials::new(map))))
+}
+
 /// Parse `type:` string from a `listeners:` entry into a `ListenerSpec`.
 /// Hard errors on unknown types (Class A per ADR-0002).
 ///
@@ -9410,6 +9480,7 @@ fn build_named_listeners(
                    max_connections: usize,
                    route_override: Option<meow_common::InboundRouteOverride>,
                    routing_mark: Option<u32>,
+                   users: Option<std::sync::Arc<meow_common::Credentials>>,
                    extra_ports: &[u16]|
      -> Result<(), anyhow::Error> {
         validate_connection_limit(max_connections)
@@ -9442,6 +9513,7 @@ fn build_named_listeners(
             max_connections,
             route_override,
             routing_mark,
+            users,
         });
         Ok(())
     };
@@ -9459,6 +9531,7 @@ fn build_named_listeners(
             global_max_conns,
             None,
             None,
+            None,
             &[],
         )?;
     }
@@ -9471,6 +9544,7 @@ fn build_named_listeners(
             global_max_conns,
             None,
             None,
+            None,
             &[],
         )?;
     }
@@ -9481,6 +9555,7 @@ fn build_named_listeners(
             port,
             default_bind,
             global_max_conns,
+            None,
             None,
             None,
             &[],
@@ -9523,6 +9598,7 @@ fn build_named_listeners(
             global_max_conns,
             None,
             None,
+            None,
             &[],
         )?;
     }
@@ -9543,6 +9619,7 @@ fn build_named_listeners(
             port,
             "127.0.0.1",
             global_max_conns,
+            None,
             None,
             None,
             &[],
@@ -9661,6 +9738,7 @@ fn build_named_listeners(
                 raw_l.max_connections.unwrap_or(global_max_conns),
                 route_override,
                 None,
+                None,
                 &[],
             )?;
             continue;
@@ -9778,7 +9856,16 @@ fn build_named_listeners(
             ("ech-key", raw_l.ech_key.is_some()),
             ("allow-insecure", raw_l.allow_insecure.is_some()),
         ] {
-            if set && !matches!(spec, ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)) {
+            // `users` also configures mixed/http/socks (their own store).
+            let proxy_users = key == "users"
+                && matches!(
+                    spec,
+                    ListenerSpec::Mixed | ListenerSpec::Http | ListenerSpec::Socks5
+                );
+            if set
+                && !proxy_users
+                && !matches!(spec, ListenerSpec::Anytls(_) | ListenerSpec::Vless(_))
+            {
                 warn!(
                     "listeners[{}].{key}: only meaningful on `type: anytls`/`vless`, ignored; \
                      remove it to suppress this warning",
@@ -9985,6 +10072,14 @@ fn build_named_listeners(
             );
         }
         let max_connections = raw_l.max_connections.unwrap_or(global_max_conns);
+        let users = if matches!(
+            spec,
+            ListenerSpec::Mixed | ListenerSpec::Http | ListenerSpec::Socks5
+        ) {
+            build_proxy_listener_users(raw_l)?
+        } else {
+            None
+        };
         // Every port a multi-address `type: anytls`/`type: vless` binds
         // must join the duplicate-port registry, not just the primary one.
         let extra_ports: Vec<u16> = match &spec {
@@ -10000,6 +10095,7 @@ fn build_named_listeners(
             max_connections,
             route_override,
             routing_mark,
+            users,
             &extra_ports,
         )?;
     }

@@ -2104,6 +2104,7 @@ async fn run(
                     let listener = MixedListener::new(tunnel.clone(), bound, nl.name.clone())
                         .with_sniffer(Arc::clone(&sniffer_runtime))
                         .with_auth(Arc::clone(&auth))
+                        .with_users(nl.users.clone())
                         .with_lan_acl(Arc::clone(&config.listeners.lan_acl))
                         .with_max_connections(nl.max_connections)
                         .with_tcp_keepalive(config.listeners.tcp_keepalive)
@@ -3724,6 +3725,7 @@ mod tests {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            users: None,
         }];
         let err = meow_api::ensure_listeners_supported(&named, without_shadowsocks)
             .expect_err("ss listener must fail on a feature-less build");
@@ -3750,6 +3752,7 @@ mod tests {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            users: None,
         }];
         let err = meow_api::ensure_listeners_supported(&named, without_anytls)
             .expect_err("anytls listener must fail on a feature-less build");

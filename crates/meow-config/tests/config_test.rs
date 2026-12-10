@@ -6467,3 +6467,45 @@ rules:
         assert_invalid(&yaml, &["trojan-ws", "ws-opts.path"]).await;
     }
 }
+
+/// `users:` on mixed/http/socks is the listener's OWN credential store
+/// (upstream `AuthUsers.GetAuthStore`) — never ignored (LS-04: ignoring it
+/// left the operator's protected listener open).
+#[tokio::test]
+async fn proxy_listener_users_build_own_credential_store() {
+    let yaml = r#"
+listeners:
+  - {name: a, type: mixed, port: 0, listen: 127.0.0.1, users: [{username: u1, password: p1}, {username: u2, password: p2}]}
+  - {name: b, type: http, port: 0, listen: 127.0.0.1, users: []}
+  - {name: c, type: socks, port: 0, listen: 127.0.0.1}
+"#;
+    let config = load_config_from_str(yaml).await.unwrap();
+    let get = |n: &str| {
+        config
+            .listeners
+            .named
+            .iter()
+            .find(|nl| nl.name == n)
+            .unwrap()
+            .users
+            .clone()
+    };
+    let a = get("a").expect("users: [..] builds a store");
+    assert!(a.verify("u1", "p1") && a.verify("u2", "p2"));
+    assert!(!a.verify("u1", "p2") && !a.verify("nobody", "p1"));
+    let b = get("b").expect("`users: []` is an explicit empty store");
+    assert!(b.is_empty());
+    assert!(get("c").is_none(), "absent key keeps the global store");
+}
+
+#[tokio::test]
+async fn proxy_listener_users_wrong_shape_is_an_error_not_an_open_listener() {
+    let yaml = r#"
+listeners:
+  - {name: a, type: mixed, port: 0, listen: 127.0.0.1, users: {u1: p1}}
+"#;
+    let Err(err) = load_config_from_str(yaml).await else {
+        panic!("a mapping-shaped `users:` on a mixed listener must not load");
+    };
+    assert!(err.to_string().contains("users"), "{err}");
+}

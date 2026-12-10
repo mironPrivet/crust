@@ -1,7 +1,7 @@
 use crate::http_proxy;
 use crate::sniffer::SnifferRuntime;
 use crate::socks5;
-use meow_common::{AuthConfig, InboundRouteOverride, LanAcl, TcpKeepaliveConfig};
+use meow_common::{AuthConfig, Credentials, InboundRouteOverride, LanAcl, TcpKeepaliveConfig};
 use meow_tunnel::Tunnel;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -26,6 +26,11 @@ pub struct MixedListener {
     sniffer: Option<Arc<SnifferRuntime>>,
     name: String,
     auth: Option<Arc<AuthConfig>>,
+    /// `listeners[].users` was given: the listener owns its credential
+    /// store, so the global `authentication:` store, `skip-auth-prefixes`
+    /// and `lan-allowed-ips` do not apply (upstream only applies those to
+    /// listeners on the default store).
+    own_auth_store: bool,
     max_connections: usize,
     /// Keepalive knobs applied to every accepted socket (see
     /// [`crate::tcp_posture`]); `enabled: false` writes no keepalive
@@ -59,6 +64,7 @@ impl MixedListener {
             sniffer: None,
             name,
             auth: None,
+            own_auth_store: false,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             tcp_keepalive: TcpKeepaliveConfig::default(),
             lan_acl: None,
@@ -98,8 +104,30 @@ impl MixedListener {
     }
 
     pub fn with_auth(mut self, auth: Arc<AuthConfig>) -> Self {
+        if self.own_auth_store {
+            return self;
+        }
         if !auth.credentials.is_empty() {
             self.auth = Some(auth);
+        }
+        self
+    }
+
+    /// Install the named listener's own `users:` store (upstream
+    /// `AuthUsers.GetAuthStore`). `None` keeps the default (global
+    /// `authentication:`) store; `Some(empty)` (`users: []`) turns
+    /// authentication off for this listener; a non-empty store REPLACES the
+    /// global one and exempts the listener from `skip-auth-prefixes` and the
+    /// LAN ACL, exactly like upstream. Order-independent w.r.t.
+    /// [`Self::with_auth`].
+    pub fn with_users(mut self, users: Option<Arc<Credentials>>) -> Self {
+        if let Some(creds) = users {
+            self.own_auth_store = true;
+            self.auth = if creds.is_empty() {
+                None
+            } else {
+                Some(Arc::new(AuthConfig::new(creds, Vec::new())))
+            };
         }
         self
     }
@@ -262,7 +290,7 @@ impl MixedListener {
             // the spawn — and only against the real remote IP. A denied
             // peer gets no protocol response; the socket and permit drop
             // with the iteration.
-            if let Some(acl) = &self.lan_acl {
+            if let Some(acl) = self.lan_acl.as_ref().filter(|_| !self.own_auth_store) {
                 if !acl.allows(src_addr.ip()) {
                     debug!(
                         "Mixed listener '{}' dropped {src_addr}: outside lan-allowed-ips",

@@ -243,6 +243,7 @@ async fn listeners_endpoint_discloses_tproxy_firewall_mode() {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            users: None,
         },
         NamedListener {
             name: "mixed".into(),
@@ -252,6 +253,7 @@ async fn listeners_endpoint_discloses_tproxy_firewall_mode() {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            users: None,
         },
     ];
 
@@ -502,6 +504,7 @@ fn vless_reality_named_listener(
         max_connections: 256,
         route_override: None,
         routing_mark: None,
+        users: None,
     }
 }
 
@@ -13014,6 +13017,7 @@ async fn get_listeners_named_tun_reports_no_socket() {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            users: None,
         });
     let resp = create_router(Arc::clone(&state))
         .oneshot(
@@ -13067,6 +13071,7 @@ async fn put_configs_refuses_dropping_running_listener_dependency() {
         max_connections: 256,
         route_override: meow_common::InboundRouteOverride::new(Some("sel"), None),
         routing_mark: None,
+        users: None,
     }];
 
     // The candidate removes the listener AND its forced group — the

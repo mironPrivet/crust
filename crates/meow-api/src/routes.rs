@@ -8798,6 +8798,7 @@ mod listener_deps_tests {
             max_connections: 0,
             route_override: meow_common::InboundRouteOverride::new(proxy, rule),
             routing_mark: None,
+            users: None,
         }
     }
 
@@ -8929,6 +8930,7 @@ mod anytls_listeners_api_tests {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            users: None,
         }
     }
 

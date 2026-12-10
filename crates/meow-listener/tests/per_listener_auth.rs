@@ -1,0 +1,176 @@
+//! `listeners[].users` on `type: mixed|http|socks` (mihomo
+//! `listener/inbound/mixed.go` `Users` -> `AuthUsers.GetAuthStore`): the
+//! listener enforces ITS OWN credential store. Before this was wired the
+//! key was ignored and the listener stayed open.
+//!
+//! Go semantics pinned here:
+//! * non-empty `users` -> auth required on HTTP and SOCKS5 of that listener;
+//! * `users: []` -> authentication off for that listener;
+//! * the own store replaces the global one and is NOT subject to
+//!   `skip-auth-prefixes` / `lan-allowed-ips` (those only apply to the
+//!   default store).
+
+#![cfg(feature = "listener-mixed")]
+
+mod common;
+
+use common::{direct_tunnel, spawn_echo_server};
+use meow_common::{AuthConfig, Credentials, LanAcl};
+use meow_listener::MixedListener;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+fn creds(pairs: &[(&str, &str)]) -> Arc<Credentials> {
+    Arc::new(Credentials::new(
+        pairs
+            .iter()
+            .map(|(u, p)| (u.to_string(), p.to_string()))
+            .collect::<HashMap<_, _>>(),
+    ))
+}
+
+async fn start(listener: impl FnOnce(MixedListener) -> MixedListener) -> SocketAddr {
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = socket.local_addr().unwrap();
+    let l = listener(MixedListener::new(
+        direct_tunnel(),
+        bound,
+        "users-test".to_string(),
+    ));
+    tokio::spawn(async move {
+        let _ = l.run_on(socket).await;
+    });
+    bound
+}
+
+async fn read_head(s: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut b = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        match tokio::time::timeout(Duration::from_secs(3), s.read(&mut b)).await {
+            Ok(Ok(1)) => buf.push(b[0]),
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+async fn http_connect(bound: SocketAddr, echo: SocketAddr, auth: Option<&str>) -> String {
+    let mut s = TcpStream::connect(bound).await.unwrap();
+    let hdr = auth
+        .map(|a| format!("Proxy-Authorization: {a}\r\n"))
+        .unwrap_or_default();
+    s.write_all(format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n{hdr}\r\n").as_bytes())
+        .await
+        .unwrap();
+    read_head(&mut s).await
+}
+
+fn basic(u: &str, p: &str) -> String {
+    use base64::Engine;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"))
+    )
+}
+
+#[tokio::test]
+async fn own_users_http_requires_credentials() {
+    let echo = spawn_echo_server().await;
+    let bound = start(|l| l.with_users(Some(creds(&[("u1", "p1")])))).await;
+
+    let none = http_connect(bound, echo, None).await;
+    assert!(none.starts_with("HTTP/1.1 407 "), "no creds: {none:?}");
+    let bad = http_connect(bound, echo, Some(&basic("u1", "nope"))).await;
+    assert!(!bad.starts_with("HTTP/1.1 200 "), "bad creds: {bad:?}");
+    let echo2 = spawn_echo_server().await;
+    let ok = http_connect(bound, echo2, Some(&basic("u1", "p1"))).await;
+    assert!(ok.starts_with("HTTP/1.1 200 "), "good creds: {ok:?}");
+}
+
+#[tokio::test]
+async fn own_users_socks5_requires_userpass() {
+    let echo = spawn_echo_server().await;
+    let bound = start(|l| l.with_users(Some(creds(&[("u1", "p1")])))).await;
+
+    // Go answers 05 02 and demands RFC 1929; a wrong password is `01 01`.
+    let mut s = TcpStream::connect(bound).await.unwrap();
+    s.write_all(&[5, 1, 2]).await.unwrap();
+    let mut m = [0u8; 2];
+    s.read_exact(&mut m).await.unwrap();
+    assert_eq!(m, [5, 2]);
+    s.write_all(b"\x01\x02u1\x03bad").await.unwrap();
+    let mut a = [0u8; 2];
+    s.read_exact(&mut a).await.unwrap();
+    assert_eq!(a, [1, 1]);
+
+    let mut s = TcpStream::connect(bound).await.unwrap();
+    s.write_all(&[5, 1, 2]).await.unwrap();
+    s.read_exact(&mut m).await.unwrap();
+    assert_eq!(m, [5, 2]);
+    s.write_all(b"\x01\x02u1\x02p1").await.unwrap();
+    s.read_exact(&mut a).await.unwrap();
+    assert_eq!(a, [1, 0]);
+    let SocketAddr::V4(v4) = echo else {
+        unreachable!()
+    };
+    let mut req = vec![5, 1, 0, 1];
+    req.extend_from_slice(&v4.ip().octets());
+    req.extend_from_slice(&v4.port().to_be_bytes());
+    s.write_all(&req).await.unwrap();
+    let mut rep = [0u8; 10];
+    s.read_exact(&mut rep).await.unwrap();
+    assert_eq!(rep[1], 0, "CONNECT must succeed after good credentials");
+    s.write_all(b"hello").await.unwrap();
+    let mut e = [0u8; 5];
+    s.read_exact(&mut e).await.unwrap();
+    assert_eq!(&e, b"hello");
+}
+
+#[tokio::test]
+async fn empty_users_list_disables_authentication() {
+    let echo = spawn_echo_server().await;
+    // `users: []` beats a configured global store (upstream `authStore.Nil`).
+    let global = Arc::new(AuthConfig::new(creds(&[("g", "g")]), Vec::new()));
+    let bound = start(|l| l.with_auth(global).with_users(Some(creds(&[])))).await;
+    let ok = http_connect(bound, echo, None).await;
+    assert!(ok.starts_with("HTTP/1.1 200 "), "users: [] must be open: {ok:?}");
+}
+
+#[tokio::test]
+async fn own_store_ignores_skip_auth_prefixes_and_global_store() {
+    let echo = spawn_echo_server().await;
+    // Global store exempts loopback; the listener's own store must NOT.
+    let global = Arc::new(AuthConfig::new(
+        creds(&[("g", "g")]),
+        vec!["127.0.0.0/8".parse().unwrap()],
+    ));
+    let bound = start(|l| l.with_auth(global).with_users(Some(creds(&[("u1", "p1")])))).await;
+    let none = http_connect(bound, echo, None).await;
+    assert!(none.starts_with("HTTP/1.1 407 "), "{none:?}");
+    // The global credentials are not accepted on this listener.
+    let g = http_connect(bound, echo, Some(&basic("g", "g"))).await;
+    assert!(!g.starts_with("HTTP/1.1 200 "), "{g:?}");
+}
+
+#[tokio::test]
+async fn own_store_is_not_gated_by_lan_acl() {
+    let echo = spawn_echo_server().await;
+    let acl = Arc::new(LanAcl::new(Vec::new(), Vec::new())); // empty allow-list: drops everyone
+    let bound = start(|l| l.with_lan_acl(acl).with_users(Some(creds(&[("u1", "p1")])))).await;
+    let ok = http_connect(bound, echo, Some(&basic("u1", "p1"))).await;
+    assert!(ok.starts_with("HTTP/1.1 200 "), "{ok:?}");
+}
+
+#[tokio::test]
+async fn absent_users_keeps_global_store() {
+    let echo = spawn_echo_server().await;
+    let global = Arc::new(AuthConfig::new(creds(&[("g", "g")]), Vec::new()));
+    let bound = start(|l| l.with_auth(global).with_users(None)).await;
+    let none = http_connect(bound, echo, None).await;
+    assert!(none.starts_with("HTTP/1.1 407 "), "{none:?}");
+}
