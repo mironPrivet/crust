@@ -261,33 +261,42 @@ async fn handle_http_inner(
     } else {
         // Plain HTTP proxy (GET/POST/etc via proxy)
         let url = target;
-        let (host, port) = parse_url_host_port(url);
-        // An origin-form request target carries no authority: RFC 9112
-        // §3.2.2 names the Host header the effective destination. Restore
-        // it before the hostname gate so `GET /` + `Host: example.com` —
-        // the shape every browser sends a plain-HTTP proxy — reaches the
-        // gate instead of dying on the empty authority (the #734 gate
-        // predates this case and refused every such request with 400).
-        // The `/` guard keeps the fallback to genuine origin-form targets:
-        // `?x`, `*` and other non-authority targets keep their 400.
-        let (host, port) = if host.is_empty() && url.starts_with('/') {
-            // `parse_host_port` hands a port-0 authority (`Host: x:0`)
-            // back with an empty host, so it dies on the hostname gate
-            // like any other bad Host value.
-            match host_header(&request) {
-                Some(authority) => parse_host_port(authority, 80),
-                None => (host, port),
+        // mihomo `proxy.go` routes on the `Host` header, not the request
+        // target: `request.Host = Header.Get("Host")` when non-empty, and
+        // `removeExtraHTTPHostPort` copies that into `URL.Host`, so
+        // `GET http://A/` + `Host: B` dials B. The URL authority only
+        // survives when the request carries no usable Host header.
+        let scheme = target_scheme(url);
+        let origin_form = url.starts_with('/');
+        // Anything that is neither an absolute URI nor origin-form (`*`,
+        // `?x`, a bare `foo`) names no destination.
+        if scheme.is_none() && !origin_form {
+            write_bad_request(stream).await?;
+            return Err(format!("request target {url:?} is not an absolute URI").into());
+        }
+        if !request.upgrade_requested {
+            // mihomo answers 400 for an empty `URL.Scheme` (origin-form, a
+            // request that is not a proxy request) and sends every other
+            // scheme through `http.Client`, which only speaks `http`/`https`
+            // and fails `ftp://`, `ws://` ... as 502. This listener does not
+            // originate TLS, so `https://` is refused with the same 502
+            // instead of forwarding plaintext to port 443. Upgrade requests
+            // (`handleUpgrade`) ignore the scheme and dial the Host.
+            match scheme {
+                None => {
+                    write_bad_request(stream).await?;
+                    return Err("origin-form request is not a proxy request".into());
+                }
+                Some(scheme) if !scheme.eq_ignore_ascii_case("http") => {
+                    write_bad_gateway(stream).await?;
+                    return Err(format!("unsupported protocol scheme {scheme:?}").into());
+                }
+                Some(_) => {}
             }
-        } else {
-            (host, port)
-        };
-        // A duplicated `Host` field makes the effective authority
-        // ambiguous (RFC 9110 §5.4 permits refusing it outright). The
-        // origin-form path refused it indirectly — `host_header` yields
-        // None for a dup, leaving an empty host for the hostname gate —
-        // but an absolute-form request carries its authority in the
-        // target, so the ambiguous pair was forwarded to the origin
-        // verbatim. Both forms now reject the same way here (issue #869).
+        }
+        // `host_header` yields None for a duplicated Host (RFC 9110 §5.4
+        // permits refusing it outright, issue #869) — refuse it here so an
+        // absolute-form request cannot smuggle the ambiguous pair through.
         if request
             .headers
             .iter()
@@ -298,6 +307,13 @@ async fn handle_http_inner(
             write_bad_request(stream).await?;
             return Err("duplicate Host header".into());
         }
+        // `parse_host_port` hands a port-0 authority (`Host: x:0`) back
+        // with an empty host, so it dies on the hostname gate below.
+        let (host, port) = match host_header(&request) {
+            Some(authority) => parse_host_port(authority, 80),
+            None if origin_form => ("", 0),
+            None => parse_url_host_port(url),
+        };
         if !meow_common::is_valid_host(host) {
             write_bad_request(stream).await?;
             return Err(format!("request target {url:?} has no valid host").into());
@@ -2216,9 +2232,42 @@ fn rewrite_plain_request(request: &RequestHead<'_>, path: &str) -> Vec<u8> {
     rewritten.push(b' ');
     rewritten.extend_from_slice(request.version.as_bytes());
     rewritten.extend_from_slice(b"\r\n");
+    // mihomo forwards `Host` = the Host header (else the URL authority) with
+    // a trailing `:80` removed (`removeExtraHTTPHostPort`). Emitted where the
+    // client's Host field stood, or right after the request line when the
+    // client sent none.
+    let authority = forwarded_authority(request);
+    let mut host_written = false;
+    if let Some(authority) = authority.as_deref() {
+        if !request
+            .headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case(b"host"))
+        {
+            write_host_field(&mut rewritten, authority);
+            host_written = true;
+        }
+    }
     for header in &request.headers {
         let is_upgrade = header.name.eq_ignore_ascii_case(b"upgrade");
-        if header.name.eq_ignore_ascii_case(b"proxy-connection")
+        if header.name.eq_ignore_ascii_case(b"host") {
+            if let (Some(authority), false) = (authority.as_deref(), host_written) {
+                write_host_field(&mut rewritten, authority);
+                host_written = true;
+                continue;
+            }
+            if host_written {
+                continue;
+            }
+        }
+        // mihomo `removeHopByHopHeaders` (`removeProxyHeaders` only on the
+        // upgrade path): Proxy-*, TE and Trailers never reach the origin.
+        let proxy_hop = header.name.eq_ignore_ascii_case(b"proxy-authenticate")
+            || ((header.name.eq_ignore_ascii_case(b"te")
+                || header.name.eq_ignore_ascii_case(b"trailers"))
+                && !request.upgrade_requested);
+        if proxy_hop
+            || header.name.eq_ignore_ascii_case(b"proxy-connection")
             || header.name.eq_ignore_ascii_case(b"proxy-authorization")
             // Re-emitted below in canonical form.
             || header.name.eq_ignore_ascii_case(b"content-length")
@@ -2401,14 +2450,25 @@ fn host_header<'a>(request: &'a RequestHead<'_>) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-/// Parse host and port from an absolute HTTP or WebSocket URL.
+/// Split an absolute-URI request target into its scheme and the text after
+/// `://`. `None` for origin-form and every target without a valid scheme.
+fn split_scheme(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let mut bytes = scheme.bytes();
+    let valid = bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    valid.then_some((scheme, rest))
+}
+
+fn target_scheme(url: &str) -> Option<&str> {
+    split_scheme(url).map(|(scheme, _)| scheme)
+}
+
+/// Parse host and port from the authority of an absolute-URI target. Used
+/// only when the request has no usable `Host` header; the port defaults to
+/// 80 whatever the scheme (mihomo dials `JoinHostPort(host, "80")`).
 fn parse_url_host_port(url: &str) -> (&str, u16) {
-    // Strip scheme
-    let without_scheme = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("ws://"))
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
+    let without_scheme = split_scheme(url).map_or(url, |(_, rest)| rest);
     // Take the authority part: RFC 3986 ends it at the first `/`, `?` or
     // `#`, so `http://evil.com?x` names `evil.com` exactly as the origin
     // and any upstream read it (issue #734).
@@ -2416,20 +2476,61 @@ fn parse_url_host_port(url: &str) -> (&str, u16) {
         .split(['/', '?', '#'])
         .next()
         .unwrap_or(without_scheme);
-    let default_port = if url.starts_with("https://") { 443 } else { 80 };
-    parse_host_port(authority, default_port)
+    parse_host_port(authority, 80)
 }
 
-/// Extract the path from an absolute HTTP or WebSocket URL.
+/// Extract the path from an absolute-URI target.
 fn extract_path_from_url(url: &str) -> &str {
-    let without_scheme = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("ws://"))
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
+    let without_scheme = split_scheme(url).map_or(url, |(_, rest)| rest);
+    if url.starts_with('/') {
+        return url;
+    }
     without_scheme
         .find('/')
         .map_or("/", |i| &without_scheme[i..])
+}
+
+/// The `Host` value mihomo forwards: the first non-empty Host header, else
+/// the authority of the request target, with a default `:80` removed.
+fn forwarded_authority(request: &RequestHead<'_>) -> Option<Vec<u8>> {
+    let from_header = request
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case(b"host"))
+        .map(|header| trim_ows(header.value))
+        .filter(|value| !value.is_empty());
+    let authority: &[u8] = match from_header {
+        Some(value) => value,
+        None => {
+            let (_, rest) = split_scheme(request.target)?;
+            rest.split(['/', '?', '#']).next()?.as_bytes()
+        }
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    Some(
+        strip_default_http_port(authority)
+            .unwrap_or(authority)
+            .to_vec(),
+    )
+}
+
+fn write_host_field(out: &mut Vec<u8>, authority: &[u8]) {
+    out.extend_from_slice(b"Host: ");
+    out.extend_from_slice(authority);
+    out.extend_from_slice(b"\r\n");
+}
+
+/// mihomo `removeExtraHTTPHostPort`: `example.com:80` is forwarded as
+/// `example.com` (an IPv6 literal keeps its brackets). `None` when the value
+/// carries no strippable `:80`.
+fn strip_default_http_port(authority: &[u8]) -> Option<&[u8]> {
+    let value = trim_ows(authority);
+    let host = value.strip_suffix(b":80")?;
+    let plain = !host.is_empty() && !host.contains(&b':');
+    let bracketed = host.len() > 2 && host.starts_with(b"[") && host.ends_with(b"]");
+    (plain || bracketed).then_some(host)
 }
 
 /// Outcome of reading `Proxy-Authorization` the way mihomo does
@@ -2590,6 +2691,70 @@ mod tests {
             rewritten,
             b"GET /path HTTP/1.1\r\nHost: example.com\r\nX-Word: caf\xe9\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
         );
+    }
+
+    /// LS-09: the forwarded `Host` is the client's Host header (not the URL
+    /// authority), a default `:80` is dropped, a missing Host is filled from
+    /// the target, and Proxy-*/TE/Trailers never reach the origin.
+    #[test]
+    fn rewrite_forwards_host_header_like_mihomo() {
+        let rewrite = |raw: &[u8]| {
+            let request = parse_request_head(raw).unwrap();
+            rewrite_plain_request(&request, "/x")
+        };
+        assert_eq!(
+            rewrite(b"GET http://a.example/x HTTP/1.1\r\nHost: b.example\r\n\r\n"),
+            b"GET /x HTTP/1.1\r\nHost: b.example\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+        );
+        assert_eq!(
+            rewrite(b"GET http://a.example/x HTTP/1.1\r\nHost: b.example:80\r\n\r\n"),
+            b"GET /x HTTP/1.1\r\nHost: b.example\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+        );
+        assert_eq!(
+            rewrite(b"GET http://a.example/x HTTP/1.1\r\nHost: [::1]:80\r\n\r\n"),
+            b"GET /x HTTP/1.1\r\nHost: [::1]\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+        );
+        assert_eq!(
+            rewrite(b"GET http://a.example:8080/x HTTP/1.1\r\nHost: b.example:8080\r\n\r\n"),
+            b"GET /x HTTP/1.1\r\nHost: b.example:8080\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+        );
+        // No Host header: the target authority is forwarded as Host.
+        assert_eq!(
+            rewrite(b"GET http://a.example:80/x HTTP/1.1\r\nX-A: 1\r\n\r\n"),
+            b"GET /x HTTP/1.1\r\nHost: a.example\r\nX-A: 1\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+        );
+        assert_eq!(
+            rewrite(b"GET http://a.example:81/x HTTP/1.1\r\n\r\n"),
+            b"GET /x HTTP/1.1\r\nHost: a.example:81\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+        );
+        // Empty Host value falls back to the target authority too.
+        assert_eq!(
+            rewrite(b"GET http://a.example/x HTTP/1.1\r\nHost:\r\n\r\n"),
+            b"GET /x HTTP/1.1\r\nHost: a.example\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+        );
+        assert_eq!(
+            rewrite(
+                b"GET http://a.example/x HTTP/1.1\r\nHost: a.example\r\nProxy-Authenticate: Basic\r\nProxy-Authorization: Basic eDp5\r\nProxy-Connection: keep-alive\r\nTE: trailers\r\nTrailers: x\r\nX-Keep: 1\r\n\r\n"
+            ),
+            b"GET /x HTTP/1.1\r\nHost: a.example\r\nX-Keep: 1\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn target_scheme_and_authority_parsing() {
+        assert_eq!(target_scheme("http://a/x"), Some("http"));
+        assert_eq!(target_scheme("ftp://a/x"), Some("ftp"));
+        assert_eq!(target_scheme("/x"), None);
+        assert_eq!(target_scheme("*"), None);
+        assert_eq!(target_scheme("//a/x"), None);
+        assert_eq!(parse_url_host_port("http://a.example/x"), ("a.example", 80));
+        assert_eq!(
+            parse_url_host_port("http://a.example:81?q"),
+            ("a.example", 81)
+        );
+        assert_eq!(extract_path_from_url("http://a.example"), "/");
+        assert_eq!(extract_path_from_url("http://a.example/p?q"), "/p?q");
+        assert_eq!(extract_path_from_url("/p"), "/p");
     }
 
     #[test]

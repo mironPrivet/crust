@@ -177,7 +177,8 @@ async fn http_absolute_form_with_non_hostname_authority_is_400_and_undialed() {
         "evil%2ecom",
         "evil.com:443:443",
     ] {
-        let request = format!("GET http://{host}/ HTTP/1.1\r\nHost: evil.com\r\n\r\n");
+        // No Host header: the target authority is the destination.
+        let request = format!("GET http://{host}/ HTTP/1.1\r\n\r\n");
         let response = http_exchange(&tunnel, request.as_bytes()).await;
         assert!(
             response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
@@ -222,23 +223,63 @@ async fn socks5_domain_with_non_hostname_bytes_is_refused_and_undialed() {
     );
 }
 
-/// Origin-form (`GET /path`) carries no authority in the request line — the
-/// `Host:` header is the destination. `Host: 127.0.0.1:<port>` must relay
-/// to that literal and that port.
+/// LS-09: mihomo routes on the `Host` header, not the request target
+/// (`request.Host = Header.Get("Host")`, then `URL.Host = Host`). The target
+/// names an undialable host; the `Host:` literal and port must be dialed.
 #[tokio::test]
-async fn http_origin_form_ip_literal_host_relays() {
+async fn http_host_header_beats_target_authority_for_dialing() {
     let tunnel = common::direct_tunnel();
     let backend = common::spawn_http_ok_server().await;
     let request = format!(
-        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        "GET http://nonexistent-host.invalid/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
         backend.port()
     );
     let response = http_exchange(&tunnel, request.as_bytes()).await;
     assert!(
         response.starts_with(b"HTTP/1.1 200 OK\r\n"),
-        "origin-form + literal Host must relay: {:?}",
+        "the Host header must be the dialed destination: {:?}",
         String::from_utf8_lossy(&response)
     );
+}
+
+/// LS-09: a relative (origin-form) request is not a proxy request — mihomo
+/// answers 400 (`URL.Scheme == ""`) even when `Host:` names a live origin.
+#[tokio::test]
+async fn http_origin_form_is_400_even_with_live_host() {
+    let tunnel = common::direct_tunnel();
+    let backend = common::spawn_http_ok_server().await;
+    for target in ["/", "//path"] {
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            backend.port()
+        );
+        let response = http_exchange(&tunnel, request.as_bytes()).await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+            "{target:?}: {:?}",
+            String::from_utf8_lossy(&response)
+        );
+    }
+}
+
+/// LS-09: `http.Client` only speaks http/https and mihomo dials no TLS for
+/// the plain listener, so `ftp://` / `https://` absolute URIs are 502.
+#[tokio::test]
+async fn http_non_http_scheme_is_502() {
+    let tunnel = common::direct_tunnel();
+    let backend = common::spawn_http_ok_server().await;
+    for scheme in ["ftp", "https"] {
+        let request = format!(
+            "GET {scheme}://127.0.0.1:{0}/x HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\n\r\n",
+            backend.port()
+        );
+        let response = http_exchange(&tunnel, request.as_bytes()).await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"),
+            "{scheme}: {:?}",
+            String::from_utf8_lossy(&response)
+        );
+    }
 }
 
 /// Same shape through the rule engine: a domain `Host:` must pass the
@@ -247,7 +288,11 @@ async fn http_origin_form_ip_literal_host_relays() {
 #[tokio::test]
 async fn http_origin_form_domain_host_reaches_upstream() {
     let (tunnel, accepts) = common::issue_734_tunnel().await;
-    let response = http_exchange(&tunnel, b"GET / HTTP/1.1\r\nHost: good.example\r\n\r\n").await;
+    let response = http_exchange(
+        &tunnel,
+        b"GET http://other.example/ HTTP/1.1\r\nHost: good.example\r\n\r\n",
+    )
+    .await;
     assert!(
         !response.starts_with(b"HTTP/1.1 400"),
         "domain Host must not be refused: {:?}",
@@ -257,7 +302,7 @@ async fn http_origin_form_domain_host_reaches_upstream() {
     assert_eq!(
         accepts.load(Ordering::SeqCst),
         1,
-        "the origin-form request must reach the upstream"
+        "the request must reach the upstream"
     );
 }
 
@@ -354,7 +399,11 @@ async fn http_origin_form_duplicate_host_is_400() {
 #[tokio::test]
 async fn http_origin_form_trailing_dot_host_normalizes_for_rules() {
     let (tunnel, accepts) = common::issue_734_tunnel().await;
-    let response = http_exchange(&tunnel, b"GET / HTTP/1.1\r\nHost: evil.com.\r\n\r\n").await;
+    let response = http_exchange(
+        &tunnel,
+        b"GET http://good.example/ HTTP/1.1\r\nHost: evil.com.\r\n\r\n",
+    )
+    .await;
     assert!(
         response.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"),
         "trailing-dot Host must hit DOMAIN,evil.com,REJECT: {:?}",
@@ -391,17 +440,12 @@ async fn http_connect_trailing_dot_target_hits_domain_reject() {
 }
 
 /// Absolute-form authority with a trailing dot normalizes the same way:
-/// `GET http://evil.com./` hits `DOMAIN,evil.com` → REJECT even though a
-/// conflicting `Host: good.example` is present (the target authority
-/// always wins the routing name).
+/// `GET http://evil.com./` hits `DOMAIN,evil.com` → REJECT. With no `Host`
+/// header the target authority is the destination.
 #[tokio::test]
 async fn http_absolute_form_trailing_dot_authority_hits_domain_reject() {
     let (tunnel, accepts) = common::issue_734_tunnel().await;
-    let response = http_exchange(
-        &tunnel,
-        b"GET http://evil.com./ HTTP/1.1\r\nHost: good.example\r\n\r\n",
-    )
-    .await;
+    let response = http_exchange(&tunnel, b"GET http://evil.com./ HTTP/1.1\r\n\r\n").await;
     assert!(
         response.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"),
         "DOMAIN,evil.com must REJECT via the normalized authority: {:?}",
@@ -417,7 +461,11 @@ async fn http_absolute_form_trailing_dot_authority_hits_domain_reject() {
 #[tokio::test]
 async fn http_origin_form_bracketed_v6_host_is_not_400() {
     let (tunnel, accepts) = common::issue_734_tunnel().await;
-    let response = http_exchange(&tunnel, b"GET / HTTP/1.1\r\nHost: [::1]\r\n\r\n").await;
+    let response = http_exchange(
+        &tunnel,
+        b"GET http://x.example/ HTTP/1.1\r\nHost: [::1]\r\n\r\n",
+    )
+    .await;
     assert!(
         !response.starts_with(b"HTTP/1.1 400"),
         "bracketed v6 literal must pass the gate: {:?}",
@@ -447,25 +495,42 @@ async fn http_origin_form_malformed_host_port_is_400() {
     assert_eq!(accepts.load(Ordering::SeqCst), 0);
 }
 
-/// The Host fallback only fires for `/`-leading targets: an absolute-form
-/// request routes by its own authority, and a conflicting Host header is
-/// ignored. `GET http://evil.com/` + `Host: good.example` must hit
-/// DOMAIN,evil.com → REJECT, never the proxy arm.
+/// LS-09: the Host header wins over the target authority (mihomo). Both
+/// directions pin it at rule level: `Host: evil.com` hits DOMAIN,evil.com →
+/// REJECT although the target says good.example, and `Host: good.example`
+/// reaches the proxy although the target says evil.com.
 #[tokio::test]
-async fn http_absolute_form_authority_beats_conflicting_host() {
+async fn http_host_header_beats_target_authority_for_routing() {
     let (tunnel, accepts) = common::issue_734_tunnel().await;
+    let response = http_exchange(
+        &tunnel,
+        b"GET http://good.example/ HTTP/1.1\r\nHost: evil.com\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"),
+        "DOMAIN,evil.com must REJECT via the Host header: {:?}",
+        String::from_utf8_lossy(&response)
+    );
+    settle().await;
+    assert_eq!(accepts.load(Ordering::SeqCst), 0);
+
     let response = http_exchange(
         &tunnel,
         b"GET http://evil.com/ HTTP/1.1\r\nHost: good.example\r\n\r\n",
     )
     .await;
     assert!(
-        response.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"),
-        "DOMAIN,evil.com must REJECT via the target authority: {:?}",
+        !response.starts_with(b"HTTP/1.1 400"),
+        "{:?}",
         String::from_utf8_lossy(&response)
     );
     settle().await;
-    assert_eq!(accepts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "Host: good.example must fall to MATCH,proxy"
+    );
 }
 
 /// Sniffer-enabled counterpart of `http_absolute_form_authority_beats_conflicting_host`.
@@ -480,7 +545,7 @@ async fn http_absolute_form_authority_beats_conflicting_host() {
 /// The routing pin is the upstream accept count: a REJECT-502 never
 /// dials, and `accepts == 0` proves the DOMAIN arm owned the flow.
 #[tokio::test]
-async fn http_absolute_form_authority_beats_conflicting_sniffed_host() {
+async fn http_host_header_beats_target_authority_with_sniffer() {
     let (tunnel, accepts) = common::issue_734_tunnel().await;
     let sniffer: &'static _ = Box::leak(Box::new(meow_listener::sniffer::SnifferRuntime::new(
         meow_common::sniffer::SnifferConfig {
@@ -491,19 +556,19 @@ async fn http_absolute_form_authority_beats_conflicting_sniffed_host() {
     let response = http_exchange_sniffed(
         &tunnel,
         sniffer,
-        b"GET http://evil.com/ HTTP/1.1\r\nHost: good.example\r\n\r\n",
+        b"GET http://good.example/ HTTP/1.1\r\nHost: evil.com\r\n\r\n",
     )
     .await;
     assert!(
         response.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"),
-        "DOMAIN,evil.com must REJECT via the target authority: {:?}",
+        "DOMAIN,evil.com must REJECT via the Host header: {:?}",
         String::from_utf8_lossy(&response)
     );
     settle().await;
     assert_eq!(
         accepts.load(Ordering::SeqCst),
         0,
-        "the explicit authority wins — a conflicting sniffed name must not reroute the dial"
+        "the Host header wins — the sniffer must not reroute the dial"
     );
 }
 
@@ -658,7 +723,11 @@ async fn http_origin_form_literal_host_populates_dst_ip_for_ipcidr() {
     tunnel.update_proxies(res.proxies, res.dialer_registry);
     tunnel.update_rules(res.rules);
 
-    let response = http_exchange(&tunnel, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+    let response = http_exchange(
+        &tunnel,
+        b"GET http://x.example/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .await;
     assert!(
         !response.starts_with(b"HTTP/1.1 200"),
         "IP-CIDR must see the folded literal, got: {:?}",
@@ -672,15 +741,14 @@ async fn http_origin_form_literal_host_populates_dst_ip_for_ipcidr() {
     );
 }
 
-/// Origin-form with a declared body: `POST /submit` + `Content-Length`
-/// takes the Host fallback like any `/`-leading target, and the body
-/// relays — a pinned 200 round-trip.
+/// Absolute-form with a declared body: `POST` + `Content-Length` routes by
+/// the Host header and the body relays — a pinned 200 round-trip.
 #[tokio::test]
-async fn http_origin_form_post_with_content_length_body_relays() {
+async fn http_host_routed_post_with_content_length_body_relays() {
     let tunnel = common::direct_tunnel();
     let backend = common::spawn_http_ok_server().await;
     let request = format!(
-        "POST /submit HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 3\r\n\r\nabc",
+        "POST http://nonexistent-host.invalid/submit HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 3\r\n\r\nabc",
         backend.port()
     );
     let response = http_exchange(&tunnel, request.as_bytes()).await;
@@ -691,33 +759,14 @@ async fn http_origin_form_post_with_content_length_body_relays() {
     );
 }
 
-/// A `//path` request-target is network-path form on paper, but it is
-/// still `/`-leading: the Host fallback fires and the target's own
-/// `//authority` slot is never consulted — pinned as a 200 relay.
+/// Header names are case-insensitive: `HOST:` supplies the destination
+/// exactly like `Host:` — a pinned 200.
 #[tokio::test]
-async fn http_origin_form_network_path_target_uses_host_header() {
+async fn http_uppercase_host_header_relays() {
     let tunnel = common::direct_tunnel();
     let backend = common::spawn_http_ok_server().await;
     let request = format!(
-        "GET //path HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
-        backend.port()
-    );
-    let response = http_exchange(&tunnel, request.as_bytes()).await;
-    assert!(
-        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
-        "//path must route by the Host header: {:?}",
-        String::from_utf8_lossy(&response)
-    );
-}
-
-/// Header names are case-insensitive: `HOST:` supplies the authority for
-/// an origin-form target exactly like `Host:` — a pinned 200.
-#[tokio::test]
-async fn http_origin_form_uppercase_host_header_relays() {
-    let tunnel = common::direct_tunnel();
-    let backend = common::spawn_http_ok_server().await;
-    let request = format!(
-        "GET / HTTP/1.1\r\nHOST: 127.0.0.1:{}\r\n\r\n",
+        "GET http://nonexistent-host.invalid/ HTTP/1.1\r\nHOST: 127.0.0.1:{}\r\n\r\n",
         backend.port()
     );
     let response = http_exchange(&tunnel, request.as_bytes()).await;
