@@ -870,6 +870,7 @@ impl DnsCache {
 }
 
 fn normalize_domain(domain: &str) -> Cow<'_, str> {
+    let domain = domain.trim_end_matches('.');
     if domain.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Owned(domain.to_ascii_lowercase())
     } else {
@@ -902,6 +903,17 @@ mod tests {
         // v4 and v6 use distinct hashes; deterministic separately.
         let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
         assert_eq!(shard_ip(v6), shard_ip(v6));
+    }
+
+    #[test]
+    fn cache_keys_strip_trailing_dots_and_case_fold() {
+        let c = DnsCache::new(64);
+        c.put("Example.COM.", &[ipv4(1, 2, 3, 4)], Duration::from_secs(60));
+        assert_eq!(c.get("example.com").as_deref(), Some(&[ipv4(1, 2, 3, 4)][..]));
+        assert_eq!(
+            c.get("EXAMPLE.COM..").as_deref(),
+            Some(&[ipv4(1, 2, 3, 4)][..])
+        );
     }
 
     #[test]

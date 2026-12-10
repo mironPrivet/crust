@@ -29,6 +29,7 @@ use meow_trie::DomainTrie;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
@@ -126,8 +127,9 @@ impl Store for MemoryStore {
     }
     fn put(&self, host: &str, ip: IpAddr) {
         let mut inner = self.inner.lock();
-        inner.by_host.put(SmolStr::from(host), ip);
-        inner.by_ip.put(ip, SmolStr::from(host));
+        let host = SmolStr::from(host);
+        inner.by_host.put(host.clone(), ip);
+        inner.by_ip.put(ip, host);
         // Manual cap enforcement (LRUs are unbounded — see `MemoryInner::cap`).
         // Evict the LRU pair from both directions so the two maps stay
         // consistent — bounded LRUs would evict each side independently.
@@ -548,10 +550,11 @@ impl Pool {
         })
     }
 
-    /// Lookup or allocate a fake IP for `host`. Lowercases the host before
-    /// any work — callers may pass mixed-case.
+    /// Lookup or allocate a fake IP for `host`. Normalizes the host (strips
+    /// trailing dots and lowercases ASCII) before any work — callers may pass
+    /// mixed-case or FQDN forms.
     pub fn lookup(&self, host: &str) -> IpAddr {
-        let host = host.to_ascii_lowercase();
+        let host = normalize_host(host);
         // Hold the pool mutex across BOTH the store read and the allocation
         // (mirrors upstream Go mihomo, whose `Pool.Lookup` holds `p.mux`
         // across the store read and `p.get()`). A check-then-act gap here
@@ -560,10 +563,10 @@ impl Pool {
         // cursor later wraps onto the orphaned first address, destroying
         // the host's live forward mapping via `del_by_ip` (issue #434).
         let mut inner = self.inner.lock();
-        if let Some(existing) = self.store.get_by_host(&host) {
+        if let Some(existing) = self.store.get_by_host(host.as_ref()) {
             return existing;
         }
-        self.allocate(&mut inner, &host)
+        self.allocate(&mut inner, host.as_ref())
     }
 
     /// Reverse lookup: host that `ip` was allocated to, if any. Excludes
@@ -721,6 +724,15 @@ fn addr_less(a: IpAddr, b: IpAddr) -> bool {
     }
 }
 
+fn normalize_host(host: &str) -> Cow<'_, str> {
+    let host = host.trim_end_matches('.');
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
+}
+
 fn contained_in_range(ip: IpAddr, first: IpAddr, last: IpAddr) -> bool {
     !addr_less(ip, first) && addr_less(ip, last)
 }
@@ -822,6 +834,17 @@ mod tests {
     fn make_pool_v4() -> Pool {
         let net = IpNet::from_str("198.18.0.0/16").unwrap();
         Pool::new(net, Arc::new(MemoryStore::new(1024))).unwrap()
+    }
+
+    #[test]
+    fn lookup_normalizes_case_and_trailing_dot() {
+        let pool = make_pool_v4();
+        let ip1 = pool.lookup("Example.COM.");
+        let ip2 = pool.lookup("example.com");
+        let ip3 = pool.lookup("EXAMPLE.com..");
+        assert_eq!(ip1, ip2);
+        assert_eq!(ip2, ip3);
+        assert_eq!(pool.look_back(ip1).as_deref(), Some("example.com"));
     }
 
     #[test]

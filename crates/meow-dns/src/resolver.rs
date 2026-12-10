@@ -293,24 +293,55 @@ impl FallbackFilter {
             }
         }
         if self.geoip_enabled {
-            if let Some(reader) = &self.geoip_reader {
+            let is_lan_code = self.geoip_code.eq_ignore_ascii_case("lan");
+            if is_lan_code {
                 for addr in addrs {
-                    if let Some(record) = reader
+                    if !is_lan_ip(*addr) {
+                        return true;
+                    }
+                }
+            } else if let Some(reader) = &self.geoip_reader {
+                for addr in addrs {
+                    // Matches Go mihomo `dnsFallbackFilter.MatchIp`: LAN IPs
+                    // are never geoip-gated.
+                    if is_lan_ip(*addr) {
+                        continue;
+                    }
+                    let code = reader
                         .lookup(*addr)
                         .ok()
                         .and_then(|r| r.decode::<maxminddb::geoip2::Country>().ok())
                         .flatten()
-                    {
-                        let code = record.country.iso_code;
-                        match code {
-                            Some(c) if c == self.geoip_code.as_str() => {}
-                            _ => return true,
-                        }
+                        .and_then(|record| record.country.iso_code);
+                    match code {
+                        Some(c) if c.eq_ignore_ascii_case(self.geoip_code.as_str()) => {}
+                        _ => return true,
                     }
                 }
             }
         }
         false
+    }
+}
+
+/// Mirrors Go mihomo `GEOIP.isLan` (`rules/common/geoip.go`): private,
+/// unspecified, loopback, multicast, and link-local unicast addresses.
+fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_multicast()
+                || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_unique_local()
+                || v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+        }
     }
 }
 
@@ -4094,6 +4125,25 @@ mod tests {
         let clean: IpAddr = "8.8.8.8".parse().unwrap();
         assert!(ff.ip_gated(&[bogon]), "bogon IP must be gated");
         assert!(!ff.ip_gated(&[clean]), "clean IP must not be gated");
+    }
+
+    #[test]
+    fn fallback_filter_geoip_lan_parity() {
+        let ff = FallbackFilter {
+            geoip_enabled: true,
+            geoip_code: "LAN".into(),
+            ipcidr: vec![],
+            domain: DomainTrie::new(),
+            geoip_reader: None,
+        };
+        let lan_v4: IpAddr = "192.168.1.1".parse().unwrap();
+        let loopback_v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let lan_v6: IpAddr = "fc00::1".parse().unwrap();
+        let public_v4: IpAddr = "8.8.8.8".parse().unwrap();
+        assert!(!ff.ip_gated(&[lan_v4]), "private IPv4 is LAN");
+        assert!(!ff.ip_gated(&[loopback_v4]), "loopback IPv4 is LAN");
+        assert!(!ff.ip_gated(&[lan_v6]), "ULA IPv6 is LAN");
+        assert!(ff.ip_gated(&[public_v4]), "public IPv4 is not LAN");
     }
 
     /// A `PolicyEntry` with `n` dummy upstream clients — `nameservers.len()`
