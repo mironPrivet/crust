@@ -6490,10 +6490,8 @@ fn build_proxy_listener_users(
                 raw_l.name
             );
         };
-        let (Some(user), Some(pass)) = (
-            scalar(obj.get("username")),
-            scalar(obj.get("password")),
-        ) else {
+        let (Some(user), Some(pass)) = (scalar(obj.get("username")), scalar(obj.get("password")))
+        else {
             anyhow::bail!(
                 "listeners[{}].users[{idx}]: `username`/`password` must be scalars",
                 raw_l.name
@@ -6501,7 +6499,9 @@ fn build_proxy_listener_users(
         };
         map.insert(user, pass);
     }
-    Ok(Some(std::sync::Arc::new(meow_common::Credentials::new(map))))
+    Ok(Some(std::sync::Arc::new(meow_common::Credentials::new(
+        map,
+    ))))
 }
 
 /// Parse `type:` string from a `listeners:` entry into a `ListenerSpec`.

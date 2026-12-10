@@ -138,7 +138,10 @@ async fn empty_users_list_disables_authentication() {
     let global = Arc::new(AuthConfig::new(creds(&[("g", "g")]), Vec::new()));
     let bound = start(|l| l.with_auth(global).with_users(Some(creds(&[])))).await;
     let ok = http_connect(bound, echo, None).await;
-    assert!(ok.starts_with("HTTP/1.1 200 "), "users: [] must be open: {ok:?}");
+    assert!(
+        ok.starts_with("HTTP/1.1 200 "),
+        "users: [] must be open: {ok:?}"
+    );
 }
 
 #[tokio::test]
