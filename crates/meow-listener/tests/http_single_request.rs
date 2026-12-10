@@ -117,7 +117,8 @@ async fn pipelined_second_origin_is_not_sent_on_first_connection() {
     let received = first_request.await.unwrap();
     let received_text = String::from_utf8(received).unwrap();
     assert!(received_text.starts_with("GET /one HTTP/1.1\r\n"));
-    assert!(received_text.contains("\r\nConnection: close\r\n"));
+    // mihomo's transport forwards no `Connection: close` (LS-08).
+    assert!(!received_text.contains("Connection:"));
     assert!(!received_text.contains("keep-alive"));
     assert!(!received_text.contains("/two"));
     assert!(!received_text.contains(&second_addr.to_string()));
@@ -846,4 +847,172 @@ async fn abandoned_upgrade_is_reaped_by_the_half_close_linger() {
         .expect("an abandoned upgrade handshake did not arm the half-close linger")
         .unwrap();
     origin_task.await.unwrap();
+}
+
+/// Origin that keeps its connection open and answers every request on it,
+/// like Go's `http.Transport` pool would reuse. Returns the origin address and
+/// the number of connections it accepted plus every request head it saw.
+async fn spawn_keepalive_origin() -> (
+    SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen_task, accepted_task) = (
+        std::sync::Arc::clone(&seen),
+        std::sync::Arc::clone(&accepted),
+    );
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            accepted_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let seen = std::sync::Arc::clone(&seen_task);
+            tokio::spawn(async move {
+                let mut buffered = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 1024];
+                    let Ok(count) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if count == 0 {
+                        return;
+                    }
+                    buffered.extend_from_slice(&chunk[..count]);
+                    while let Some(end) = buffered.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head: Vec<u8> = buffered.drain(..end + 4).collect();
+                        seen.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&head).into_owned());
+                        stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Origin: 1\r\n\r\nok",
+                            )
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+        }
+    });
+    (addr, seen, accepted)
+}
+
+/// Read one `Content-Length`-framed response off a kept-alive connection.
+async fn read_one_response(client: &mut TcpStream) -> String {
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut chunk = [0u8; 1024];
+            let count = client.read(&mut chunk).await.unwrap();
+            assert_ne!(count, 0, "proxy closed the client connection early");
+            response.extend_from_slice(&chunk[..count]);
+            if let Some(end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+                if response.len() >= end + 4 + 2 {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("proxy did not answer the request");
+    String::from_utf8(response).unwrap()
+}
+
+/// LS-08: `Proxy-Connection: keep-alive` keeps the client connection open
+/// and serves the next request on it, as mihomo's `HandleConn` loop does.
+#[tokio::test]
+async fn proxy_connection_keep_alive_serves_a_second_request() {
+    let (origin_addr, seen, accepted) = spawn_keepalive_origin().await;
+    let (server_stream, mut client) = loopback_pair().await;
+    let handler = spawn_proxy_handler(server_stream).await;
+
+    let request = format!(
+        "GET http://{origin_addr}/x HTTP/1.1\r\nHost: {origin_addr}\r\n\
+         Proxy-Connection: keep-alive\r\n\r\n"
+    );
+    for _ in 0..2 {
+        client.write_all(request.as_bytes()).await.unwrap();
+        let response = read_one_response(&mut client).await;
+        assert_eq!(
+            response,
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Origin: 1\r\n\
+             Connection: keep-alive\r\nProxy-Connection: keep-alive\r\nKeep-Alive: timeout=4\r\n\r\nok"
+        );
+    }
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    for head in &seen {
+        assert_eq!(
+            head,
+            &format!(
+                "GET /x HTTP/1.1\r\nHost: {origin_addr}\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+            )
+        );
+    }
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Closing the client ends the handler.
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(2), handler)
+        .await
+        .expect("handler did not end after the client closed")
+        .unwrap();
+}
+
+/// LS-08: both requests of a pipelined pair are answered, in order, and a
+/// client-supplied `User-Agent` is forwarded untouched.
+#[tokio::test]
+async fn pipelined_keep_alive_requests_are_both_answered() {
+    let (origin_addr, seen, _) = spawn_keepalive_origin().await;
+    let (server_stream, mut client) = loopback_pair().await;
+    let _handler = spawn_proxy_handler(server_stream).await;
+
+    let pair = format!(
+        "GET http://{origin_addr}/one HTTP/1.1\r\nHost: {origin_addr}\r\nUser-Agent: t\r\n\
+         Proxy-Connection: keep-alive\r\n\r\n\
+         GET http://{origin_addr}/two HTTP/1.1\r\nHost: {origin_addr}\r\n\
+         Proxy-Connection: keep-alive\r\n\r\n"
+    );
+    client.write_all(pair.as_bytes()).await.unwrap();
+    assert!(read_one_response(&mut client)
+        .await
+        .starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(read_one_response(&mut client)
+        .await
+        .starts_with("HTTP/1.1 200 OK\r\n"));
+
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen[0].starts_with("GET /one HTTP/1.1\r\n"));
+    assert!(seen[0].contains("\r\nUser-Agent: t\r\n"));
+    assert!(!seen[0].contains("Go-http-client"));
+    assert!(seen[1].starts_with("GET /two HTTP/1.1\r\n"));
+}
+
+/// Without `Proxy-Connection: keep-alive` mihomo closes after the response
+/// (`resp.Close = true`), even when the origin would keep the socket open.
+#[tokio::test]
+async fn without_proxy_connection_the_client_connection_closes() {
+    let (origin_addr, _, _) = spawn_keepalive_origin().await;
+    let (server_stream, mut client) = loopback_pair().await;
+    let handler = spawn_proxy_handler(server_stream).await;
+
+    client
+        .write_all(
+            format!("GET http://{origin_addr}/x HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let response = read_response_and_wait_for_close(&mut client).await;
+    assert_eq!(
+        response,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Origin: 1\r\nConnection: close\r\n\r\nok"
+    );
+    handler.await.unwrap();
 }

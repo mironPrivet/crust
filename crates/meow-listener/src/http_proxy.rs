@@ -32,19 +32,30 @@ pub async fn handle_http(
     in_port: u16,
     route_override: Option<&InboundRouteOverride>,
 ) {
-    if let Err(e) = handle_http_inner(
-        tunnel,
-        &mut stream,
-        src_addr,
-        sniffer,
-        auth,
-        in_name,
-        in_port,
-        route_override,
-    )
-    .await
-    {
-        debug!("HTTP proxy error from {}: {}", src_addr, e);
+    // Bytes the previous exchange read past its request boundary: the start
+    // of the next request on a kept-alive client connection.
+    let mut carry: Vec<u8> = Vec::new();
+    loop {
+        match handle_http_inner(
+            tunnel,
+            &mut stream,
+            src_addr,
+            sniffer,
+            auth,
+            in_name,
+            in_port,
+            route_override,
+            &mut carry,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                debug!("HTTP proxy error from {}: {}", src_addr, e);
+                break;
+            }
+        }
     }
 }
 
@@ -62,7 +73,8 @@ async fn handle_http_inner(
     in_name: &str,
     in_port: u16,
     route_override: Option<&InboundRouteOverride>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    carry: &mut Vec<u8>,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     // Read the HTTP request line and headers in chunks until we find
     // \r\n\r\n. Reading one byte at a time costs ~100 syscalls per CONNECT;
     // chunked reads cap the syscall count at ceil(headers / 1024).
@@ -72,22 +84,31 @@ async fn handle_http_inner(
     // them after sending the rewritten request line.
     const CHUNK: usize = 1024;
     const MAX_HEADERS: usize = 8192;
-    let mut request_buf = Vec::with_capacity(4096);
+    // A kept-alive exchange hands over the bytes it read past its request
+    // boundary; they are scanned for the next request head before any read.
+    let mut request_buf = std::mem::take(carry);
+    request_buf.reserve(4096usize.saturating_sub(request_buf.len()));
+    let mut scan_carried = !request_buf.is_empty();
     let mut chunk = [0u8; CHUNK];
     let mut validated = 0usize;
     let read_headers = async {
         loop {
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "connection closed before headers complete",
-                ));
-            }
-            // Overlap the previous tail by 3 bytes so a marker straddling two
-            // reads (e.g. "\r\n\r" then "\n…") is still detected.
-            let search_start = request_buf.len().saturating_sub(3);
-            request_buf.extend_from_slice(&chunk[..n]);
+            let search_start = if std::mem::take(&mut scan_carried) {
+                0
+            } else {
+                let n = stream.read(&mut chunk).await?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed before headers complete",
+                    ));
+                }
+                // Overlap the previous tail by 3 bytes so a marker straddling two
+                // reads (e.g. "\r\n\r" then "\n…") is still detected.
+                let search_start = request_buf.len().saturating_sub(3);
+                request_buf.extend_from_slice(&chunk[..n]);
+                search_start
+            };
             let header_end = find_crlf_crlf(&request_buf[search_start..])
                 .map(|relative| search_start + relative + 4);
             let bytes_to_validate = header_end.unwrap_or(request_buf.len());
@@ -179,6 +200,8 @@ async fn handle_http_inner(
 
     let method = request.method;
     let target = request.target;
+    // Whether the client connection stays open for another request.
+    let mut keep_connection = false;
 
     if method.eq_ignore_ascii_case("CONNECT") {
         // HTTPS CONNECT
@@ -352,10 +375,10 @@ async fn handle_http_inner(
         let Some(_guard) =
             admission.track_named(&metadata, rule_name, rule_payload, proxy.as_ref())
         else {
-            return Ok(());
+            return Ok(false);
         };
 
-        _guard
+        keep_connection = _guard
             .run_until_closed(async {
                 let dial = with_dial_timeout(proxy.name(), proxy.dial_tcp(&metadata)).await;
                 drop(route.take());
@@ -367,9 +390,11 @@ async fn handle_http_inner(
                         let path = extract_path_from_url(url);
                         let rewritten = rewrite_plain_request(&request, path);
 
-                        // Force a one-request upstream exchange. The bounded client
+                        // One request per upstream exchange. The bounded client
                         // wrapper forwards exactly this request body, holds any
-                        // pipelined request back, and marks the final response close.
+                        // pipelined request back, and frames the response so its
+                        // end is known without the origin closing (mihomo's
+                        // Transport sends no `Connection: close` either).
                         remote.write_all(&rewritten).await?;
                         let up = Arc::clone(_guard.counters());
                         // The request head is upload too: written here, not
@@ -389,21 +414,27 @@ async fn handle_http_inner(
                         // async frame. CONNECT is the dominant path and must not pay
                         // for storage used only by plain HTTP exchanges.
                         let pass_upstream_shutdown = AtomicBool::new(false);
+                        let response_complete = AtomicBool::new(false);
                         let mut client = Box::new(SingleRequestClient::new(
                             stream,
                             &leftover,
                             request.body_kind,
                             request.upgrade_requested,
+                            // mihomo `keepAlive`: only `Proxy-Connection: keep-alive`.
+                            proxy_connection_keep_alive(&request.headers),
+                            method.eq_ignore_ascii_case("HEAD"),
                             &pass_upstream_shutdown,
+                            &response_complete,
                         ));
                         // Client EOF should finish the upload direction and arm the
                         // relay linger, but it must not half-close an encrypted proxy
                         // transport before the origin has produced its response. A
                         // validated 101 switches this gate to ordinary tunnel
                         // half-close semantics.
-                        let mut remote = ShutdownGate::new(remote, &pass_upstream_shutdown);
+                        let mut remote =
+                            ShutdownGate::new(remote, &pass_upstream_shutdown, &response_complete);
 
-                        match copy_bidirectional_buf_tracked_idle(
+                        let outcome = copy_bidirectional_buf_tracked_idle(
                             &mut *client,
                             &mut remote,
                             &mut relay_buf_up,
@@ -420,10 +451,21 @@ async fn handle_http_inner(
                             },
                             inner.tcp_idle_timeout(),
                         )
-                        .await
-                        {
+                        .await;
+                        // mihomo keeps the client connection only for a complete
+                        // exchange the client asked to keep (`Proxy-Connection:
+                        // keep-alive`) with a positive Content-Length response.
+                        let keep = outcome.is_ok() && client.can_keep_alive();
+                        if keep {
+                            *carry = client.take_carry();
+                        }
+                        let sent_response_bytes = client.sent_response_bytes;
+                        drop(client);
+                        match outcome {
                             Ok((up, down)) => {
-                                debug!("HTTP single-request relay closed: up={up} down={down}");
+                                debug!(
+                                    "HTTP single-request relay closed: up={up} down={down} keep-alive={keep}"
+                                );
                             }
                             Err(e) => {
                                 debug!("HTTP single-request relay error: {}", e);
@@ -433,27 +475,26 @@ async fn handle_http_inner(
                                 // an explicit 502 rather than a silent connection
                                 // close; once response bytes have flowed, appending
                                 // an error would corrupt the stream instead.
-                                let sent_response_bytes = client.sent_response_bytes;
-                                drop(client);
                                 if !sent_response_bytes {
                                     let _ = write_bad_gateway(stream).await;
                                 }
                             }
                         }
+                        return Ok::<bool, Box<dyn std::error::Error + Send + Sync>>(keep);
                     }
                     Err(e) => {
                         warn!("{}:{} HTTP dial error: {}", host, port, e);
                         write_bad_gateway(stream).await?;
                     }
                 }
-                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+                Ok::<bool, Box<dyn std::error::Error + Send + Sync>>(false)
             })
             .await
-            .unwrap_or(Ok(()))?;
+            .unwrap_or(Ok(false))?;
         // _guard drops here, removing the entry from Statistics.
     }
 
-    Ok(())
+    Ok(keep_connection)
 }
 
 /// Locate `b"\r\n\r\n"` in `buf` and return the index of the first `\r`.
@@ -772,8 +813,13 @@ fn skip_ows(value: &[u8], cursor: &mut usize) {
 
 const CONNECTION_CLOSE_HEADER: &[u8] = b"Connection: close\r\n";
 const CONNECTION_UPGRADE_HEADER: &[u8] = b"Connection: upgrade\r\n";
+const GO_USER_AGENT_HEADER: &[u8] = b"User-Agent: Go-http-client/1.1\r\n";
+/// mihomo `listener/http/proxy.go`: the three fields set on a response that
+/// leaves the client connection open.
+const CONNECTION_KEEP_ALIVE_HEADERS: &[u8] =
+    b"Connection: keep-alive\r\nProxy-Connection: keep-alive\r\nKeep-Alive: timeout=4\r\n";
 const MAX_RESPONSE_HEADERS: usize = 8192;
-const RESPONSE_BUFFER_SIZE: usize = MAX_RESPONSE_HEADERS + CONNECTION_UPGRADE_HEADER.len();
+const RESPONSE_BUFFER_SIZE: usize = MAX_RESPONSE_HEADERS + CONNECTION_KEEP_ALIVE_HEADERS.len();
 const MAX_CHUNK_LINE: usize = 8192;
 const MAX_TRAILERS: usize = 8192;
 const CLIENT_DISCARD_BUFFER_SIZE: usize = 1024;
@@ -790,16 +836,26 @@ const MAX_HELD_UPGRADE_BYTES: usize = 64 * 1024;
 /// when the response finishes or the linger expires. A successful upgrade (or
 /// a declined upgrade whose final response head has arrived) opens the gate so
 /// the connection resumes ordinary tunnel half-close behavior.
+///
+/// Once the response is complete by its own framing (`response_complete`),
+/// reads report EOF: an origin that keeps its connection alive never closes,
+/// so the relay's response direction would otherwise wait on it forever.
 struct ShutdownGate<'gate, T> {
     inner: T,
     pass_shutdown: &'gate AtomicBool,
+    response_complete: &'gate AtomicBool,
 }
 
 impl<'gate, T> ShutdownGate<'gate, T> {
-    fn new(inner: T, pass_shutdown: &'gate AtomicBool) -> Self {
+    fn new(
+        inner: T,
+        pass_shutdown: &'gate AtomicBool,
+        response_complete: &'gate AtomicBool,
+    ) -> Self {
         Self {
             inner,
             pass_shutdown,
+            response_complete,
         }
     }
 }
@@ -810,7 +866,11 @@ impl<T: AsyncRead + Unpin> AsyncRead for ShutdownGate<'_, T> {
         cx: &mut Context<'_>,
         destination: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, destination)
+        let this = self.get_mut();
+        if this.response_complete.load(Ordering::Acquire) {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, destination)
     }
 }
 
@@ -861,15 +921,36 @@ struct SingleRequestClient<'stream, 'buffered, 'gate> {
     upgrade_requested: bool,
     upgrade_declined: bool,
     pass_upstream_shutdown: &'gate AtomicBool,
+    /// Client sent `Proxy-Connection: keep-alive` (mihomo `keepAlive`).
+    keep_requested: bool,
+    head_request: bool,
+    /// Framing of the final response, known once its head is parsed.
+    response_body: ResponseBody,
+    /// The head advertised keep-alive (`keepAlive && Content-Length > 0`).
+    keep_advertised: bool,
+    /// The response framing could not be followed (malformed chunking); the
+    /// remainder is relayed until the origin closes.
+    framing_lost: bool,
+    response_complete: &'gate AtomicBool,
+    /// Client bytes after this request's boundary: the next request when the
+    /// connection is kept alive, dropped otherwise.
+    carry_out: Vec<u8>,
 }
 
 impl<'stream, 'buffered, 'gate> SingleRequestClient<'stream, 'buffered, 'gate> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is an independent per-request value; bundling them only renames the list"
+    )]
     fn new(
         client: &'stream mut TcpStream,
         buffered: &'buffered [u8],
         body_kind: RequestBodyKind,
         upgrade_requested: bool,
+        keep_requested: bool,
+        head_request: bool,
         pass_upstream_shutdown: &'gate AtomicBool,
+        response_complete: &'gate AtomicBool,
     ) -> Self {
         Self {
             client,
@@ -890,7 +971,36 @@ impl<'stream, 'buffered, 'gate> SingleRequestClient<'stream, 'buffered, 'gate> {
             upgrade_requested,
             upgrade_declined: false,
             pass_upstream_shutdown,
+            keep_requested,
+            head_request,
+            response_body: ResponseBody::UntilClose,
+            keep_advertised: false,
+            framing_lost: false,
+            response_complete,
+            carry_out: Vec::new(),
         }
+    }
+
+    /// The exchange finished cleanly and the client asked to keep the
+    /// connection: the response was fully framed, the request fully read.
+    fn can_keep_alive(&self) -> bool {
+        self.keep_advertised
+            && !self.upgrade_requested
+            && !self.framing_lost
+            && self.body.is_done()
+            && self.response_complete.load(Ordering::Acquire)
+    }
+
+    fn take_carry(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.carry_out)
+    }
+
+    /// The response ended by its own framing: finish the request direction
+    /// and let the relay's response direction see EOF from the origin.
+    fn complete_response(&mut self, cx: &mut Context<'_>) {
+        self.response_done = true;
+        self.response_complete.store(true, Ordering::Release);
+        cx.waker().wake_by_ref();
     }
 
     fn poll_drain_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -927,6 +1037,9 @@ impl<'stream, 'buffered, 'gate> SingleRequestClient<'stream, 'buffered, 'gate> {
                     // side so the origin finishes and closes its response.
                     self.pass_upstream_shutdown.store(true, Ordering::Release);
                     cx.waker().wake_by_ref();
+                }
+                if self.response_body.is_done() {
+                    self.complete_response(cx);
                 }
                 ResponseWriteState::Streaming
             }
@@ -975,10 +1088,27 @@ impl<'stream, 'buffered, 'gate> SingleRequestClient<'stream, 'buffered, 'gate> {
             self.response_state = ResponseWriteState::UpgradePending;
         } else {
             self.upgrade_declined = self.upgrade_requested;
+            let framing = response_framing(
+                &self.response_buf[..self.response_len],
+                status,
+                self.head_request,
+            )?;
+            self.response_body = framing.body;
+            // mihomo: `resp.Close = true` unless `keepAlive`; with `keepAlive`
+            // a positive Content-Length forces it open, otherwise the
+            // origin's own close decision stands.
+            self.keep_advertised = self.keep_requested
+                && !self.upgrade_requested
+                && (framing.content_length.is_some_and(|length| length > 0)
+                    || !framing.origin_closes);
             self.response_len = rewrite_response_head_in_place(
                 &mut self.response_buf,
                 self.response_len,
-                ResponseConnection::Close,
+                if self.keep_advertised {
+                    ResponseConnection::KeepAlive
+                } else {
+                    ResponseConnection::Close
+                },
             )?;
             self.response_state = ResponseWriteState::FinalPending;
         }
@@ -1012,6 +1142,8 @@ impl<'stream, 'buffered, 'gate> SingleRequestClient<'stream, 'buffered, 'gate> {
             if let Err(error) = self.record_discarded_client_bytes(discarded) {
                 return Poll::Ready(Err(error));
             }
+            self.carry_out
+                .extend_from_slice(&self.buffered[self.buffered_pos..]);
             self.buffered_pos = self.buffered.len();
             cx.waker().wake_by_ref();
             return Poll::Pending;
@@ -1038,6 +1170,7 @@ impl<'stream, 'buffered, 'gate> SingleRequestClient<'stream, 'buffered, 'gate> {
                 if let Err(error) = self.record_discarded_client_bytes(count) {
                     return Poll::Ready(Err(error));
                 }
+                self.carry_out.extend_from_slice(&self.discard_buf[..count]);
                 // The socket returned data rather than registering our waker.
                 // Re-poll on a fresh task turn to keep draining without an
                 // unbounded loop in one `poll_read` call.
@@ -1181,6 +1314,8 @@ impl AsyncRead for SingleRequestClient<'_, '_, '_> {
                         Err(error) => return Poll::Ready(Err(error)),
                     };
                     let discarded = filled - consumed;
+                    this.carry_out
+                        .extend_from_slice(&socket_read.filled()[consumed..]);
                     // `take` does not propagate the child ReadBuf's initialized
                     // length back to its parent. Record it before advancing so
                     // this adapter remains correct even if called with an
@@ -1218,8 +1353,36 @@ impl AsyncWrite for SingleRequestClient<'_, '_, '_> {
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                     Poll::Pending => return Poll::Pending,
                 },
-                ResponseWriteState::Streaming | ResponseWriteState::Upgraded => {
+                ResponseWriteState::Upgraded => {
                     return Pin::new(&mut *this.client).poll_write(cx, source);
+                }
+                ResponseWriteState::Streaming => {
+                    if source.is_empty() {
+                        return Poll::Ready(Ok(0));
+                    }
+                    if this.response_body.is_done() {
+                        // Bytes past the response's own end are not part of
+                        // any response this client is waiting for.
+                        return Poll::Ready(Ok(source.len()));
+                    }
+                    let scan = this.response_body.scan(source);
+                    let take = if scan.malformed {
+                        this.framing_lost = true;
+                        this.response_body = ResponseBody::UntilClose;
+                        source.len()
+                    } else {
+                        scan.take
+                    };
+                    return match Pin::new(&mut *this.client).poll_write(cx, &source[..take]) {
+                        Poll::Ready(Ok(written)) => {
+                            this.response_body.advance(&source[..written]);
+                            if this.response_body.is_done() {
+                                this.complete_response(cx);
+                            }
+                            Poll::Ready(Ok(written))
+                        }
+                        other => other,
+                    };
                 }
                 ResponseWriteState::Head => {
                     if source.is_empty() {
@@ -1295,6 +1458,10 @@ impl AsyncWrite for SingleRequestClient<'_, '_, '_> {
             this.response_done = true;
             cx.waker().wake_by_ref();
         }
+        if this.can_keep_alive() {
+            // The client connection stays open for its next request.
+            return Pin::new(&mut *this.client).poll_flush(cx);
+        }
         Pin::new(&mut *this.client).poll_shutdown(cx)
     }
 }
@@ -1307,6 +1474,181 @@ enum ResponseWriteState {
     UpgradePending,
     Streaming,
     Upgraded,
+}
+
+/// How the final response's body ends (RFC 9112 section 6.3).
+#[derive(Clone)]
+enum ResponseBody {
+    Length(u64),
+    Chunked(ChunkState),
+    /// No framing: the body runs until the origin closes.
+    UntilClose,
+    Done,
+}
+
+struct ResponseScan {
+    /// Leading bytes of the scanned slice that belong to this response.
+    take: usize,
+    /// The chunked framing is malformed within the slice.
+    malformed: bool,
+}
+
+impl ResponseBody {
+    fn is_done(&self) -> bool {
+        matches!(self, Self::Done)
+    }
+
+    /// Dry-run `source` against the framing without committing any state, so
+    /// a partial client write can be re-driven with the unwritten remainder.
+    fn scan(&self, source: &[u8]) -> ResponseScan {
+        match self {
+            Self::Length(remaining) => ResponseScan {
+                take: u64::min(*remaining, source.len() as u64) as usize,
+                malformed: false,
+            },
+            Self::Chunked(state) => {
+                let mut probe = state.clone();
+                for (index, &byte) in source.iter().enumerate() {
+                    match probe.consume(byte) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            return ResponseScan {
+                                take: index + 1,
+                                malformed: false,
+                            }
+                        }
+                        Err(_) => {
+                            return ResponseScan {
+                                take: source.len(),
+                                malformed: true,
+                            }
+                        }
+                    }
+                }
+                ResponseScan {
+                    take: source.len(),
+                    malformed: false,
+                }
+            }
+            Self::UntilClose | Self::Done => ResponseScan {
+                take: if self.is_done() { 0 } else { source.len() },
+                malformed: false,
+            },
+        }
+    }
+
+    /// Commit `written` bytes (already validated by [`Self::scan`]).
+    fn advance(&mut self, written: &[u8]) {
+        match self {
+            Self::Length(remaining) => {
+                *remaining -= written.len() as u64;
+                if *remaining == 0 {
+                    *self = Self::Done;
+                }
+            }
+            Self::Chunked(state) => {
+                for &byte in written {
+                    match state.consume(byte) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            *self = Self::Done;
+                            return;
+                        }
+                        Err(_) => {
+                            *self = Self::UntilClose;
+                            return;
+                        }
+                    }
+                }
+            }
+            Self::UntilClose | Self::Done => {}
+        }
+    }
+}
+
+struct ResponseFraming {
+    body: ResponseBody,
+    /// Content-Length as Go's transport reports it (`None` for chunked /
+    /// unframed bodies).
+    content_length: Option<u64>,
+    /// Go `Response.Close`: the origin said `Connection: close`, spoke
+    /// HTTP/1.0 without `keep-alive`, or delimited the body by closing.
+    origin_closes: bool,
+}
+
+/// Body framing of a final response head, as Go's `ReadResponse` derives it.
+fn response_framing(head: &[u8], status: u16, head_request: bool) -> io::Result<ResponseFraming> {
+    let mut content_length: Option<u64> = None;
+    let mut chunked = false;
+    let mut has_transfer_encoding = false;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
+    let http_1_0 = head.starts_with(b"HTTP/1.0");
+    for_each_response_header(head, |name, value| {
+        if head[name.clone()].eq_ignore_ascii_case(b"connection") {
+            for option in head[value.clone()].split(|byte| *byte == b',') {
+                let option = trim_ows(option);
+                connection_close |= option.eq_ignore_ascii_case(b"close");
+                connection_keep_alive |= option.eq_ignore_ascii_case(b"keep-alive");
+            }
+        }
+        if head[name.clone()].eq_ignore_ascii_case(b"content-length") {
+            for part in head[value].split(|byte| *byte == b',') {
+                let part = trim_ows(part);
+                let parsed = (!part.is_empty())
+                    .then(|| {
+                        part.iter().try_fold(0u64, |length, byte| {
+                            byte.is_ascii_digit()
+                                .then(|| {
+                                    length.checked_mul(10)?.checked_add(u64::from(*byte - b'0'))
+                                })
+                                .flatten()
+                        })
+                    })
+                    .flatten()
+                    .ok_or_else(|| invalid_data("invalid upstream Content-Length"))?;
+                if content_length.is_some_and(|length| length != parsed) {
+                    return Err(invalid_data("conflicting upstream Content-Length values"));
+                }
+                content_length = Some(parsed);
+            }
+        } else if head[name].eq_ignore_ascii_case(b"transfer-encoding") {
+            has_transfer_encoding = true;
+            // Chunked must be the final coding to frame the body.
+            chunked = head[value]
+                .rsplit(|byte| *byte == b',')
+                .map(trim_ows)
+                .find(|coding| !coding.is_empty())
+                .is_some_and(|coding| coding.eq_ignore_ascii_case(b"chunked"));
+        }
+        Ok(())
+    })?;
+
+    let header_close = connection_close || (http_1_0 && !connection_keep_alive);
+    let (body, content_length) = if (100..200).contains(&status) || status == 204 || status == 304 {
+        (ResponseBody::Done, Some(0))
+    } else if head_request {
+        // A HEAD response carries the headers of the GET it stands for but
+        // no body; Go keeps the advertised length for the keep-alive check.
+        (ResponseBody::Done, content_length)
+    } else if has_transfer_encoding {
+        if chunked {
+            (ResponseBody::Chunked(ChunkState::size_line()), None)
+        } else {
+            (ResponseBody::UntilClose, None)
+        }
+    } else {
+        match content_length {
+            Some(0) => (ResponseBody::Done, Some(0)),
+            Some(length) => (ResponseBody::Length(length), Some(length)),
+            None => (ResponseBody::UntilClose, None),
+        }
+    };
+    Ok(ResponseFraming {
+        origin_closes: header_close || matches!(body, ResponseBody::UntilClose),
+        body,
+        content_length,
+    })
 }
 
 enum RequestBodyDecoder {
@@ -1374,6 +1716,7 @@ impl RequestBodyDecoder {
     }
 }
 
+#[derive(Clone)]
 enum ChunkState {
     SizeLine {
         size: u64,
@@ -1550,6 +1893,7 @@ fn parse_response_status(head: &[u8]) -> io::Result<u16> {
 enum ResponseConnection {
     Interim,
     Close,
+    KeepAlive,
     Upgrade,
 }
 
@@ -1677,6 +2021,7 @@ fn rewrite_response_head_in_place(
         // the final response head states them.
         ResponseConnection::Interim => b"",
         ResponseConnection::Close => CONNECTION_CLOSE_HEADER,
+        ResponseConnection::KeepAlive => CONNECTION_KEEP_ALIVE_HEADERS,
         ResponseConnection::Upgrade => CONNECTION_UPGRADE_HEADER,
     };
     let required = write + connection_header.len() + 2;
@@ -1862,7 +2207,8 @@ fn rewrite_plain_request(request: &RequestHead<'_>, path: &str) -> Vec<u8> {
             + 4
             + headers_len
             + 32
-            + CONNECTION_CLOSE_HEADER.len(),
+            + CONNECTION_UPGRADE_HEADER.len()
+            + GO_USER_AGENT_HEADER.len(),
     );
     rewritten.extend_from_slice(request.method.as_bytes());
     rewritten.push(b' ');
@@ -1894,13 +2240,30 @@ fn rewrite_plain_request(request: &RequestHead<'_>, path: &str) -> Vec<u8> {
         use std::io::Write as _;
         let _ = write!(rewritten, "Content-Length: {content_length}\r\n");
     }
-    rewritten.extend_from_slice(if request.upgrade_requested {
-        CONNECTION_UPGRADE_HEADER
-    } else {
-        CONNECTION_CLOSE_HEADER
-    });
+    // mihomo forwards through Go's http.Transport: no `Connection: close`
+    // (the upstream exchange is framed, not delimited by closing), and a
+    // request without a User-Agent gets Go's default one. An upgrade request
+    // keeps its hop-by-hop `Connection: upgrade` and is tunnelled opaquely.
+    if request.upgrade_requested {
+        rewritten.extend_from_slice(CONNECTION_UPGRADE_HEADER);
+    } else if !request
+        .headers
+        .iter()
+        .any(|header| header.name.eq_ignore_ascii_case(b"user-agent"))
+    {
+        rewritten.extend_from_slice(GO_USER_AGENT_HEADER);
+    }
     rewritten.extend_from_slice(b"\r\n");
     rewritten
+}
+
+/// mihomo `proxy.go`: `keepAlive` is the first `Proxy-Connection` value,
+/// trimmed and lower-cased, equal to `keep-alive` (`Connection` is ignored).
+fn proxy_connection_keep_alive(headers: &[HeaderField<'_>]) -> bool {
+    headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case(b"proxy-connection"))
+        .is_some_and(|header| trim_ows(header.value).eq_ignore_ascii_case(b"keep-alive"))
 }
 
 fn trim_ows(mut value: &[u8]) -> &[u8] {
@@ -2154,7 +2517,8 @@ mod tests {
         // flush; a gated shutdown must still drain a buffering transport or
         // tail request-body bytes are lost.
         let pass_shutdown = AtomicBool::new(false);
-        let mut gate = ShutdownGate::new(FlushProbe::default(), &pass_shutdown);
+        let complete = AtomicBool::new(false);
+        let mut gate = ShutdownGate::new(FlushProbe::default(), &pass_shutdown, &complete);
         let mut cx = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut gate).poll_shutdown(&mut cx).is_ready());
         assert!(
@@ -2216,7 +2580,7 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_preserves_obs_text_and_sets_close_semantics() {
+    fn rewrite_preserves_obs_text_and_forwards_without_connection_close() {
         let request = parse_request_head(
             b"GET http://example.com/path HTTP/1.1\r\nHost: example.com\r\nX-Word: caf\xe9\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic dTpw\r\n\r\n",
         )
@@ -2224,7 +2588,7 @@ mod tests {
         let rewritten = rewrite_plain_request(&request, "/path");
         assert_eq!(
             rewritten,
-            b"GET /path HTTP/1.1\r\nHost: example.com\r\nX-Word: caf\xe9\r\nConnection: close\r\n\r\n"
+            b"GET /path HTTP/1.1\r\nHost: example.com\r\nX-Word: caf\xe9\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
         );
     }
 
@@ -2236,7 +2600,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             rewrite_plain_request(&request, "/path"),
-            b"GET /path HTTP/1.1\r\nHost: example.com\r\nX-End-To-End: kept\r\nConnection: close\r\n\r\n"
+            b"GET /path HTTP/1.1\r\nHost: example.com\r\nX-End-To-End: kept\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
         );
     }
 
@@ -2297,7 +2661,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             rewrite_plain_request(&request, "/"),
-            b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
         );
 
         let response = b"HTTP/1.1 200 OK\r\nConnection: close,\r\nContent-Length: 2\r\n\r\n";
@@ -2397,7 +2761,7 @@ mod tests {
         assert_eq!(request.body_kind, RequestBodyKind::ContentLength(5));
         assert_eq!(
             rewrite_plain_request(&request, "/"),
-            b"POST / HTTP/1.1\r\nHost: example.com\r\nX-Tail: 1\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+            b"POST / HTTP/1.1\r\nHost: example.com\r\nX-Tail: 1\r\nContent-Length: 5\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
         );
     }
 
@@ -2409,7 +2773,7 @@ mod tests {
         assert_eq!(request.body_kind, RequestBodyKind::None);
         assert_eq!(
             rewrite_plain_request(&request, "/"),
-            b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
         );
     }
 
