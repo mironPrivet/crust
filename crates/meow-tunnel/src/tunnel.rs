@@ -496,6 +496,7 @@ impl TunnelInner {
                     }
                     metadata.host = host;
                     metadata.dst_ip = None;
+                    metadata.dns_mode = meow_common::DnsMode::FakeIp;
                 }
                 None => {
                     // In range with no live allocation — a stale pool row
