@@ -299,7 +299,7 @@ pub(crate) fn boring_roots() -> &'static [boring::x509::X509] {
 /// Native OS anchors are **not** added here — restls and outbound TLS stay
 /// Mozilla-only; [`TlsLayer::with_system_roots`] goes through
 /// [`build_root_store_with`].
-#[cfg_attr(not(feature = "restls"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn build_root_store(
     additional_roots: &[Vec<u8>],
 ) -> Result<boring::x509::store::X509StoreBuilder> {
@@ -2576,9 +2576,12 @@ mod tests {
 
 /// Process-wide trust stores for [`verify_server_chain`], one per distinct
 /// (extra roots, system roots) pair — built once, shared by every connection.
+#[cfg(feature = "reality")]
 type CachedStore = std::sync::Arc<boring::x509::store::X509Store>;
+#[cfg(feature = "reality")]
 static CHAIN_STORES: Mutex<Vec<((Vec<Vec<u8>>, bool), CachedStore)>> = Mutex::new(Vec::new());
 
+#[cfg(feature = "reality")]
 fn chain_store(additional_roots: &[Vec<u8>], system: bool) -> Result<CachedStore> {
     let mut stores = CHAIN_STORES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, s)) = stores
@@ -2595,6 +2598,7 @@ fn chain_store(additional_roots: &[Vec<u8>], system: bool) -> Result<CachedStore
 /// Verify the server's certificate chain for `name` the way the BoringSSL
 /// client path does: server-auth purpose, no partial wildcards, the
 /// distrust list over every chain certificate. Returns the leaf.
+#[cfg(feature = "reality")]
 pub(crate) fn verify_server_chain(
     leaf_der: &[u8],
     intermediates_der: &[&[u8]],

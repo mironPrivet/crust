@@ -70,14 +70,43 @@ impl Transport for HttpUpgradeLayer {
     async fn connect(&self, mut inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
         validate_request_config(&self.config)?;
 
-        let host = self.config.host_header.as_deref().unwrap_or("localhost");
+        let host = self
+            .config
+            .host_header
+            .as_deref()
+            .or_else(|| {
+                self.config
+                    .extra_headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                    .map(|(_, v)| v.as_str())
+            })
+            .unwrap_or("localhost");
 
         // ── Build the HTTP/1.1 upgrade request ───────────────────────────────
-        let mut request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
-            self.config.path, host
+        // upstream: transport/vmess/websocket.go — Host, Connection, and Upgrade
+        // are set once and never duplicated from extra_headers.
+        let extra_cap: usize = self
+            .config
+            .extra_headers
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 4)
+            .sum();
+        let mut request = String::with_capacity(
+            64 + self.config.path.len() + host.len() + extra_cap,
         );
+        request.push_str("GET ");
+        request.push_str(&self.config.path);
+        request.push_str(" HTTP/1.1\r\nHost: ");
+        request.push_str(host);
+        request.push_str("\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n");
         for (k, v) in &self.config.extra_headers {
+            if k.eq_ignore_ascii_case("host")
+                || k.eq_ignore_ascii_case("connection")
+                || k.eq_ignore_ascii_case("upgrade")
+            {
+                continue;
+            }
             request.push_str(k);
             request.push_str(": ");
             request.push_str(v);
@@ -346,5 +375,43 @@ mod tests {
         assert!(validate_request_config(&config).is_err());
         config.extra_headers.pop();
         assert!(validate_request_config(&config).is_ok());
+    }
+
+    #[tokio::test]
+    async fn extra_headers_do_not_duplicate_host_connection_or_upgrade() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut server) = tokio::io::duplex(1024);
+        let layer = HttpUpgradeLayer::new(HttpUpgradeConfig {
+            path: "/up".into(),
+            host_header: None,
+            extra_headers: vec![
+                ("Host".into(), "from-extra.example".into()),
+                ("Connection".into(), "keep-alive".into()),
+                ("Upgrade".into(), "other".into()),
+                ("X-Keep".into(), "yes".into()),
+            ],
+        });
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 512];
+            let n = server.read(&mut buf).await.expect("read req");
+            let req = String::from_utf8(buf[..n].to_vec()).expect("utf8");
+            server
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                )
+                .await
+                .expect("write resp");
+            req
+        });
+
+        let _stream = layer.connect(Box::new(client)).await.expect("connect");
+        let req = server_task.await.expect("server");
+        assert_eq!(req.matches("Host:").count(), 1);
+        assert!(req.contains("Host: from-extra.example\r\n"));
+        assert_eq!(req.matches("Connection:").count(), 1);
+        assert_eq!(req.matches("Upgrade:").count(), 1);
+        assert!(req.contains("X-Keep: yes\r\n"));
     }
 }

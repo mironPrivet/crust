@@ -93,13 +93,14 @@ impl GrpcLayer {
     }
 
     fn request(&self) -> Result<http::Request<()>> {
-        let path = format!("/{}/Tun", self.config.service_name);
+        let path = service_name_to_path(&self.config.service_name);
         // Invalid service names or authorities are configuration errors, not
         // transport-handshake failures.
         http::Request::builder()
             .method(http::Method::POST)
             .uri(format!("http://{}{}", self.config.authority, path))
             .header(http::header::CONTENT_TYPE, "application/grpc")
+            .header(http::header::USER_AGENT, "grpc-go/1.36.0")
             .header("te", "trailers")
             .body(())
             .map_err(|e| TransportError::Config(format!("grpc: invalid request config: {e}")))
@@ -205,6 +206,21 @@ impl GrpcLayer {
     }
 }
 
+/// Map `grpc-service-name` to the HTTP/2 `:path` pseudo-header, matching
+/// upstream `transport/gun/gun.go` (`ServiceNameToPath`):
+/// - empty -> `"/GunService/Tun"`
+/// - leading `'/'` -> custom path verbatim
+/// - otherwise -> `"/{service_name}/Tun"`
+fn service_name_to_path(service_name: &str) -> std::borrow::Cow<'_, str> {
+    if service_name.is_empty() {
+        std::borrow::Cow::Borrowed("/GunService/Tun")
+    } else if service_name.starts_with('/') {
+        std::borrow::Cow::Borrowed(service_name)
+    } else {
+        std::borrow::Cow::Owned(format!("/{service_name}/Tun"))
+    }
+}
+
 // ─── Gun framing (pure functions) ────────────────────────────────────────────
 
 /// Encode `payload` into a gun gRPC frame.
@@ -213,20 +229,16 @@ impl GrpcLayer {
 ///
 /// upstream: `transport/gun/gun.go` — `WriteBytes` / `sendData`
 pub fn encode_gun_frame(payload: &[u8]) -> Vec<u8> {
-    let varint = encode_varint(payload.len() as u64);
+    let (varint, varint_len) = encode_varint(payload.len() as u64);
     // inner = [0x0A] + varint(payload_len) + payload
-    let inner_len = 1 + varint.len() + payload.len();
+    let inner_len = 1 + varint_len + payload.len();
     let mut buf = Vec::with_capacity(5 + inner_len);
     // gRPC 5-byte frame header
     buf.push(0x00); // no compression
-    let n = inner_len as u32;
-    buf.push((n >> 24) as u8);
-    buf.push((n >> 16) as u8);
-    buf.push((n >> 8) as u8);
-    buf.push(n as u8);
+    buf.extend_from_slice(&(inner_len as u32).to_be_bytes());
     // inner protobuf message
     buf.push(0x0A); // field 1, wire type 2 (length-delimited bytes)
-    buf.extend_from_slice(&varint);
+    buf.extend_from_slice(&varint[..varint_len]);
     buf.extend_from_slice(payload);
     buf
 }
@@ -300,21 +312,23 @@ fn gun_frame_matches(encoded: &[u8], payload: &[u8]) -> bool {
     decode_gun_frame(encoded).is_ok_and(|p| p == payload)
 }
 
-/// Encode `n` as an unsigned LEB-128 (protobuf varint).
-fn encode_varint(mut n: u64) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(4);
+/// Encode `n` as an unsigned LEB-128 (protobuf varint) into a stack buffer.
+fn encode_varint(mut n: u64) -> ([u8; 10], usize) {
+    let mut buf = [0u8; 10];
+    let mut len = 0;
     loop {
         let mut byte = (n & 0x7F) as u8;
         n >>= 7;
         if n != 0 {
             byte |= 0x80; // more bytes follow
         }
-        buf.push(byte);
+        buf[len] = byte;
+        len += 1;
         if n == 0 {
             break;
         }
     }
-    buf
+    (buf, len)
 }
 
 /// Decode an unsigned LEB-128 varint from `src`.
@@ -577,6 +591,37 @@ impl AsyncWrite for GunStream {
             .send_data(frame, true)
             .map_err(crate::h2_common::h2_to_io)?;
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_name_to_path_matches_mihomo() {
+        assert_eq!(service_name_to_path(""), "/GunService/Tun");
+        assert_eq!(service_name_to_path("GunService"), "/GunService/Tun");
+        assert_eq!(service_name_to_path("my-svc"), "/my-svc/Tun");
+        assert_eq!(service_name_to_path("/custom/path"), "/custom/path");
+    }
+
+    #[test]
+    fn grpc_request_sets_mihomo_headers_and_custom_path() {
+        let layer = GrpcLayer::new(GrpcConfig {
+            service_name: "/custom/tun".into(),
+            authority: "example.com".into(),
+        });
+        let req = layer.request().expect("valid request");
+        assert_eq!(req.uri().path(), "/custom/tun");
+        assert_eq!(
+            req.headers().get(http::header::CONTENT_TYPE).unwrap(),
+            "application/grpc"
+        );
+        assert_eq!(
+            req.headers().get(http::header::USER_AGENT).unwrap(),
+            "grpc-go/1.36.0"
+        );
     }
 }
 
