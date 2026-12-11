@@ -6152,12 +6152,7 @@ sub-rules:
                     Box::new(FinalRule::new("DIRECT")),
                 ]
             };
-            tunnel.update_routing(
-                res.proxies,
-                rules(),
-                HashMap::new(),
-                res.dialer_registry,
-            );
+            tunnel.update_routing(res.proxies, rules(), HashMap::new(), res.dialer_registry);
             let mut md = Metadata {
                 host: "nr.test".into(),
                 dst_port: 443,
@@ -6169,7 +6164,11 @@ sub-rules:
                 .resolve_proxy_lazy(&mut md)
                 .await
                 .expect("route resolves");
-            assert_eq!(target.adapter.name(), "REJECT", "rule 1 must not see the IP");
+            assert_eq!(
+                target.adapter.name(),
+                "REJECT",
+                "rule 1 must not see the IP"
+            );
             // A literal IP (or a hosts-filled one) is visible to no-resolve rules.
             let mut ip_md = Metadata {
                 dst_ip: Some("10.1.1.1".parse().unwrap()),

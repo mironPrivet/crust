@@ -380,9 +380,10 @@ fn geoip_ranges(
     if crate::geoip::is_lan_country(payload) {
         return Ok(crate::geoip::lan_ranges());
     }
-    let index = ctx.geoip.as_ref().ok_or_else(|| {
-        format!("{rule} rule requires a GeoIP database, but none is configured")
-    })?;
+    let index = ctx
+        .geoip
+        .as_ref()
+        .ok_or_else(|| format!("{rule} rule requires a GeoIP database, but none is configured"))?;
     Ok(index.ranges_for(payload))
 }
 
@@ -879,7 +880,11 @@ mod tests {
     fn test_parse_geoip_lan_needs_no_database() {
         // RT-04: `lan` is a pseudo-country, valid for GEOIP and SRC-GEOIP
         // (and as the `src` flag) even with no GeoIP database.
-        for line in ["GEOIP,LAN,DIRECT", "GEOIP,lan,DIRECT,no-resolve", "SRC-GEOIP,lan,DIRECT"] {
+        for line in [
+            "GEOIP,LAN,DIRECT",
+            "GEOIP,lan,DIRECT,no-resolve",
+            "SRC-GEOIP,lan,DIRECT",
+        ] {
             let rule = parse_rule(line, &ctx()).unwrap_or_else(|e| panic!("{line}: {e}"));
             assert_eq!(rule.payload(), "lan", "{line}");
             let meta = Metadata {
