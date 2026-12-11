@@ -3582,6 +3582,7 @@ mod tests {
                 geoip_code: "CN".to_string(),
                 ipcidr: vec![],
                 domain: ff_domain,
+                domain_matchers: Vec::new(),
                 geoip_reader: None,
             }),
         )

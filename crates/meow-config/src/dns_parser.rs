@@ -566,13 +566,36 @@ pub async fn parse_dns(
     } else {
         let raw_filter = dns.fallback_filter.clone();
         let mmdb_path = mmdb_path.map(std::path::Path::to_path_buf);
-        Some(
-            crate::spawn_blocking_with_current_dispatcher(move || {
-                build_fallback_filter(raw_filter.as_ref(), mmdb_path.as_deref(), strict)
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("fallback-filter build task failed: {e}"))??,
-        )
+        let mut filter = crate::spawn_blocking_with_current_dispatcher({
+            let raw_filter = raw_filter.clone();
+            move || build_fallback_filter(raw_filter.as_ref(), mmdb_path.as_deref(), strict)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("fallback-filter build task failed: {e}"))??;
+        // `fallback-filter.geosite` (mihomo `RC.NewGEOSITE` matchers).
+        for category in raw_filter
+            .iter()
+            .flat_map(|f| f.geosite.iter().flatten())
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+        {
+            let Some(db) = geosite.as_ref() else {
+                if strict {
+                    anyhow::bail!(
+                        "fallback-filter.geosite: '{category}' requires a loaded geosite DB \
+                         (strict mode)"
+                    );
+                }
+                warn!("fallback-filter.geosite: '{category}' needs a loaded geosite DB; skipped");
+                continue;
+            };
+            let db = Arc::clone(db);
+            let category = category.to_owned();
+            filter
+                .domain_matchers
+                .push(Arc::new(move |host: &str| db.lookup(&category, host)));
+        }
+        Some(filter)
     };
 
     let fallback_hosts: Vec<String> = fallback_urls
@@ -655,6 +678,7 @@ pub async fn parse_dns(
             }
         }
     }
+    resolver.set_fallback_lazy_query(dns.fallback_lazy_query.unwrap_or(false));
     let response_rules = crate::dns_response_rules::build(
         dns.response_rules.as_deref().unwrap_or(&[]),
         geosite.as_ref(),
@@ -668,6 +692,7 @@ pub async fn parse_dns(
     }
 
     let resolver = Arc::new(resolver);
+    resolver.arm_retry();
     Ok(DnsConfig {
         resolver_slot: meow_dns::new_resolver_slot(Arc::clone(&resolver)),
         resolver,
@@ -1176,6 +1201,15 @@ pub(crate) fn dns_policy_expanded_keys(raw: &crate::raw::RawConfig) -> Vec<Strin
     let Some(dns) = raw.dns.as_ref() else {
         return out;
     };
+    if !dns.fallback.as_deref().unwrap_or(&[]).is_empty() {
+        out.extend(
+            dns.fallback_filter
+                .iter()
+                .flat_map(|f| f.geosite.iter().flatten())
+                .map(|c| format!("geosite:{}", c.trim()))
+                .filter(|k| k.len() > "geosite:".len()),
+        );
+    }
     if dns.enhanced_mode.as_deref() != Some("fake-ip") {
         return out;
     }
@@ -2106,6 +2140,7 @@ fn build_fallback_filter(
         geoip_code,
         ipcidr,
         domain,
+        domain_matchers: Vec::new(),
         geoip_reader,
     })
 }
@@ -4431,6 +4466,7 @@ mod tests {
     fn build_fallback_filter_ipcidr_gate() {
         use crate::raw::RawFallbackFilter;
         let raw = RawFallbackFilter {
+            geosite: None,
             geoip: Some(false),
             geoip_code: None,
             ipcidr: Some(vec!["240.0.0.0/4".to_string()]),
@@ -4450,6 +4486,7 @@ mod tests {
     fn build_fallback_filter_domain_gate() {
         use crate::raw::RawFallbackFilter;
         let raw = RawFallbackFilter {
+            geosite: None,
             geoip: Some(false),
             geoip_code: None,
             ipcidr: None,
@@ -4469,6 +4506,7 @@ mod tests {
     fn build_fallback_filter_domain_gate_star_single_label() {
         use crate::raw::RawFallbackFilter;
         let raw = RawFallbackFilter {
+            geosite: None,
             geoip: Some(false),
             geoip_code: None,
             ipcidr: None,
@@ -4494,6 +4532,7 @@ mod tests {
     fn build_fallback_filter_empty_label_domain_warns_lenient_errors_strict() {
         use crate::raw::RawFallbackFilter;
         let raw = RawFallbackFilter {
+            geosite: None,
             geoip: Some(false),
             geoip_code: None,
             ipcidr: None,
@@ -4527,6 +4566,7 @@ mod tests {
         use crate::raw::RawFallbackFilter;
         for dead in [".", "..", "+.", "*."] {
             let raw = RawFallbackFilter {
+                geosite: None,
                 geoip: Some(false),
                 geoip_code: None,
                 ipcidr: None,
@@ -4724,6 +4764,32 @@ mod tests {
         assert!(
             keys.contains(&"geosite:cn".to_string()) && keys.contains(&"rule-set:rs2".to_string())
         );
+    }
+
+    // `fallback-filter.geosite` gates like `domain` and is parsed from yaml.
+    #[tokio::test]
+    async fn fallback_filter_geosite_gates_and_lazy_query_parses() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  nameserver: [127.0.0.1:5301]\n  fallback: [127.0.0.1:5302]\n  fallback-lazy-query: true\n  fallback-filter:\n    geoip: false\n    geosite: [cn]\n",
+        )
+        .unwrap();
+        let mut db = meow_rules::geosite::GeositeDB::empty();
+        db.insert("cn", "baidu.com");
+        let cfg = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            Some(Arc::new(db)),
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let _ = cfg;
+        let keys = dns_policy_expanded_keys(&raw);
+        assert!(keys.contains(&"geosite:cn".to_string()));
+        assert_eq!(raw.dns.as_ref().unwrap().fallback_lazy_query, Some(true));
     }
 
     // --- nameserver-policy `#PROXY` fragments -----------------------------
@@ -4981,6 +5047,7 @@ mod tests {
     fn strict_rejects_bad_fallback_cidr_and_empty_hosts() {
         use crate::raw::{HostsValue, RawFallbackFilter};
         let raw = RawFallbackFilter {
+            geosite: None,
             geoip: Some(false),
             ipcidr: Some(vec!["not-a-cidr".to_string()]),
             ..Default::default()

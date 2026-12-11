@@ -264,3 +264,78 @@ async fn fake_ip_https_and_svcb_are_empty_answers() {
     // `withFakeIP` answers HTTPS/SVCB itself: the upstream is never asked.
     assert_eq!(seen.load(Ordering::SeqCst), 0);
 }
+
+/// DNS-10: mihomo sends a failed exchange (SERVFAIL / REFUSED) twice — the
+/// client's attempt and one background retry — and no more.
+#[tokio::test]
+async fn failed_exchange_is_retried_once_in_background() {
+    let (addr, seen) = upstream_addr(|m| m.metadata.response_code = ResponseCode::ServFail).await;
+    let resolver = Arc::new(Resolver::new(
+        vec![addr],
+        Vec::new(),
+        DnsMode::Normal,
+        meow_trie::DomainTrie::new(),
+        false,
+        true,
+    ));
+    resolver.arm_retry();
+    let wire = DnsServer::handle_query(&query("fail.t.", RecordType::A), &resolver)
+        .await
+        .unwrap();
+    assert_eq!(decode(&wire).metadata.response_code, ResponseCode::ServFail);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        2,
+        "one retry, not a retry loop"
+    );
+}
+
+/// DNS-10: `fallback:` is queried at the same time as the main servers —
+/// even when the main answer is accepted — unless `fallback-lazy-query`.
+#[tokio::test]
+async fn fallback_races_main_unless_lazy() {
+    use std::net::Ipv4Addr;
+    for lazy in [false, true] {
+        let (main, main_seen) = upstream_addr(|m| {
+            m.add_answer(Record::from_rdata(
+                "ok.t.".parse().unwrap(),
+                60,
+                RData::A(Ipv4Addr::new(1, 1, 1, 1).into()),
+            ));
+        })
+        .await;
+        let (fallback, fallback_seen) = upstream_addr(|m| {
+            m.add_answer(Record::from_rdata(
+                "ok.t.".parse().unwrap(),
+                60,
+                RData::A(Ipv4Addr::new(2, 2, 2, 2).into()),
+            ));
+        })
+        .await;
+        let mut resolver = Resolver::new(
+            vec![main],
+            vec![fallback],
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+        );
+        resolver.set_fallback_lazy_query(lazy);
+        let wire = DnsServer::handle_query(&query("ok.t.", RecordType::A), &resolver)
+            .await
+            .unwrap();
+        let answer = decode(&wire).answers;
+        assert!(
+            matches!(&answer[0].data, RData::A(a) if a.0 == Ipv4Addr::new(1, 1, 1, 1)),
+            "lazy={lazy}: the accepted main answer wins"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(main_seen.load(Ordering::SeqCst), 1, "lazy={lazy}");
+        assert_eq!(
+            fallback_seen.load(Ordering::SeqCst),
+            usize::from(!lazy),
+            "lazy={lazy}: fallback races main only when not lazy"
+        );
+    }
+}

@@ -276,13 +276,15 @@ pub struct FallbackFilter {
     pub ipcidr: Vec<IpNet>,
     /// Domain patterns — match means skip primary entirely, go straight to fallback.
     pub domain: DomainTrie<()>,
+    /// `fallback-filter.geosite` matchers; a hit gates like `domain`.
+    pub domain_matchers: Vec<crate::fakeip::HostMatcher>,
     pub geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
 }
 
 impl FallbackFilter {
     /// True if the domain pattern gate matches (primary should be skipped).
     pub fn domain_gated(&self, domain: &str) -> bool {
-        self.domain.search(domain).is_some()
+        self.domain.search(domain).is_some() || self.domain_matchers.iter().any(|m| m(domain))
     }
 
     /// True if the resolved IPs should be discarded and fallback used.
@@ -369,6 +371,12 @@ pub struct Resolver {
     /// TTL stamped on synthesised A/AAAA responses. Short by design so
     /// clients re-query rather than caching a fake IP after pool eviction.
     fakeip_ttl: Duration,
+    /// mihomo `fallback-lazy-query`: query `fallback:` only after the main
+    /// answer was rejected instead of racing it from the start.
+    fallback_lazy_query: bool,
+    /// Handle to the owning `Arc`, set once by [`Self::arm_retry`]; the
+    /// background retry of a failed exchange needs an owned resolver.
+    retry_self: std::sync::OnceLock<std::sync::Weak<Resolver>>,
     /// Whether IPv6 resolution is enabled. Driven by the top-level `ipv6`
     /// config flag and fixed at construction time.
     ipv6: bool,
@@ -906,6 +914,8 @@ impl Resolver {
             fakeip_v6: None,
             fakeip_skipper: None,
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
+            fallback_lazy_query: false,
+            retry_self: std::sync::OnceLock::new(),
             ipv6,
             direct: None,
         }
@@ -1201,6 +1211,8 @@ impl Resolver {
             fakeip_v6: None,
             fakeip_skipper: None,
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
+            fallback_lazy_query: false,
+            retry_self: std::sync::OnceLock::new(),
             ipv6,
             direct: None,
         })
@@ -1831,6 +1843,14 @@ impl Resolver {
         host: &str,
         record_type: RecordType,
     ) -> AddressLookupResult {
+        let result = self.lookup_real_once(host, record_type).await;
+        if matches!(result, AddressLookupResult::Failed) {
+            self.spawn_retry(host, QueryFamilies::from_record_type(record_type));
+        }
+        result
+    }
+
+    async fn lookup_real_once(&self, host: &str, record_type: RecordType) -> AddressLookupResult {
         let family = QueryFamilies::from_record_type(record_type);
         if family.is_empty() {
             return AddressLookupResult::Failed;
@@ -2109,6 +2129,20 @@ impl Resolver {
             }
         }
 
+        // mihomo `ipExchange` asks `fallback:` at the same time as the main
+        // servers (unless `fallback-lazy-query`) and only waits for it when
+        // the main answer is rejected. A policy match is terminal there, so
+        // it never races the fallback.
+        let mut racing_fallback = (matched.is_none()
+            && !self.fallback_lazy_query
+            && self.fallback.is_some())
+        .then(|| {
+            let clients = self.fallback.clone().unwrap_or_default();
+            let host = host.to_owned();
+            let ipv6 = self.ipv6;
+            tokio::spawn(async move { query_pool_set(&clients, &host, want, ipv6).await })
+        });
+
         // Symmetric first-wins negative bookkeeping (review issue F): the first
         // tier's definitive negative is kept and later tiers' negatives never
         // overwrite it, so the rcode the client sees depends on tier order
@@ -2161,7 +2195,8 @@ impl Resolver {
                             "fallback-filter rejects {}; asking the fallback servers",
                             IpList(&set.positive_ips())
                         );
-                        let (set, err) = self.query_fallback_set(host, want).await;
+                        let (set, err) =
+                            self.finish_fallback(&mut racing_fallback, host, want).await;
                         return (set, prefer_errno(err, upstream_err));
                     }
                     return (Some(set), upstream_err);
@@ -2173,7 +2208,7 @@ impl Resolver {
         }
 
         {
-            let (set, err) = self.query_fallback_set(host, want).await;
+            let (set, err) = self.finish_fallback(&mut racing_fallback, host, want).await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
                 if set.has_positive() {
@@ -2185,6 +2220,20 @@ impl Resolver {
             }
         }
         (negative, upstream_err)
+    }
+
+    /// The fallback tier's result: the already-racing query when one was
+    /// started, otherwise a fresh one.
+    async fn finish_fallback(
+        &self,
+        racing: &mut Option<tokio::task::JoinHandle<(Option<FamilySet>, Option<ClientError>)>>,
+        host: &str,
+        want: QueryFamilies,
+    ) -> (Option<FamilySet>, Option<ClientError>) {
+        match racing.take() {
+            Some(task) => task.await.unwrap_or((None, None)),
+            None => self.query_fallback_set(host, want).await,
+        }
     }
 
     async fn query_fallback_set(
@@ -2512,6 +2561,31 @@ impl Resolver {
     pub fn set_fakeip_skipper(&mut self, skipper: Skipper) {
         self.fakeip_skipper = Some(skipper);
     }
+    /// `fallback-lazy-query`: only ask `fallback:` once the main answer has
+    /// been rejected (mihomo `ipExchange`).
+    pub fn set_fallback_lazy_query(&mut self, lazy: bool) {
+        self.fallback_lazy_query = lazy;
+    }
+
+    /// Let this resolver retry a failed upstream exchange once in the
+    /// background, like mihomo's `exchangeWithoutCache` (a failed first
+    /// attempt re-runs the query via its singleflight group; the retry's
+    /// own failure is not retried again, so a dead upstream sees exactly
+    /// two queries). Call once, right after the resolver is shared.
+    pub fn arm_retry(self: &Arc<Self>) {
+        let _ = self.retry_self.set(Arc::downgrade(self));
+    }
+
+    fn spawn_retry(&self, host: &str, family: QueryFamilies) {
+        let Some(me) = self.retry_self.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let host = host.to_owned();
+        tokio::spawn(async move {
+            let _ = me.run_pipeline(&host, family).await;
+        });
+    }
+
     /// Override the synthesised-answer TTL (default `DEFAULT_FAKE_IP_TTL`).
     pub fn set_fakeip_ttl(&mut self, ttl: Duration) {
         self.fakeip_ttl = ttl;
@@ -4141,6 +4215,21 @@ mod tests {
         assert!(r_off.lookup_hosts_all("example.test").is_none());
     }
 
+    // `fallback-filter.geosite` matchers gate exactly like `domain`.
+    #[test]
+    fn fallback_filter_domain_matchers_gate() {
+        let ff = FallbackFilter {
+            geoip_enabled: false,
+            geoip_code: "CN".to_string(),
+            ipcidr: vec![],
+            domain: DomainTrie::new(),
+            domain_matchers: vec![Arc::new(|host: &str| host.ends_with(".cn.test"))],
+            geoip_reader: None,
+        };
+        assert!(ff.domain_gated("a.cn.test"));
+        assert!(!ff.domain_gated("a.com"));
+    }
+
     // fallback-filter domain gate skips primary and returns None when no fallback.
     // Upstream: dns/resolver.go::ipWithFallback. NOT primary-then-discard — skip entirely.
     #[tokio::test]
@@ -4152,6 +4241,7 @@ mod tests {
             geoip_code: "CN".to_string(),
             ipcidr: vec![],
             domain: domain_trie,
+            domain_matchers: Vec::new(),
             geoip_reader: None,
         };
         let hosts = DomainTrie::new();
@@ -4176,6 +4266,7 @@ mod tests {
             geoip_code: "CN".to_string(),
             ipcidr: vec![cidr],
             domain: DomainTrie::new(),
+            domain_matchers: Vec::new(),
             geoip_reader: None,
         };
         let bogon: IpAddr = "240.1.2.3".parse().unwrap();
@@ -4191,6 +4282,7 @@ mod tests {
             geoip_code: "LAN".into(),
             ipcidr: vec![],
             domain: DomainTrie::new(),
+            domain_matchers: Vec::new(),
             geoip_reader: None,
         };
         let lan_v4: IpAddr = "192.168.1.1".parse().unwrap();
@@ -4637,6 +4729,7 @@ mod tests {
                 geoip_code: String::new(),
                 ipcidr: vec![],
                 domain,
+                domain_matchers: Vec::new(),
                 geoip_reader: None,
             });
             resolver.pipeline_inner(host, QueryFamilies::IPV4).await;
@@ -4688,6 +4781,7 @@ mod tests {
                 // must discard it, exclusive must not.
                 ipcidr: vec!["10.0.0.0/8".parse().unwrap()],
                 domain: DomainTrie::new(),
+                domain_matchers: Vec::new(),
                 geoip_reader: None,
             });
             let (set, err) = resolver.pipeline_inner(host, QueryFamilies::IPV4).await;

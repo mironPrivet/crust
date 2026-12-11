@@ -1729,6 +1729,9 @@ pub struct RawDns {
     pub nameserver_policy_exclusive: Option<bool>,
     /// Controls when the `fallback:` nameservers replace the primary result.
     pub fallback_filter: Option<RawFallbackFilter>,
+    /// mihomo `fallback-lazy-query`: ask `fallback:` only after the main
+    /// answer was rejected, instead of racing it from the start.
+    pub fallback_lazy_query: Option<bool>,
     /// mihomo `prefer-h3`: every `https://` nameserver prefers HTTP/3 and
     /// falls back to HTTP/1.1 when the QUIC exchange fails. A per-entry
     /// `?h3=true` overrides it (HTTP/3 only), `?h3=false` turns it off, and
@@ -1814,6 +1817,9 @@ pub struct RawFallbackFilter {
     pub geoip_code: Option<String>,
     pub ipcidr: Option<Vec<String>>,
     pub domain: Option<Vec<String>>,
+    /// `geosite:` categories whose domains skip the primary servers
+    /// (mihomo `fallback-filter.geosite`, deprecated there).
+    pub geosite: Option<Vec<String>>,
     /// Unmodelled keys — warned on by `validation` (issue #974).
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,
