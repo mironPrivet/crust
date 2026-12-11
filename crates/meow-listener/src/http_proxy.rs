@@ -188,7 +188,6 @@ async fn handle_http_inner(
             Some((407, true, "proxy authentication required".into())),
             None,
         ),
-        BasicCredential::Missing => (None, None),
         BasicCredential::Malformed if enforce.is_some() => (
             Some((
                 403,
@@ -197,7 +196,7 @@ async fn handle_http_inner(
             )),
             None,
         ),
-        BasicCredential::Malformed => (None, None),
+        BasicCredential::Missing | BasicCredential::Malformed => (None, None),
         BasicCredential::Decoded(username, password) => {
             let ok = enforce.is_none_or(|auth| auth.credentials.verify(&username, &password));
             let denied = (!ok).then(|| {
