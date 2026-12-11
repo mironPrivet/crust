@@ -3,7 +3,7 @@
 //! upstream: `rules/common/inbound.go`
 //!
 //! Mapping:
-//!   HTTP   → ConnType::Http OR ConnType::Https
+//!   HTTP   → ConnType::Http only (`C.HTTP`; a CONNECT is `C.HTTPS`)
 //!   HTTPS  → ConnType::Https only
 //!   SOCKS5 → ConnType::Socks5
 //!   TPROXY → ConnType::TProxy
@@ -52,10 +52,9 @@ impl InTypeRule {
         // mihomo accepts a `/`-separated list (`SOCKS/HTTP`).
         for part in type_str.split('/') {
             match part.trim().to_uppercase().as_str() {
-                "HTTP" => {
-                    r.match_http = true;
-                    r.match_https = true;
-                }
+                // upstream `C.ParseType("HTTP")` is `C.HTTP` alone: a CONNECT
+                // tunnel is `C.HTTPS`, so `HTTP/HTTPS` is how both are named.
+                "HTTP" => r.match_http = true,
                 "HTTPS" => r.match_https = true,
                 // upstream `parseInTypes`: `SOCKS` expands to SOCKS4 + SOCKS5;
                 // `SOCKS4` / `SOCKS5` each match only their own type.
@@ -126,10 +125,13 @@ mod tests {
     }
 
     #[test]
-    fn in_type_http_matches_http_and_https() {
+    fn in_type_http_matches_only_plain_http() {
         let r = InTypeRule::new("HTTP", "DIRECT").unwrap();
         assert!(r.match_metadata(&meta_with_conn(ConnType::Http), &helper()));
-        assert!(r.match_metadata(&meta_with_conn(ConnType::Https), &helper()));
+        assert!(!r.match_metadata(&meta_with_conn(ConnType::Https), &helper()));
+        let both = InTypeRule::new("HTTP/HTTPS", "DIRECT").unwrap();
+        assert!(both.match_metadata(&meta_with_conn(ConnType::Http), &helper()));
+        assert!(both.match_metadata(&meta_with_conn(ConnType::Https), &helper()));
     }
 
     #[test]

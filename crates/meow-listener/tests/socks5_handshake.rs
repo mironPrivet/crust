@@ -116,8 +116,11 @@ async fn socks5_connect_proxies_bytes_to_echo_server() {
         .expect("handle_socks5 task panicked");
 }
 
+/// RT-07/LS-02: mihomo ignores the method list. A lone `0x02` offered to a
+/// listener without `users:` switches on an accept-everything authenticator:
+/// `05 02`, the sub-negotiation succeeds for any credentials.
 #[tokio::test]
-async fn socks5_rejects_no_auth_when_client_does_not_offer_it() {
+async fn socks5_lone_userpass_offer_on_open_listener_is_always_valid() {
     let (server_stream, mut client_stream) = loopback_pair().await;
     let tunnel = direct_tunnel();
     let server_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -137,15 +140,76 @@ async fn socks5_rejects_no_auth_when_client_does_not_offer_it() {
     });
 
     client_stream.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
-
     let mut reply = [0u8; 2];
     client_stream.read_exact(&mut reply).await.unwrap();
-    assert_eq!(reply, [0x05, 0xFF]);
+    assert_eq!(reply, [0x05, 0x02]);
+    client_stream
+        .write_all(&[0x01, 0x03, b'b', b'o', b'b', 0x01, b'x'])
+        .await
+        .unwrap();
+    client_stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [0x01, 0x00]);
+    drop(client_stream);
 
     tokio::time::timeout(Duration::from_secs(2), handle)
         .await
         .expect("handle_socks5 task did not finish in time")
         .expect("handle_socks5 task panicked");
+}
+
+/// RT-07/LS-02: the method list is not consulted otherwise: an open listener
+/// answers `05 00` to a gssapi-only offer, an authenticating one `05 02` to a
+/// no-auth-only offer (the client then stalls in the sub-negotiation).
+#[tokio::test]
+async fn socks5_method_list_is_ignored_like_mihomo() {
+    let (server_stream, mut client_stream) = loopback_pair().await;
+    let tunnel = direct_tunnel();
+    let server_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    tokio::spawn(async move {
+        meow_listener::socks5::handle_socks5(
+            &tunnel,
+            server_stream,
+            server_addr,
+            None,
+            None,
+            "test",
+            0,
+            None,
+            None,
+        )
+        .await;
+    });
+    client_stream.write_all(&[0x05, 0x01, 0x01]).await.unwrap();
+    let mut reply = [0u8; 2];
+    client_stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [0x05, 0x00]);
+
+    let (server_stream, mut client_stream) = loopback_pair().await;
+    let tunnel = direct_tunnel();
+    let auth = AuthConfig::new(
+        Arc::new(Credentials::new(HashMap::from([(
+            "alice".to_string(),
+            "pw".to_string(),
+        )]))),
+        Vec::new(),
+    );
+    tokio::spawn(async move {
+        meow_listener::socks5::handle_socks5(
+            &tunnel,
+            server_stream,
+            "127.0.0.2:1".parse().unwrap(),
+            None,
+            Some(&auth),
+            "test",
+            0,
+            None,
+            None,
+        )
+        .await;
+    });
+    client_stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    client_stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [0x05, 0x02]);
 }
 
 #[tokio::test]

@@ -2191,10 +2191,8 @@ fn compile_in_type(payload: &str) -> Option<InTypeMask> {
         anytls: false,
     };
     match payload.to_ascii_uppercase().as_str() {
-        "HTTP" => {
-            mask.http = true;
-            mask.https = true;
-        }
+        // `C.ParseType("HTTP")` is plain HTTP only (a CONNECT is HTTPS).
+        "HTTP" => mask.http = true,
         "HTTPS" => mask.https = true,
         "SOCKS" => {
             mask.socks4 = true;

@@ -140,7 +140,7 @@ process rules — not even `*` or `^$`.
 | `IN-TYPE` | `IN-TYPE,SOCKS5,Proxy` | Inbound type: `HTTP`/`HTTPS`/`SOCKS5`/`TPROXY`/`INNER`/`ANYTLS`/`VLESS` |
 | `IN-USER` | `IN-USER,alice,Proxy` | Authenticated inbound username |
 
-`IN-TYPE,HTTP` matches both plaintext HTTP and HTTPS; use `HTTPS` for TLS only. `DSCP`
+`IN-TYPE,HTTP` matches plain HTTP forward requests only; a CONNECT tunnel is `HTTPS` (write `HTTP/HTTPS` for both, as mihomo does). `DSCP`
 only ever matches on the TProxy listener.
 
 ## Rule sets & sub-rules

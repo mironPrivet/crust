@@ -9,7 +9,6 @@ use tracing::debug;
 const SOCKS5_VERSION: u8 = 0x05;
 const NO_AUTH: u8 = 0x00;
 const USER_PASS_AUTH: u8 = 0x02;
-const NO_ACCEPTABLE_METHODS: u8 = 0xFF;
 const CMD_CONNECT: u8 = 0x01;
 const CMD_UDP_ASSOCIATE: u8 = 0x03;
 const ATYP_IPV4: u8 = 0x01;
@@ -126,16 +125,17 @@ async fn handle_socks5_inner(
     read_exact_before(stream, &mut methods_buf[..nmethods], deadline).await?;
     let methods = &methods_buf[..nmethods];
 
-    let in_user: Option<String> = if let Some(auth) = auth
+    // mihomo `ServerHandshake` ignores the method list (RT-07/LS-02): with an
+    // authenticator it always selects USER/PASS (`05 02`), otherwise NO AUTH
+    // (`05 00`). The one list it reads: a lone `0x02` offered to an
+    // unauthenticated listener switches on an accept-everything
+    // authenticator (`auth.AlwaysValid`), so the client still gets the
+    // sub-negotiation and `IN-USER` is filled with the name it sent.
+    let configured = auth
         .filter(|a| !a.credentials.is_empty())
-        .filter(|a| !a.should_skip(&src_addr.ip()))
-    {
-        if !methods.contains(&USER_PASS_AUTH) {
-            stream
-                .write_all(&[SOCKS5_VERSION, NO_ACCEPTABLE_METHODS])
-                .await?;
-            return Err("client does not support username/password auth".into());
-        }
+        .filter(|a| !a.should_skip(&src_addr.ip()));
+    let always_valid = configured.is_none() && methods == [USER_PASS_AUTH];
+    let in_user: Option<String> = if configured.is_some() || always_valid {
         stream.write_all(&[SOCKS5_VERSION, USER_PASS_AUTH]).await?;
 
         // RFC 1929 sub-negotiation: [0x01, ulen, user..., plen, pass...]
@@ -164,19 +164,15 @@ async fn handle_socks5_inner(
             return Err("invalid SOCKS5 password encoding".into());
         };
 
-        if !auth.credentials.verify(username, password) {
-            stream.write_all(&[0x01, 0x01]).await?;
-            return Err(format!("SOCKS5 auth failed for user {username:?}").into());
+        if let Some(auth) = configured {
+            if !auth.credentials.verify(username, password) {
+                stream.write_all(&[0x01, 0x01]).await?;
+                return Err(format!("SOCKS5 auth failed for user {username:?}").into());
+            }
         }
         stream.write_all(&[0x01, 0x00]).await?;
         Some(username.to_string())
     } else {
-        if !methods.contains(&NO_AUTH) {
-            stream
-                .write_all(&[SOCKS5_VERSION, NO_ACCEPTABLE_METHODS])
-                .await?;
-            return Err("client does not support no-auth SOCKS5".into());
-        }
         stream.write_all(&[SOCKS5_VERSION, NO_AUTH]).await?;
         None
     };
