@@ -1684,6 +1684,78 @@ async fn put_configs_accepts_mihomo_body_forms() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
 }
 
+/// API-05/06: the delay endpoints validate `timeout`/`expected` as mihomo
+/// does (`ParseInt` int16 for a proxy, int32 for a group; `NewUnsignedRanges`
+/// for `expected`), and a status outside `expected` never fails the call.
+#[tokio::test]
+async fn delay_params_follow_mihomo_validation() {
+    let adapter = TestAdapter::new("T", DialBehavior::InstantStatus(500, "Oops")).into_proxy();
+    let group = fallback_group("G", vec![Arc::clone(&adapter)]);
+    let state = state_with_proxies(vec![("T", adapter), ("G", group)]);
+    let get = |path: String| {
+        let state = Arc::clone(&state);
+        async move {
+            let resp = delay_req(create_router(state), path).await;
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let u = url_q();
+    for (query, status, body) in [
+        // timeout: int16 for a proxy; <=0 expires at once.
+        ("timeout=32767&expected=200", StatusCode::OK, None),
+        (
+            "timeout=32768",
+            StatusCode::BAD_REQUEST,
+            Some("Body invalid"),
+        ),
+        ("timeout=-1", StatusCode::GATEWAY_TIMEOUT, Some("Timeout")),
+        ("timeout=%2B5", StatusCode::OK, None),
+        (
+            "timeout=%205",
+            StatusCode::BAD_REQUEST,
+            Some("Body invalid"),
+        ),
+        // expected: `abc` is invalid, a reversed range and 70000 parse.
+        (
+            "timeout=1000&expected=abc",
+            StatusCode::BAD_REQUEST,
+            Some("Body invalid"),
+        ),
+        ("timeout=1000&expected=300-200", StatusCode::OK, None),
+        ("timeout=1000&expected=70000", StatusCode::OK, None),
+        (
+            "timeout=1000&expected=200/204,300-399",
+            StatusCode::OK,
+            None,
+        ),
+        (
+            "timeout=1000&expected=1-2-3",
+            StatusCode::BAD_REQUEST,
+            Some("Body invalid"),
+        ),
+    ] {
+        let (got, text) = get(format!("/proxies/T/delay?url={u}&{query}")).await;
+        assert_eq!(got, status, "{query}: {text}");
+        if let Some(message) = body {
+            assert_eq!(text, format!(r#"{{"message":"{message}"}}"#), "{query}");
+        }
+    }
+    // A group's timeout is int32, so 32768 is fine there.
+    let (got, text) = get(format!("/group/G/delay?url={u}&timeout=32768")).await;
+    assert_eq!(got, StatusCode::OK, "{text}");
+    let (got, text) = get(format!("/group/G/delay?url={u}&timeout=0")).await;
+    assert_eq!(got, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(text, r#"{"message":"get delay: all proxies timeout"}"#);
+    let (got, text) = get(format!("/group/G/delay?url={u}&timeout=1000&expected=zz")).await;
+    assert_eq!(got, StatusCode::BAD_REQUEST, "{text}");
+    // Unknown route values keep the capitalised Go message.
+    let (got, text) = get(format!("/group/NOPE/delay?url={u}&timeout=1000")).await;
+    assert_eq!(got, StatusCode::NOT_FOUND);
+    assert_eq!(text, r#"{"message":"Resource not found"}"#);
+}
+
 /// API-01: a `type: direct` node keeps its configured name, so dashboards
 /// can list and select it (`PUT /proxies/{group} {"name":"my-direct"}`).
 #[tokio::test]
@@ -6420,10 +6492,11 @@ async fn b_series_delay_error_table() {
 
     let cases = vec![
         Case {
-            label: "b1 missing url is 400 Body invalid",
+            // mihomo does not validate `url`: the probe itself fails.
+            label: "b1 missing url is a failed probe, 503",
             path: "/proxies/T/delay?timeout=1000".to_string(),
-            expected_status: StatusCode::BAD_REQUEST,
-            expected_body: Some(br#"{"message":"Body invalid"}"#),
+            expected_status: StatusCode::SERVICE_UNAVAILABLE,
+            expected_body: Some(br#"{"message":"An error occurred in the delay test"}"#),
         },
         Case {
             label: "b2 missing timeout is 400 Body invalid",
@@ -6438,13 +6511,14 @@ async fn b_series_delay_error_table() {
             expected_body: Some(br#"{"message":"Body invalid"}"#),
         },
         Case {
-            label: "b4 timeout zero is 400",
+            // mihomo parses 0 fine; its context has already expired.
+            label: "b4 timeout zero is 504 Timeout",
             path: format!("/proxies/T/delay?url={}&timeout=0", url_q()),
-            expected_status: StatusCode::BAD_REQUEST,
-            expected_body: None,
+            expected_status: StatusCode::GATEWAY_TIMEOUT,
+            expected_body: Some(br#"{"message":"Timeout"}"#),
         },
         Case {
-            label: "b5 unknown proxy is 404 resource not found",
+            label: "b5 unknown proxy is 404 Resource not found",
             path: format!("/proxies/NOPE/delay?url={}&timeout=1000", url_q()),
             expected_status: StatusCode::NOT_FOUND,
             expected_body: Some(br#"{"message":"Resource not found"}"#),
@@ -6616,7 +6690,10 @@ async fn d4_group_delay_timeout_hits_504() {
     let resp = delay_req(app, format!("/group/G/delay?url={}&timeout=50", url_q())).await;
     assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&bytes[..], br#"{"message":"Timeout"}"#);
+    assert_eq!(
+        &bytes[..],
+        br#"{"message":"get delay: all proxies timeout"}"#
+    );
 }
 
 #[tokio::test]
@@ -6686,9 +6763,10 @@ async fn d6_group_delay_reports_provider_slot_members() {
 }
 
 /// A member whose probe fails is left out of the answer, which stays a 200
-/// as long as another member passed: a transport error and a status
-/// outside `expected` both count as failing. Their failures still land in
-/// their histories.
+/// as long as another member passed. A transport error fails a probe; an
+/// HTTP status never does, whatever `expected` says (mihomo's `URLTest`
+/// only marks the per-URL state), so the 500 member is reported too.
+/// Failures still land in their histories.
 #[tokio::test]
 async fn d7_group_delay_leaves_out_failed_members() {
     let ok = TestAdapter::new("ok", DialBehavior::InstantOk).into_proxy();
@@ -6716,15 +6794,18 @@ async fn d7_group_delay_leaves_out_failed_members() {
     let obj = body.as_object().unwrap();
     assert_eq!(
         obj.keys().collect::<Vec<_>>(),
-        ["ok"],
-        "only the member that passed is reported: {body}"
+        ["bad-status", "ok"],
+        "only the transport failure is left out: {body}"
     );
     assert!(obj["ok"].as_u64().unwrap() >= 1);
-    for (label, failed) in [("refused", &refused), ("bad-status", &bad_status)] {
-        let history = failed.delay_history();
-        assert_eq!(history.len(), 1, "{label}: failure recorded");
-        assert_eq!(history[0].delay, 0, "{label}: recorded as down");
-    }
+    let history = refused.delay_history();
+    assert_eq!(history.len(), 1, "refused: failure recorded");
+    assert_eq!(history[0].delay, 0, "refused: recorded as down");
+    // A status outside `expected` is a successful probe in mihomo's global
+    // history (only its per-URL state goes dead).
+    let history = bad_status.delay_history();
+    assert_eq!(history.len(), 1, "bad-status: probe recorded");
+    assert!(history[0].delay > 0, "bad-status: recorded with its delay");
 }
 
 /// The batch shares one deadline: a member still probing when it passes is
@@ -6775,7 +6856,7 @@ async fn d9_group_delay_is_504_when_no_member_passes() {
             label: "every member fails",
             members: vec![
                 ("refused", DialBehavior::ImmediateError),
-                ("bad-status", DialBehavior::InstantStatus(500, "Oops")),
+                ("refused-too", DialBehavior::ImmediateError),
             ],
             timeout_ms: 1000,
         },
@@ -6820,7 +6901,7 @@ async fn d9_group_delay_is_504_when_no_member_passes() {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(
             &bytes[..],
-            br#"{"message":"Timeout"}"#,
+            br#"{"message":"get delay: all proxies timeout"}"#,
             "{}: unexpected body",
             case.label
         );
@@ -7137,8 +7218,6 @@ async fn h_series_expected_status_table() {
         want_body: Option<&'static [u8]>,
     }
 
-    const ERR_BODY: &[u8] = br#"{"message":"An error occurred in the delay test"}"#;
-
     let cases = [
         Case {
             // h1: no `expected` query param; response is 204 -> success.
@@ -7150,13 +7229,14 @@ async fn h_series_expected_status_table() {
             want_body: None,
         },
         Case {
-            // h2: 500 -> default expected (2xx) misses -> transport error -> 503.
-            label: "h2_default_expected_rejects_non_2xx",
+            // h2: 500 with no `expected`: mihomo's default is "any status",
+            // and an HTTP status never fails the call anyway.
+            label: "h2_default_expected_accepts_any_status",
             canned_status: 500,
             canned_reason: "Server Error",
             expected_param: None,
-            want_http: StatusCode::SERVICE_UNAVAILABLE,
-            want_body: Some(ERR_BODY),
+            want_http: StatusCode::OK,
+            want_body: None,
         },
         Case {
             // h3: 301 is outside 2xx but within the explicit range the caller
@@ -7169,12 +7249,13 @@ async fn h_series_expected_status_table() {
             want_body: None,
         },
         Case {
-            // h4: 204 is inside 2xx but the caller restricted to 200 exactly.
-            label: "h4_expected_range_rejects_out_of_range",
+            // h4: 204 outside the caller's `200`: mihomo still answers 200
+            // with the delay (only the per-URL alive flag changes).
+            label: "h4_expected_range_does_not_fail_the_call",
             canned_status: 204,
             canned_reason: "No Content",
             expected_param: Some("200"),
-            want_http: StatusCode::SERVICE_UNAVAILABLE,
+            want_http: StatusCode::OK,
             want_body: None,
         },
     ];
@@ -7225,11 +7306,11 @@ async fn h_series_expected_status_table() {
 
 #[tokio::test]
 async fn h5_group_member_bad_status_is_left_out() {
-    // A group member whose HTTP response is 500 is missing from the map,
-    // next to a successful member: a per-member failure is neither a
-    // top-level error nor a `0` entry, as in mihomo.
+    // A group member whose dial fails is missing from the map, next to a
+    // successful member: a per-member failure is neither a top-level error
+    // nor a `0` entry, as in mihomo. (An HTTP 500 is not a failure there.)
     let good = TestAdapter::new("good", DialBehavior::InstantOk).into_proxy();
-    let bad = TestAdapter::new("bad", DialBehavior::InstantStatus(500, "Oops")).into_proxy();
+    let bad = TestAdapter::new("bad", DialBehavior::ImmediateError).into_proxy();
     let group = fallback_group("G", vec![Arc::clone(&good), Arc::clone(&bad)]);
     let state = state_with_proxies(vec![("good", good), ("bad", bad), ("G", group)]);
     let app = create_router(state);

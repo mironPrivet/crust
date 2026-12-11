@@ -4298,32 +4298,65 @@ pub(crate) fn msg_err(status: StatusCode, message: &str) -> Response {
     (status, Json(serde_json::json!({ "message": message }))).into_response()
 }
 
-/// Validate `url` and `timeout`. Returns `timeout` as `Duration` on success,
-/// or the `400 Body invalid` response on any validation failure — matching
-/// upstream's single "ErrBadRequest" shape for all parse errors.
-fn parse_delay_params(params: &DelayParams) -> Result<Duration, Box<Response>> {
-    // upstream: hub/route/proxies.go::getProxyDelay — url is not strictly
-    // validated upstream, but an empty host would panic our prober.
-    let url = params.url.as_deref().unwrap_or("").trim();
-    if url.is_empty() {
-        return Err(Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid")));
+/// Go's `strconv.ParseInt(s, 10, bits)`: optional sign, ASCII digits only
+/// (no whitespace, no underscores), within the signed `bits`-bit range.
+fn go_parse_int(raw: &str, bits: u32) -> Option<i64> {
+    let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    let value: i64 = raw.parse().ok()?;
+    let limit = 1i64 << (bits - 1);
+    (-limit..limit).contains(&value).then_some(value)
+}
 
-    // upstream parses `timeout` as int16 and treats parse failure as
-    // ErrBadRequest. We reject 0 as well (a zero-budget probe is never useful).
-    let timeout_str = params
+/// Whether `spec` is a valid mihomo `expected` status expression
+/// (`utils.NewUnsignedRanges[uint16]`): empty or `*`, or up to 28 terms of
+/// `N` / `N-M` split by `/` or `,`.
+fn go_expected_is_valid(spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() || spec == "*" {
+        return true;
+    }
+    let spec = spec.replace(',', "/");
+    let terms: Vec<&str> = spec.split('/').collect();
+    if terms.len() > 28 {
+        return false;
+    }
+    let number = |part: &str| {
+        let part = part.trim_matches(['[', ' ', ']']);
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u64>().is_ok()
+    };
+    terms.iter().filter(|t| !t.is_empty()).all(|term| {
+        let parts: Vec<&str> = term.trim().split('-').collect();
+        parts.len() <= 2 && parts.iter().all(|p| number(p))
+    })
+}
+
+/// The `timeout` and `expected` of a delay request, validated as mihomo's
+/// `getProxyDelay` / `getGroupDelay` do: `timeout` is a signed integer of
+/// `timeout_bits` bits (int16 for a proxy, int32 for a group) and `expected`
+/// a status expression; either failing is `400 Body invalid`. `url` is not
+/// validated here — a bad one fails the probe, as in mihomo. A zero or
+/// negative timeout parses fine and simply expires at once.
+fn parse_delay_params(params: &DelayParams, timeout_bits: u32) -> Result<i64, Box<Response>> {
+    let bad = || Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid"));
+    let timeout_ms = params
         .timeout
         .as_deref()
-        .ok_or_else(|| Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid")))?;
-    let timeout_ms: u16 = timeout_str
-        .trim()
-        .parse()
-        .map_err(|_| Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid")))?;
-    if timeout_ms == 0 {
-        return Err(Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid")));
+        .and_then(|t| go_parse_int(t, timeout_bits))
+        .ok_or_else(bad)?;
+    if !go_expected_is_valid(params.expected.as_deref().unwrap_or("")) {
+        return Err(bad());
     }
-    Ok(Duration::from_millis(timeout_ms as u64))
+    Ok(timeout_ms)
 }
+
+/// mihomo's `URLTest` returns a delay for any HTTP status: a status outside
+/// `expected` only clears the per-URL `alive` flag, never the call's
+/// result. The delay endpoints therefore probe with "any status" and use
+/// `expected` for request validation alone.
+const ANY_STATUS: Option<&str> = Some("*");
 
 /// Probe a single adapter and record the result into its health handle.
 /// On success records the measured delay; on any failure records `0` so
@@ -4342,24 +4375,39 @@ async fn get_proxy_delay(
     Path(name): Path<String>,
     Query(params): Query<DelayParams>,
 ) -> Response {
-    let timeout = match parse_delay_params(&params) {
-        Ok(t) => t,
-        Err(resp) => return *resp,
-    };
-    let url = params.url.as_deref().unwrap_or("").to_string();
-    let expected = params.expected.clone();
-
     let route = state.tunnel.route_snapshot();
     // upstream: hub/route/proxies.go::getProxyDelay — findProxyByName
-    // middleware; provider members also resolve here (see `find_proxy`).
+    // middleware runs before the query is read; provider members also
+    // resolve here (see `find_proxy`).
     let Some((proxy, _)) = find_proxy(&state, &route.proxies, &name) else {
         return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
-    // `route` stays alive across the probe — it owns this generation's
-    // dialer registry, and a mid-probe route swap would fail a chained
-    // member closed and report a live node dead (issue #533).
+    let timeout_ms = match parse_delay_params(&params, 16) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    delay_response(&proxy, &params, timeout_ms).await
+}
 
-    match probe_and_record(&proxy, &url, expected.as_deref(), timeout).await {
+/// Probe `proxy` for `GET /proxies/{name}/delay` and its provider twin and
+/// render mihomo's answer: `{"delay":N}`, 504 `Timeout`, or 503 `An error
+/// occurred in the delay test`.
+async fn delay_response(
+    proxy: &Arc<dyn meow_common::Proxy>,
+    params: &DelayParams,
+    timeout_ms: i64,
+) -> Response {
+    // mihomo's context is already expired for a non-positive timeout: the
+    // call answers 504 whatever the probe would have found.
+    let Ok(timeout_ms @ 1..) = u64::try_from(timeout_ms) else {
+        return msg_err(StatusCode::GATEWAY_TIMEOUT, "Timeout");
+    };
+    let url = params.url.as_deref().unwrap_or("");
+    // `route` stays alive across the probe via the caller's snapshot — it
+    // owns this generation's dialer registry, and a mid-probe route swap
+    // would fail a chained member closed and report a live node dead
+    // (issue #533).
+    match probe_and_record(proxy, url, ANY_STATUS, Duration::from_millis(timeout_ms)).await {
         Ok(delay) => Json(DelayResp { delay }).into_response(),
         // upstream: `render.Status(r, http.StatusGatewayTimeout)` → 504.
         Err(meow_proxy::health::UrlTestError::Timeout) => {
@@ -4372,6 +4420,9 @@ async fn get_proxy_delay(
         ),
     }
 }
+
+/// mihomo's `GroupBase.URLTest` error when no member produced a delay.
+const ALL_PROXIES_TIMEOUT: &str = "get delay: all proxies timeout";
 
 async fn get_group_delay(
     State(state): State<Arc<AppState>>,
@@ -4392,20 +4443,22 @@ async fn get_group_delay(
         return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
 
-    let timeout = match parse_delay_params(&params) {
-        Ok(t) => t,
-        Err(resp) => return *resp,
-    };
-
     // mihomo clears a URLTest/Fallback user pin before every group-wide
-    // health check. Moved after query validation so a malformed request
-    // does not silently clear user state.
+    // health check, before it reads the query.
     if let Some(selection) = group.selection().filter(|s| s.can_unfix()) {
         selection.force_set(None);
     }
 
+    let timeout_ms = match parse_delay_params(&params, 32) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
     let url = params.url.as_deref().unwrap_or("").to_string();
-    let expected = params.expected.clone();
+    // A non-positive timeout expires before any member answers.
+    let timeout = Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0));
+    if timeout.is_zero() {
+        return msg_err(StatusCode::GATEWAY_TIMEOUT, ALL_PROXIES_TIMEOUT);
+    }
 
     // The spawned tasks hold their own Arc clones, so the route snapshot
     // only needs to outlive the probe — it owns this generation's dialer
@@ -4424,7 +4477,7 @@ async fn get_group_delay(
     let mut probes = std::pin::pin!(meow_proxy::health::probe_stream_bounded(
         members,
         &url,
-        expected.as_deref(),
+        ANY_STATUS,
         timeout,
         meow_proxy::health::GROUP_DELAY_CONCURRENCY,
     ));
@@ -4435,7 +4488,7 @@ async fn get_group_delay(
         }
     }
     if result.is_empty() {
-        return msg_err(StatusCode::GATEWAY_TIMEOUT, "Timeout");
+        return msg_err(StatusCode::GATEWAY_TIMEOUT, ALL_PROXIES_TIMEOUT);
     }
     Json(result).into_response()
 }
@@ -4501,6 +4554,24 @@ impl From<meow_proxy::health::MemberDiagnosis> for ChainHealthMember {
     }
 }
 
+fn parse_chain_health_params(params: &DelayParams) -> Result<Duration, Box<Response>> {
+    let bad = || Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid"));
+    if params.url.as_deref().unwrap_or("").trim().is_empty() {
+        return Err(bad());
+    }
+    let timeout_ms: u16 = params
+        .timeout
+        .as_deref()
+        .ok_or_else(bad)?
+        .trim()
+        .parse()
+        .map_err(|_| bad())?;
+    if timeout_ms == 0 {
+        return Err(bad());
+    }
+    Ok(Duration::from_millis(u64::from(timeout_ms)))
+}
+
 /// Probe proxy `name` as a chained outbound through each member of
 /// `dialer`, a group or a single proxy, whether or not `name` sets a
 /// `dialer-proxy`. A meow extension: mihomo has no such route. Records
@@ -4513,7 +4584,9 @@ async fn get_chain_health(
 ) -> Response {
     use meow_proxy::health::{diagnose_chain, ChainDiagnosisError};
 
-    let timeout = match parse_delay_params(&params) {
+    // A meow extension keeps its own, stricter parameter contract: a url and
+    // a non-zero timeout are required.
+    let timeout = match parse_chain_health_params(&params) {
         Ok(t) => t,
         Err(resp) => return *resp,
     };
@@ -7314,10 +7387,6 @@ async fn provider_proxy_healthcheck(
     Path((provider_name, proxy_name)): Path<(String, String)>,
     Query(params): Query<DelayParams>,
 ) -> Response {
-    let timeout = match parse_delay_params(&params) {
-        Ok(timeout) => timeout,
-        Err(response) => return *response,
-    };
     let Some(provider) = state.proxy_providers.get(&provider_name) else {
         return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
@@ -7328,23 +7397,11 @@ async fn provider_proxy_healthcheck(
     else {
         return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
-    match probe_and_record(
-        &proxy,
-        params.url.as_deref().unwrap_or(""),
-        params.expected.as_deref(),
-        timeout,
-    )
-    .await
-    {
-        Ok(delay) => Json(DelayResp { delay }).into_response(),
-        Err(meow_proxy::health::UrlTestError::Timeout) => {
-            msg_err(StatusCode::GATEWAY_TIMEOUT, "Timeout")
-        }
-        Err(meow_proxy::health::UrlTestError::Transport(_)) => msg_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "An error occurred in the delay test",
-        ),
-    }
+    let timeout_ms = match parse_delay_params(&params, 16) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    delay_response(&proxy, &params, timeout_ms).await
 }
 
 // ── Rule Providers ────────────────────────────────────────────────────
