@@ -111,7 +111,7 @@ async fn pipelined_second_origin_is_not_sent_on_first_connection() {
     let response = read_response_and_wait_for_close(&mut client).await;
     assert_eq!(
         response,
-        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK"
     );
 
     let received = first_request.await.unwrap();
@@ -228,10 +228,12 @@ async fn final_response_replaces_hop_by_hop_headers_after_informational_response
 
     assert_eq!(
         response,
-        b"HTTP/1.1 100 Continue\r\n\r\n\
-          HTTP/1.1 200 OK\r\n\
+        // Go's client swallows the 1xx; the final head carries only the
+        // proxy's own hop fields (`Keep-Alive` is dropped by name here).
+        b"HTTP/1.1 200 OK\r\n\
+          Connection: close\r\n\
           Content-Length: 2\r\n\
-          Connection: close\r\n\r\nOK"
+          Keep-Alive: timeout=5\r\n\r\nOK"
     );
     origin_request.await.unwrap();
     handler.await.unwrap();
@@ -310,7 +312,7 @@ async fn final_response_stops_an_incomplete_request_upload() {
     let response = read_response_and_wait_for_close(&mut client).await;
     assert_eq!(
         response,
-        b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        b"HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     );
     origin_task.await.unwrap();
     tokio::time::timeout(Duration::from_secs(1), handler)
@@ -484,15 +486,21 @@ async fn expect_continue_forwards_the_body_after_the_interim_response() {
         )
         .await
         .unwrap();
-    let mut interim = vec![0u8; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
-    client.read_exact(&mut interim).await.unwrap();
-    assert_eq!(interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    // Go's client swallows the origin's 100 Continue, so the proxy's client
+    // gets no interim head: it sends the body after its own timeout.
+    let mut interim = [0u8; 1];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), client.read_exact(&mut interim))
+            .await
+            .is_err(),
+        "100 Continue reached the client"
+    );
     client.write_all(b"hello").await.unwrap();
 
     let response = read_response_and_wait_for_close(&mut client).await;
     assert_eq!(
         response,
-        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK"
     );
     origin_task.await.unwrap();
     handler.await.unwrap();
@@ -511,7 +519,9 @@ async fn http_1_0_request_and_split_response_head_are_supported() {
             assert_ne!(count, 0, "proxy closed before forwarding the request");
             request.extend_from_slice(&chunk[..count]);
         }
-        assert!(request.starts_with(b"GET /legacy HTTP/1.0\r\n"));
+        // Go's transport always speaks HTTP/1.1, and a 1.0 request is
+        // `Close` so it says so.
+        assert!(request.starts_with(b"GET /legacy HTTP/1.1\r\n"));
         stream.write_all(b"HTTP/1.0 200 OK\r").await.unwrap();
         tokio::task::yield_now().await;
         stream
@@ -533,7 +543,7 @@ async fn http_1_0_request_and_split_response_head_are_supported() {
     let response = read_response_and_wait_for_close(&mut client).await;
     assert_eq!(
         response,
-        b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK"
     );
     origin_task.await.unwrap();
     handler.await.unwrap();
@@ -560,8 +570,10 @@ async fn websocket_upgrade_switches_to_an_opaque_tunnel() {
             format!(
                 "GET /chat HTTP/1.1\r\n\
                  Host: {origin_addr}\r\n\
+                 User-Agent: Go-http-client/1.1\r\n\
+                 Connection: keep-alive, Upgrade, X-Hop\r\n\
                  Upgrade: websocket\r\n\
-                 Connection: upgrade\r\n\r\n"
+                 X-Hop: drop-me\r\n\r\n"
             )
             .as_bytes()
         );
@@ -620,9 +632,10 @@ async fn websocket_upgrade_switches_to_an_opaque_tunnel() {
     assert_eq!(
         response_head,
         b"HTTP/1.1 101 Switching Protocols\r\n\
+          Connection: Upgrade, X-Origin-Hop\r\n\
           Upgrade: websocket\r\n\
           X-End-To-End: kept\r\n\
-          Connection: upgrade\r\n\r\n"
+          X-Origin-Hop: drop-me\r\n\r\n"
     );
 
     let mut server_frame = [0u8; SERVER_FRAME.len()];
@@ -682,7 +695,7 @@ async fn declined_upgrade_closes_without_forwarding_protocol_bytes() {
     let response = read_response_and_wait_for_close(&mut client).await;
     assert_eq!(
         response,
-        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK"
     );
     origin_task.await.unwrap();
     handler.await.unwrap();
@@ -766,11 +779,8 @@ async fn interim_response_hop_by_hop_headers_are_stripped() {
     let response = read_response_and_wait_for_close(&mut client).await;
     assert_eq!(
         response,
-        b"HTTP/1.1 103 Early Hints\r\n\
-          Link: </style.css>; rel=preload\r\n\r\n\
-          HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
-            .as_slice(),
-        "interim hop-by-hop headers must not reach the client"
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK".as_slice(),
+        "Go's client swallows interim responses"
     );
     origin_task.await.unwrap();
     handler.await.unwrap();
@@ -940,8 +950,8 @@ async fn proxy_connection_keep_alive_serves_a_second_request() {
         let response = read_one_response(&mut client).await;
         assert_eq!(
             response,
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Origin: 1\r\n\
-             Connection: keep-alive\r\nProxy-Connection: keep-alive\r\nKeep-Alive: timeout=4\r\n\r\nok"
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\
+             Keep-Alive: timeout=4\r\nProxy-Connection: keep-alive\r\nX-Origin: 1\r\n\r\nok"
         );
     }
 
@@ -1012,7 +1022,7 @@ async fn without_proxy_connection_the_client_connection_closes() {
     let response = read_response_and_wait_for_close(&mut client).await;
     assert_eq!(
         response,
-        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Origin: 1\r\nConnection: close\r\n\r\nok"
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\nX-Origin: 1\r\n\r\nok"
     );
     handler.await.unwrap();
 }

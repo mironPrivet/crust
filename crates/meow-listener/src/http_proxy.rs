@@ -828,7 +828,6 @@ fn skip_ows(value: &[u8], cursor: &mut usize) {
 }
 
 const CONNECTION_CLOSE_HEADER: &[u8] = b"Connection: close\r\n";
-const CONNECTION_UPGRADE_HEADER: &[u8] = b"Connection: upgrade\r\n";
 const GO_USER_AGENT_HEADER: &[u8] = b"User-Agent: Go-http-client/1.1\r\n";
 /// mihomo `listener/http/proxy.go`: the three fields set on a response that
 /// leaves the client connection open.
@@ -1976,80 +1975,124 @@ fn collect_connection_options(head: &[u8]) -> io::Result<NominatedOptions> {
     Ok(nominated)
 }
 
+/// Go `textproto.CanonicalMIMEHeaderKey` for a token-only name: the first
+/// letter and every letter after a hyphen upper-case, the rest lower-case.
+fn go_canonical_key(name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len());
+    let mut upper = true;
+    for &byte in name {
+        out.push(if upper {
+            byte.to_ascii_uppercase()
+        } else {
+            byte.to_ascii_lowercase()
+        });
+        upper = byte == b'-';
+    }
+    out
+}
+
+/// Emit header fields the way Go's `Header.Write` does: keys sorted
+/// (canonical form), values of one key in arrival order, one line each.
+fn write_go_sorted_fields(out: &mut Vec<u8>, fields: &mut [(Vec<u8>, Vec<u8>)]) {
+    fields.sort_by(|a, b| a.0.cmp(&b.0));
+    for (key, value) in fields.iter() {
+        out.extend_from_slice(key);
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value);
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+/// Rewrite an upstream response head the way mihomo's `resp.Write(conn)`
+/// does after `removeHopByHopHeaders`: status line verbatim, then
+/// `Connection: close` (when the client connection closes), then
+/// `Content-Length` / `Transfer-Encoding: chunked`, then every other field
+/// sorted by canonical name, then `Content-Length: 0` for an empty body.
+/// Interim (1xx) heads are swallowed by Go's client and never reach the
+/// proxy's client; the function returns 0 bytes for them.
 fn rewrite_response_head_in_place(
     buf: &mut [u8],
     head_len: usize,
     connection: ResponseConnection,
 ) -> io::Result<usize> {
-    let nominated = collect_connection_options(&buf[..head_len])?;
-    let mut drop_lines = [0u8; MAX_RESPONSE_HEADERS.div_ceil(8)];
-
+    if connection == ResponseConnection::Interim {
+        return Ok(0);
+    }
+    let upgrade = connection == ResponseConnection::Upgrade;
+    let keep_alive = connection == ResponseConnection::KeepAlive;
     let head = &buf[..head_len];
+    let nominated = collect_connection_options(head)?;
+    let mut fields: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+
     let status_end = for_each_response_header(head, |name_range, value_range| {
-        let read = name_range.start;
         let name = &head[name_range];
         if name.is_empty() || !name.iter().copied().all(is_tchar) {
             return Err(invalid_data("invalid upstream response header name"));
         }
+        let value = &head[value_range];
         if name.eq_ignore_ascii_case(b"connection") {
-            validate_response_connection_options(&head[value_range])?;
+            validate_response_connection_options(value)?;
         }
-        let preserve_upgrade =
-            connection == ResponseConnection::Upgrade && name.eq_ignore_ascii_case(b"upgrade");
-        let is_nominated = nominated
-            .iter()
-            .any(|&(start, end)| head[start as usize..end as usize].eq_ignore_ascii_case(name));
-        let drop = name.eq_ignore_ascii_case(b"connection")
-            || name.eq_ignore_ascii_case(b"proxy-connection")
-            || name.eq_ignore_ascii_case(b"keep-alive")
-            || (name.eq_ignore_ascii_case(b"upgrade") && !preserve_upgrade)
-            || (connection == ResponseConnection::Upgrade
-                && (name.eq_ignore_ascii_case(b"content-length")
-                    || name.eq_ignore_ascii_case(b"transfer-encoding")))
-            || (is_nominated && !preserve_upgrade);
-        if drop {
-            drop_lines[read / 8] |= 1 << (read % 8);
+        let is = |candidate: &[u8]| name.eq_ignore_ascii_case(candidate);
+        let proxy_field =
+            is(b"proxy-connection") || is(b"proxy-authenticate") || is(b"proxy-authorization");
+        let framing_field = is(b"content-length") || is(b"transfer-encoding") || is(b"trailer");
+        let drop = if upgrade {
+            // `handleUpgrade` only runs `removeProxyHeaders` on the response.
+            proxy_field || framing_field
+        } else {
+            proxy_field
+                || framing_field
+                || is(b"connection")
+                || is(b"te")
+                || is(b"trailers")
+                || is(b"upgrade")
+                || (keep_alive && is(b"keep-alive"))
+                || nominated.iter().any(|&(start, end)| {
+                    head[start as usize..end as usize].eq_ignore_ascii_case(name)
+                })
+        };
+        if !drop {
+            fields.push((go_canonical_key(name), trim_ows(value).to_vec()));
         }
         Ok(())
     })?;
-    let mut read;
 
-    let mut write = status_end + 2;
-    read = status_end + 2;
-    while read + 2 <= head_len {
-        let relative_end = buf[read..head_len]
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .ok_or_else(|| invalid_data("malformed upstream response header"))?;
-        let line_end = read + relative_end;
-        if line_end == read {
-            break;
+    let mut out = Vec::with_capacity(head_len + 64);
+    out.extend_from_slice(&head[..status_end + 2]);
+    if upgrade {
+        write_go_sorted_fields(&mut out, &mut fields);
+    } else {
+        let status = parse_response_status(head)?;
+        let framing = response_framing(head, status, false)?;
+        if connection == ResponseConnection::Close {
+            out.extend_from_slice(CONNECTION_CLOSE_HEADER);
         }
-        if drop_lines[read / 8] & (1 << (read % 8)) == 0 {
-            buf.copy_within(read..line_end + 2, write);
-            write += line_end + 2 - read;
+        let chunked = matches!(framing.body, ResponseBody::Chunked(_));
+        if chunked {
+            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        } else if let Some(length) = framing.content_length.filter(|length| *length > 0) {
+            out.extend_from_slice(format!("Content-Length: {length}\r\n").as_bytes());
         }
-        read = line_end + 2;
+        if keep_alive {
+            fields.push((b"Connection".to_vec(), b"keep-alive".to_vec()));
+            fields.push((b"Proxy-Connection".to_vec(), b"keep-alive".to_vec()));
+            fields.push((b"Keep-Alive".to_vec(), b"timeout=4".to_vec()));
+        }
+        write_go_sorted_fields(&mut out, &mut fields);
+        let body_allowed = !(100..200).contains(&status) && status != 204 && status != 304;
+        if !chunked && framing.content_length == Some(0) && body_allowed {
+            out.extend_from_slice(b"Content-Length: 0\r\n");
+        }
     }
-
-    let connection_header: &[u8] = match connection {
-        // An interim response never carries connection semantics of its own;
-        // the final response head states them.
-        ResponseConnection::Interim => b"",
-        ResponseConnection::Close => CONNECTION_CLOSE_HEADER,
-        ResponseConnection::KeepAlive => CONNECTION_KEEP_ALIVE_HEADERS,
-        ResponseConnection::Upgrade => CONNECTION_UPGRADE_HEADER,
-    };
-    let required = write + connection_header.len() + 2;
-    if required > buf.len() {
+    out.extend_from_slice(b"\r\n");
+    if out.len() > buf.len() {
         return Err(invalid_data(
             "rewritten upstream response headers are too large",
         ));
     }
-    buf[write..write + connection_header.len()].copy_from_slice(connection_header);
-    write += connection_header.len();
-    buf[write..write + 2].copy_from_slice(b"\r\n");
-    Ok(write + 2)
+    buf[..out.len()].copy_from_slice(&out);
+    Ok(out.len())
 }
 
 fn validate_upgrade_response(head: &[u8]) -> io::Result<()> {
@@ -2208,100 +2251,110 @@ fn validate_upgrade_protocol_list(
 }
 
 fn rewrite_plain_request(request: &RequestHead<'_>, path: &str) -> Vec<u8> {
-    // Exact hint: request line + every forwarded field with its CRLF + the
-    // canonical Content-Length + the terminating CRLF. Over-counting the few
-    // dropped fields beats the reallocations an under-sized hint costs.
-    let headers_len: usize = request
-        .headers
-        .iter()
-        .map(|header| header.raw.len() + 2)
-        .sum();
+    // Go's `http.Transport` (and `Request.Write` on the upgrade path) writes
+    // `METHOD target HTTP/1.1`, `Host`, `User-Agent`, `Connection: close`
+    // (request had `Close` set), `Content-Length` / `Transfer-Encoding`, then
+    // every other field with a canonical key, sorted by key, duplicates in
+    // arrival order. `Header.Write` is what mihomo's forward path emits.
     let mut rewritten = Vec::with_capacity(
         request.method.len()
             + path.len()
-            + request.version.len()
-            + 4
-            + headers_len
-            + 32
-            + CONNECTION_UPGRADE_HEADER.len()
-            + GO_USER_AGENT_HEADER.len(),
+            + 64
+            + request
+                .headers
+                .iter()
+                .map(|header| header.raw.len() + 2)
+                .sum::<usize>(),
     );
     rewritten.extend_from_slice(request.method.as_bytes());
     rewritten.push(b' ');
     rewritten.extend_from_slice(path.as_bytes());
-    rewritten.push(b' ');
-    rewritten.extend_from_slice(request.version.as_bytes());
-    rewritten.extend_from_slice(b"\r\n");
+    rewritten.extend_from_slice(b" HTTP/1.1\r\n");
     // mihomo forwards `Host` = the Host header (else the URL authority) with
-    // a trailing `:80` removed (`removeExtraHTTPHostPort`). Emitted where the
-    // client's Host field stood, or right after the request line when the
-    // client sent none.
-    let authority = forwarded_authority(request);
-    let mut host_written = false;
-    if let Some(authority) = authority.as_deref() {
-        if !request
-            .headers
-            .iter()
-            .any(|header| header.name.eq_ignore_ascii_case(b"host"))
-        {
-            write_host_field(&mut rewritten, authority);
-            host_written = true;
-        }
+    // a trailing `:80` removed (`removeExtraHTTPHostPort`).
+    if let Some(authority) = forwarded_authority(request) {
+        write_host_field(&mut rewritten, &authority);
     }
-    for header in &request.headers {
-        let is_upgrade = header.name.eq_ignore_ascii_case(b"upgrade");
-        if header.name.eq_ignore_ascii_case(b"host") {
-            if let (Some(authority), false) = (authority.as_deref(), host_written) {
-                write_host_field(&mut rewritten, authority);
-                host_written = true;
-                continue;
-            }
-            if host_written {
-                continue;
+    // `User-Agent`: the client's own (first value, empty = none), else Go's.
+    let user_agent = request
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case(b"user-agent"));
+    match user_agent {
+        Some(header) => {
+            let value = trim_ows(header.value);
+            if !value.is_empty() {
+                rewritten.extend_from_slice(b"User-Agent: ");
+                rewritten.extend_from_slice(value);
+                rewritten.extend_from_slice(b"\r\n");
             }
         }
-        // mihomo `removeHopByHopHeaders` (`removeProxyHeaders` only on the
-        // upgrade path): Proxy-*, TE and Trailers never reach the origin.
-        let proxy_hop = header.name.eq_ignore_ascii_case(b"proxy-authenticate")
-            || ((header.name.eq_ignore_ascii_case(b"te")
-                || header.name.eq_ignore_ascii_case(b"trailers"))
-                && !request.upgrade_requested);
-        if proxy_hop
-            || header.name.eq_ignore_ascii_case(b"proxy-connection")
-            || header.name.eq_ignore_ascii_case(b"proxy-authorization")
-            // Re-emitted below in canonical form.
-            || header.name.eq_ignore_ascii_case(b"content-length")
-            || header.name.eq_ignore_ascii_case(b"connection")
-            || header.name.eq_ignore_ascii_case(b"keep-alive")
-            || (is_upgrade && !request.upgrade_requested)
-            || (connection_nominates(&request.headers, header.name)
-                && !(request.upgrade_requested && is_upgrade))
+        None => rewritten.extend_from_slice(GO_USER_AGENT_HEADER),
+    }
+
+    // `Request.Close` as `ReadRequest` derives it: HTTP/1.0 unless it said
+    // keep-alive, HTTP/1.1 when it said close.
+    let close = if request.version == "HTTP/1.0" {
+        !connection_nominates(&request.headers, b"keep-alive")
+    } else {
+        connection_nominates(&request.headers, b"close")
+    };
+    if close && !(request.upgrade_requested && connection_nominates(&request.headers, b"close")) {
+        rewritten.extend_from_slice(CONNECTION_CLOSE_HEADER);
+    }
+    // `transferWriter.shouldSendContentLength`: any positive length, and a
+    // zero one for POST / PUT / PATCH. RFC 9112 §6.3.5: a duplicated or
+    // list-form Content-Length is replaced by one canonical field.
+    match request.body_kind {
+        RequestBodyKind::Chunked => rewritten.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
+        RequestBodyKind::ContentLength(length)
+            if length > 0 || matches!(request.method, "POST" | "PUT" | "PATCH") =>
+        {
+            use std::io::Write as _;
+            let _ = write!(rewritten, "Content-Length: {length}\r\n");
+        }
+        RequestBodyKind::None if matches!(request.method, "POST" | "PUT" | "PATCH") => {
+            rewritten.extend_from_slice(b"Content-Length: 0\r\n");
+        }
+        _ => {}
+    }
+
+    let mut fields: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for header in &request.headers {
+        let is = |candidate: &[u8]| header.name.eq_ignore_ascii_case(candidate);
+        // Written above (or dropped by the transfer writer).
+        if is(b"host")
+            || is(b"user-agent")
+            || is(b"content-length")
+            || is(b"transfer-encoding")
+            || is(b"trailer")
         {
             continue;
         }
-        rewritten.extend_from_slice(header.raw);
-        rewritten.extend_from_slice(b"\r\n");
+        // mihomo `removeHopByHopHeaders` (only `removeProxyHeaders` on the
+        // upgrade path): Proxy-*, TE, Trailers, Upgrade, Connection and every
+        // field the client nominated in `Connection`. `Keep-Alive` is not on
+        // the list: it is forwarded unless nominated.
+        let proxy_hop =
+            is(b"proxy-connection") || is(b"proxy-authenticate") || is(b"proxy-authorization");
+        let drop = if request.upgrade_requested {
+            proxy_hop
+        } else {
+            proxy_hop
+                || is(b"te")
+                || is(b"trailers")
+                || is(b"upgrade")
+                || is(b"connection")
+                || connection_nominates(&request.headers, header.name)
+        };
+        if !drop {
+            fields.push((
+                go_canonical_key(header.name),
+                trim_ows(header.value).to_vec(),
+            ));
+        }
     }
-    // RFC 9112 §6.3.5: a recipient forwarding a message whose Content-Length
-    // was duplicated or list-form must replace it with one valid field, so the
-    // next hop cannot read a different length than this one did.
-    if let RequestBodyKind::ContentLength(content_length) = request.body_kind {
-        use std::io::Write as _;
-        let _ = write!(rewritten, "Content-Length: {content_length}\r\n");
-    }
-    // mihomo forwards through Go's http.Transport: no `Connection: close`
-    // (the upstream exchange is framed, not delimited by closing), and a
-    // request without a User-Agent gets Go's default one. An upgrade request
-    // keeps its hop-by-hop `Connection: upgrade` and is tunnelled opaquely.
-    if request.upgrade_requested {
-        rewritten.extend_from_slice(CONNECTION_UPGRADE_HEADER);
-    } else if !request
-        .headers
-        .iter()
-        .any(|header| header.name.eq_ignore_ascii_case(b"user-agent"))
-    {
-        rewritten.extend_from_slice(GO_USER_AGENT_HEADER);
-    }
+    write_go_sorted_fields(&mut rewritten, &mut fields);
     rewritten.extend_from_slice(b"\r\n");
     rewritten
 }
@@ -2689,7 +2742,7 @@ mod tests {
         let rewritten = rewrite_plain_request(&request, "/path");
         assert_eq!(
             rewritten,
-            b"GET /path HTTP/1.1\r\nHost: example.com\r\nX-Word: caf\xe9\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+            b"GET /path HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Go-http-client/1.1\r\nX-Word: caf\xe9\r\n\r\n"
         );
     }
 
@@ -2721,7 +2774,7 @@ mod tests {
         // No Host header: the target authority is forwarded as Host.
         assert_eq!(
             rewrite(b"GET http://a.example:80/x HTTP/1.1\r\nX-A: 1\r\n\r\n"),
-            b"GET /x HTTP/1.1\r\nHost: a.example\r\nX-A: 1\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+            b"GET /x HTTP/1.1\r\nHost: a.example\r\nUser-Agent: Go-http-client/1.1\r\nX-A: 1\r\n\r\n"
         );
         assert_eq!(
             rewrite(b"GET http://a.example:81/x HTTP/1.1\r\n\r\n"),
@@ -2736,7 +2789,7 @@ mod tests {
             rewrite(
                 b"GET http://a.example/x HTTP/1.1\r\nHost: a.example\r\nProxy-Authenticate: Basic\r\nProxy-Authorization: Basic eDp5\r\nProxy-Connection: keep-alive\r\nTE: trailers\r\nTrailers: x\r\nX-Keep: 1\r\n\r\n"
             ),
-            b"GET /x HTTP/1.1\r\nHost: a.example\r\nX-Keep: 1\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+            b"GET /x HTTP/1.1\r\nHost: a.example\r\nUser-Agent: Go-http-client/1.1\r\nX-Keep: 1\r\n\r\n"
         );
     }
 
@@ -2765,7 +2818,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             rewrite_plain_request(&request, "/path"),
-            b"GET /path HTTP/1.1\r\nHost: example.com\r\nX-End-To-End: kept\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+            b"GET /path HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Go-http-client/1.1\r\nX-End-To-End: kept\r\n\r\n"
         );
     }
 
@@ -2778,7 +2831,7 @@ mod tests {
         assert!(request.upgrade_requested);
         assert_eq!(
             rewrite_plain_request(&request, "/chat"),
-            b"GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n"
+            b"GET /chat HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Go-http-client/1.1\r\nConnection: Upgrade, X-Hop\r\nUpgrade: websocket\r\nX-Hop: secret\r\n\r\n"
         );
 
         let response = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade, X-Hop\r\nUpgrade: websocket\r\nX-Hop: secret\r\nContent-Length: 99\r\n\r\n";
@@ -2793,7 +2846,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             &buffer[..rewritten],
-            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n"
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade, X-Hop\r\nUpgrade: websocket\r\nX-Hop: secret\r\n\r\n"
         );
     }
 
@@ -2826,7 +2879,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             rewrite_plain_request(&request, "/"),
-            b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Go-http-client/1.1\r\nConnection: close\r\n\r\n"
         );
 
         let response = b"HTTP/1.1 200 OK\r\nConnection: close,\r\nContent-Length: 2\r\n\r\n";
@@ -2837,7 +2890,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             &buffer[..rewritten],
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n"
         );
     }
 
@@ -2926,8 +2979,91 @@ mod tests {
         assert_eq!(request.body_kind, RequestBodyKind::ContentLength(5));
         assert_eq!(
             rewrite_plain_request(&request, "/"),
-            b"POST / HTTP/1.1\r\nHost: example.com\r\nX-Tail: 1\r\nContent-Length: 5\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+            b"POST / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: 5\r\nX-Tail: 1\r\n\r\n"
         );
+    }
+
+    /// LS-08: the forwarded head is what Go's `Request.Write` emits: Host,
+    /// User-Agent, `Connection: close`, framing, then the other fields
+    /// sorted by canonical key with duplicates kept in arrival order.
+    #[test]
+    fn forwarded_request_head_is_go_ordered_and_canonical() {
+        let rewrite = |raw: &[u8]| {
+            let request = parse_request_head(raw).unwrap();
+            rewrite_plain_request(&request, "/x")
+        };
+        assert_eq!(
+            rewrite(b"GET http://h/x HTTP/1.1\r\nhost: h\r\nx-lower: a\r\nX-Dup: 1\r\nX-Dup: 2\r\nACCEPT-ENCODING: gzip\r\nUser-Agent: UA\r\n\r\n"),
+            b"GET /x HTTP/1.1\r\nHost: h\r\nUser-Agent: UA\r\nAccept-Encoding: gzip\r\nX-Dup: 1\r\nX-Dup: 2\r\nX-Lower: a\r\n\r\n"
+        );
+        // HTTP/1.0 is forwarded as 1.1 + Connection: close unless keep-alive.
+        assert_eq!(
+            rewrite(b"GET http://h/x HTTP/1.0\r\nHost: h\r\n\r\n"),
+            b"GET /x HTTP/1.1\r\nHost: h\r\nUser-Agent: Go-http-client/1.1\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(
+            rewrite(b"GET http://h/x HTTP/1.0\r\nHost: h\r\nConnection: keep-alive\r\n\r\n"),
+            b"GET /x HTTP/1.1\r\nHost: h\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+        );
+        // A zero-length body is announced for POST/PUT/PATCH, never for DELETE.
+        assert_eq!(
+            rewrite(b"PUT http://h/x HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n"),
+            b"PUT /x HTTP/1.1\r\nHost: h\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: 0\r\n\r\n"
+        );
+        assert_eq!(
+            rewrite(b"DELETE http://h/x HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n"),
+            b"DELETE /x HTTP/1.1\r\nHost: h\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+        );
+        // Keep-Alive is not on mihomo's hop-by-hop list; Via/Forwarded pass.
+        assert_eq!(
+            rewrite(b"GET http://h/x HTTP/1.1\r\nHost: h\r\nKeep-Alive: timeout=5\r\nVia: 1.0 f\r\nTE: trailers\r\nUpgrade-Insecure-Requests: 1\r\n\r\n"),
+            b"GET /x HTTP/1.1\r\nHost: h\r\nUser-Agent: Go-http-client/1.1\r\nKeep-Alive: timeout=5\r\nUpgrade-Insecure-Requests: 1\r\nVia: 1.0 f\r\n\r\n"
+        );
+    }
+
+    /// LS-08: the client's response head is Go's `Response.Write`: close
+    /// first, framing, then the sorted rest; interim heads vanish.
+    #[test]
+    fn response_head_is_go_ordered_and_interim_is_swallowed() {
+        let run = |raw: &[u8], connection| {
+            let mut buffer = [0u8; RESPONSE_BUFFER_SIZE];
+            buffer[..raw.len()].copy_from_slice(raw);
+            let n = rewrite_response_head_in_place(&mut buffer, raw.len(), connection).unwrap();
+            buffer[..n].to_vec()
+        };
+        assert_eq!(
+            run(
+                b"HTTP/1.1 200 OK\r\nX-B: 1\r\nContent-Length: 2\r\nx-a: 2\r\nProxy-Authenticate: Basic\r\nTrailer: x\r\nTE: trailers\r\nKeep-Alive: timeout=9\r\nConnection: X-Secret\r\nX-Secret: s\r\n\r\n",
+                ResponseConnection::Close
+            ),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\nKeep-Alive: timeout=9\r\nX-A: 2\r\nX-B: 1\r\n\r\n"
+        );
+        assert_eq!(
+            run(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                ResponseConnection::Close
+            ),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+        );
+        assert_eq!(
+            run(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-O: 1\r\n\r\n",
+                ResponseConnection::KeepAlive
+            ),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\nKeep-Alive: timeout=4\r\nProxy-Connection: keep-alive\r\nX-O: 1\r\n\r\n"
+        );
+        assert_eq!(
+            run(
+                b"HTTP/1.1 204 No Content\r\nX-O: 1\r\n\r\n",
+                ResponseConnection::Close
+            ),
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\nX-O: 1\r\n\r\n"
+        );
+        assert!(run(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n",
+            ResponseConnection::Interim
+        )
+        .is_empty());
     }
 
     #[test]
