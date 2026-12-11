@@ -1224,17 +1224,134 @@ async fn disable_rules(State(state): State<Arc<AppState>>, body: axum::body::Byt
     StatusCode::NO_CONTENT.into_response()
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ConnectionsResponse<'a> {
+struct ConnectionsResponse {
     upload_total: i64,
     download_total: i64,
     memory: u64,
-    /// Serialised straight from the live table — no per-connection
-    /// `serde_json::Value` tree, no cloned snapshot Vec (audit M8). The
-    /// JSON shape (id/upload/download/start/chains/rule/rulePayload) comes
-    /// from `ConnectionInfo`'s `Serialize` derive.
-    connections: meow_tunnel::statistics::ActiveConnectionsView<'a>,
+    /// `null` when nothing is tracked, as Go marshals its nil slice.
+    connections: Option<Vec<meow_tunnel::statistics::ConnectionInfo>>,
+}
+
+impl Serialize for ConnectionsResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(4))?;
+        map.serialize_entry("downloadTotal", &self.download_total)?;
+        map.serialize_entry("uploadTotal", &self.upload_total)?;
+        map.serialize_entry(
+            "connections",
+            &self
+                .connections
+                .as_ref()
+                .map(|all| GoConnections(all.as_slice())),
+        )?;
+        map.serialize_entry("memory", &self.memory)?;
+        map.end()
+    }
+}
+
+struct GoConnections<'a>(&'a [meow_tunnel::statistics::ConnectionInfo]);
+
+impl Serialize for GoConnections<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(GoConnection))
+    }
+}
+
+/// One `/connections` entry in mihomo's `TrackerInfo` shape.
+struct GoConnection<'a>(&'a meow_tunnel::statistics::ConnectionInfo);
+
+impl Serialize for GoConnection<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let info = self.0;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("id", &info.id)?;
+        map.serialize_entry("metadata", &GoMetadata(&info.metadata))?;
+        map.serialize_entry("upload", &info.counters.upload_bytes())?;
+        map.serialize_entry("download", &info.counters.download_bytes())?;
+        map.serialize_entry("start", &info.start)?;
+        map.serialize_entry("chains", &info.chains)?;
+        // One provider name per hop, `""` for hops that come from no
+        // provider, the same length as `chains`.
+        let providers: Vec<&str> = info.chains.iter().map(|_| "").collect();
+        map.serialize_entry("providerChains", &providers)?;
+        map.serialize_entry("rule", &info.rule)?;
+        map.serialize_entry("rulePayload", &info.rule_payload)?;
+        if let Some(fingerprint) = &info.client_fingerprint {
+            map.serialize_entry("clientFingerprint", fingerprint)?;
+        }
+        if let Some(mlkem) = info.fingerprint_mlkem {
+            map.serialize_entry("fingerprintMlKem", &mlkem)?;
+        }
+        map.end()
+    }
+}
+
+/// mihomo's `C.Metadata` JSON: ports are strings (`,string` tags), an unset
+/// address is `""`, `uid` and `dscp` are numbers, `type` has Go's names, and
+/// the keys crust has no value for read as Go's zero values.
+struct GoMetadata<'a>(&'a meow_common::Metadata);
+
+fn go_conn_type(kind: meow_common::ConnType) -> &'static str {
+    use meow_common::ConnType as T;
+    match kind {
+        T::Http => "HTTP",
+        T::Https => "HTTPS",
+        T::Socks4 => "Socks4",
+        T::Socks5 => "Socks5",
+        T::Shadowsocks => "ShadowSocks",
+        T::Vless => "Vless",
+        T::Redir => "Redir",
+        T::TProxy => "TProxy",
+        T::Tun => "Tun",
+        T::Tunnel => "Tunnel",
+        T::Tuic => "Tuic",
+        T::Hysteria2 => "Hysteria2",
+        T::Inner => "Inner",
+        // Errata U4: pinned lower-case, mihomo has no such type.
+        T::WireGuard => "wireguard",
+        T::Anytls => "AnyTLS",
+    }
+}
+
+impl Serialize for GoMetadata<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let m = self.0;
+        let addr = |ip: Option<std::net::IpAddr>| ip.map(|ip| ip.to_string()).unwrap_or_default();
+        // Go marshals a never-queried geo list as `null`.
+        fn geo(list: &[smol_str::SmolStr]) -> Option<&[smol_str::SmolStr]> {
+            (!list.is_empty()).then_some(list)
+        }
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("network", &m.network)?;
+        map.serialize_entry("type", go_conn_type(m.conn_type))?;
+        map.serialize_entry("sourceIP", &addr(m.src_ip))?;
+        map.serialize_entry("destinationIP", &addr(m.dst_ip))?;
+        map.serialize_entry("sourceGeoIP", &geo(&m.src_geo_ip))?;
+        map.serialize_entry("destinationGeoIP", &geo(&m.dst_geo_ip))?;
+        map.serialize_entry("sourceIPASN", "")?;
+        map.serialize_entry("destinationIPASN", "")?;
+        map.serialize_entry("sourcePort", &m.src_port.to_string())?;
+        map.serialize_entry("destinationPort", &m.dst_port.to_string())?;
+        map.serialize_entry("inboundIP", "")?;
+        map.serialize_entry("inboundPort", &m.in_port.to_string())?;
+        map.serialize_entry("inboundName", &m.in_name)?;
+        map.serialize_entry("inboundUser", m.in_user.as_deref().unwrap_or(""))?;
+        map.serialize_entry("rematchName", m.rematch_name())?;
+        map.serialize_entry("host", &m.host)?;
+        map.serialize_entry("dnsMode", &m.dns_mode)?;
+        map.serialize_entry("uid", &m.uid.unwrap_or(0))?;
+        map.serialize_entry("process", &m.process)?;
+        map.serialize_entry("processPath", &m.process_path)?;
+        map.serialize_entry("specialProxy", m.special_proxy())?;
+        map.serialize_entry("specialRules", m.special_rules())?;
+        map.serialize_entry("remoteDestination", "")?;
+        map.serialize_entry("dscp", &m.dscp.unwrap_or(0))?;
+        map.serialize_entry("sniffHost", &m.sniff_host)?;
+        map.end()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1288,10 +1405,10 @@ async fn connections_json(state: &AppState) -> String {
         upload_total: upload,
         download_total: download,
         memory,
-        connections: stats.active_connections_view(),
+        connections: Some(stats.active_connections()).filter(|all| !all.is_empty()),
     })
     .unwrap_or_else(|_| {
-        "{\"uploadTotal\":0,\"downloadTotal\":0,\"memory\":0,\"connections\":[]}".into()
+        "{\"downloadTotal\":0,\"uploadTotal\":0,\"connections\":null,\"memory\":0}".into()
     })
 }
 
@@ -1300,11 +1417,14 @@ async fn get_connections(
     Query(params): Query<ConnectionsParams>,
     MaybeWebSocket(ws): MaybeWebSocket,
 ) -> Response {
-    let Some(interval_ms) = parse_connections_interval(params.interval.as_deref()) else {
-        return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
-    };
+    // mihomo reads `interval` only on the WebSocket path; a plain GET
+    // ignores it.
+    let interval = parse_connections_interval(params.interval.as_deref());
 
     if let Some(ws) = ws {
+        let Some(interval_ms) = interval else {
+            return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
+        };
         return ws.on_upgrade(move |mut socket| async move {
             if socket
                 .send(Message::Text(connections_json(&state).await.into()))
@@ -1349,13 +1469,11 @@ async fn close_connection(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> StatusCode {
-    match uuid::Uuid::parse_str(&id) {
-        Ok(uuid) => {
-            state.tunnel.statistics().close_connection(uuid);
-            StatusCode::NO_CONTENT
-        }
-        Err(_) => StatusCode::BAD_REQUEST,
+    // mihomo: an unknown (or malformed) id is a no-op, always 204.
+    if let Ok(uuid) = uuid::Uuid::parse_str(&id) {
+        state.tunnel.statistics().close_connection(uuid);
     }
+    StatusCode::NO_CONTENT
 }
 
 /// The `ntp:` section as `GET /configs` reports it — the resolved

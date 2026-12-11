@@ -1931,6 +1931,26 @@ async fn unknown_routes_and_trailing_slashes_follow_chi() {
     }
 }
 
+/// API-13/14: `DELETE /connections/{id}` is a 204 no-op for an unknown id,
+/// and a plain `GET /connections` ignores `interval` (only the WebSocket
+/// path reads it), as mihomo does.
+#[tokio::test]
+async fn connections_routes_follow_mihomo() {
+    let state = test_state_default();
+    for id in ["nonexistent", "00000000-0000-0000-0000-000000000000", "%20"] {
+        let (status, _, text) =
+            send_raw(&state, "DELETE", &format!("/connections/{id}"), None, "").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{id}: {text}");
+    }
+    for query in ["?interval=abc", "?interval=0", "?x"] {
+        let (status, _, text) =
+            send_raw(&state, "GET", &format!("/connections{query}"), None, "").await;
+        assert_eq!(status, StatusCode::OK, "{query}: {text}");
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(json["connections"].is_null());
+    }
+}
+
 /// API-01: a `type: direct` node keeps its configured name, so dashboards
 /// can list and select it (`PUT /proxies/{group} {"name":"my-direct"}`).
 #[tokio::test]
@@ -4107,7 +4127,8 @@ async fn get_connections_empty() {
     assert_eq!(json["uploadTotal"], 0);
     assert_eq!(json["downloadTotal"], 0);
     assert!(json["memory"].is_number());
-    assert!(json["connections"].as_array().unwrap().is_empty());
+    // mihomo marshals its nil slice: `null`, not `[]`.
+    assert!(json["connections"].is_null(), "{json}");
 }
 
 // ── Rules CRUD tests ─────────────────────────────────────────────
@@ -7891,7 +7912,8 @@ async fn delete_connection_by_id_returns_204_and_removes_entry() {
         .await
         .unwrap();
     let json = body_json(resp).await;
-    assert!(json["connections"].as_array().unwrap().is_empty());
+    // mihomo marshals its nil slice: `null`, not `[]`.
+    assert!(json["connections"].is_null(), "{json}");
 }
 
 /// DELETE /connections (no path param) closes every active connection.
@@ -7944,7 +7966,8 @@ async fn delete_all_connections_clears_all() {
         .await
         .unwrap();
     let json = body_json(resp).await;
-    assert!(json["connections"].as_array().unwrap().is_empty());
+    // mihomo marshals its nil slice: `null`, not `[]`.
+    assert!(json["connections"].is_null(), "{json}");
 }
 
 // ── DNS query endpoint tests ─────────────────────────────────────
@@ -8366,9 +8389,30 @@ async fn get_connections_entry_has_camel_case_shape() {
     // render `host:port` as the connection title instead of the rule type.
     let metadata = conn.get("metadata").expect("metadata is serialised");
     assert_eq!(metadata["host"], "example.com");
-    assert_eq!(metadata["destinationPort"], 80);
+    // Ports are strings in mihomo's `,string` tags.
+    assert_eq!(metadata["destinationPort"], "80");
+    assert_eq!(metadata["sourcePort"], "0");
+    assert_eq!(metadata["inboundPort"], "0");
+    assert_eq!(metadata["uid"], 0);
+    assert_eq!(metadata["dscp"], 0);
+    assert_eq!(metadata["sourceGeoIP"], serde_json::Value::Null);
+    assert_eq!(conn["providerChains"], serde_json::json!([""]));
+    for key in [
+        "sourceIPASN",
+        "destinationIPASN",
+        "inboundIP",
+        "inboundUser",
+        "rematchName",
+        "remoteDestination",
+        "specialProxy",
+        "specialRules",
+        "processPath",
+        "sniffHost",
+    ] {
+        assert_eq!(metadata[key], "", "{key}");
+    }
+    assert_eq!(metadata["type"], "HTTP");
     assert_eq!(metadata["network"], "tcp");
-    assert_eq!(metadata["type"], "Http");
     assert!(
         conn.get("rule_payload").is_none(),
         "snake_case key must not appear"
