@@ -7500,6 +7500,8 @@ async fn get_dns_query_returns_known_host() {
     assert_eq!(json["Status"], 0);
     assert_eq!(json["Question"][0]["Name"], "test.local.");
     assert_eq!(json["Answer"][0]["data"], "192.0.2.1");
+    // mihomo reports the TTL of the answer it relays; a hosts entry's is 10.
+    assert_eq!(json["Answer"][0]["TTL"], 10);
 }
 
 /// GET /dns/query with a non-address `type` relays the upstream `Message`

@@ -1668,6 +1668,44 @@ impl Resolver {
         }
     }
 
+    /// Every address of one family for `host` plus the TTL the upstream
+    /// answer carries (aged by the cache) — what `/dns/query` reports, like
+    /// mihomo's `DefaultResolver.ExchangeContext`, which is the real
+    /// resolver: no fake-IP synthesis, no IPv6 short-circuit. A hosts entry
+    /// still answers first (TTL [`HOSTS_ANSWER_TTL`]). `None` when the lookup
+    /// yields no address.
+    pub async fn lookup_family_with_ttl(
+        &self,
+        host: &str,
+        ipv6: bool,
+    ) -> Option<(Vec<IpAddr>, Duration)> {
+        if self.use_hosts {
+            if let Some(HostsLookup::Addresses(ips)) = self.lookup_hosts_entry(host) {
+                let ips: Vec<IpAddr> = ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| ip.is_ipv6() == ipv6)
+                    .collect();
+                return (!ips.is_empty()).then_some((ips, HOSTS_ANSWER_TTL));
+            }
+        }
+        let record_type = if ipv6 {
+            RecordType::AAAA
+        } else {
+            RecordType::A
+        };
+        match self.lookup_real_with_ttl(host, record_type).await {
+            AddressLookupResult::Answer(ip, ttl) | AddressLookupResult::Local(ip, ttl) => {
+                Some((vec![ip], ttl))
+            }
+            AddressLookupResult::Set(set) => Some((set.ips.to_vec(), set.ttl)),
+            AddressLookupResult::NoData(_)
+            | AddressLookupResult::NxDomain(_)
+            | AddressLookupResult::Rcode(_)
+            | AddressLookupResult::Failed => None,
+        }
+    }
+
     /// The synchronously-decidable prefix of [`Self::lookup_ipv4_result`]:
     /// hosts trie, fake-IP synthesis, and fresh cache entries. The DNS
     /// serve loop uses this to answer warm queries inline instead of

@@ -2102,23 +2102,19 @@ async fn dns_query_get(
     response.insert("CD".into(), false.into());
 
     if matches!(record_type, RecordType::A | RecordType::AAAA) {
-        let ips = resolver
-            .resolve_ips(&params.name)
+        let (ips, ttl) = resolver
+            .lookup_family_with_ttl(&params.name, matches!(record_type, RecordType::AAAA))
             .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+            .map_or((Vec::new(), 0), |(ips, ttl)| {
+                (ips, ttl.as_secs().min(u64::from(u32::MAX)))
+            });
         let answers: Vec<_> = ips
             .into_iter()
-            .filter(|ip| {
-                matches!(record_type, RecordType::A) && ip.is_ipv4()
-                    || matches!(record_type, RecordType::AAAA) && ip.is_ipv6()
-            })
             .map(|ip| {
                 serde_json::json!({
                     "name": fqdn,
                     "type": u16::from(record_type),
-                    "TTL": 60,
+                    "TTL": ttl,
                     "data": ip.to_string(),
                 })
             })
