@@ -245,20 +245,8 @@ async fn handle_http_inner(
         {
             return Err(format!("CONNECT target {target:?} has an invalid port").into());
         }
-        // An all-digit port above 65535 parses as 0 (`SetRemoteAddress`).
-        let (host, port) = match port_text {
-            Some(text)
-                if !absolute
-                    && !text.is_empty()
-                    && text.bytes().all(|byte| byte.is_ascii_digit())
-                    && text.parse::<u16>().is_err() =>
-            {
-                ("", 0)
-            }
-            _ if absolute => ("", 0),
-            _ => parse_host_port(target, 80),
-        };
-        if host.is_empty() || port == 0 {
+        let (host, port) = connect_destination(target);
+        if host.is_empty() {
             // Answered `200` first, then the flow has no destination and the
             // tunnel just closes.
             let established: &[u8] = if request.version == "HTTP/1.0" {
@@ -2638,6 +2626,28 @@ fn host_to_ip(host: &str) -> Option<IpAddr> {
         .unwrap_or(host)
         .parse::<IpAddr>()
         .ok()
+}
+
+/// The destination mihomo's `parseHTTPAddr` takes from a `CONNECT` target.
+///
+/// `ReadRequest` parses the target as `http://` + target, so an absolute
+/// URI (`http://a:99/`) reads as the authority `http:` — host `http`, no
+/// port, default 80. An all-digit port above 65535 fails `ParseUint` and
+/// becomes port 0 with the host kept (`SetRemoteAddress`). Port 0 is not
+/// refused here: the flow routes and dials like any other and the dial
+/// fails, so the client keeps its tunnel through the retries.
+fn connect_destination(target: &str) -> (&str, u16) {
+    if let Some((scheme, _)) = split_scheme(target) {
+        return (scheme, 80);
+    }
+    match target.rsplit_once(':') {
+        Some((host, text))
+            if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            (host, text.parse::<u16>().unwrap_or(0))
+        }
+        _ => (target, 80),
+    }
 }
 
 fn parse_host_port(target: &str, default_port: u16) -> (&str, u16) {

@@ -667,27 +667,54 @@ async fn http_origin_form_zero_port_host_is_400() {
     assert_eq!(accepts.load(Ordering::SeqCst), 0);
 }
 
-/// `CONNECT x:0` names an unusable port-0 authority. mihomo (LS-12) answers
-/// `200 Connection established` first (the request line parses fine) and the
-/// flow, which has no destination, simply closes; nothing is ever dialed.
+/// A `CONNECT` with an empty host (`:80`) is acked `200` and then closed: the
+/// flow has no destination and nothing is ever dialed (mihomo LS-12).
 #[tokio::test]
-async fn http_connect_zero_port_target_is_acked_then_closed_undialed() {
+async fn http_connect_empty_host_is_acked_then_closed_undialed() {
     let (tunnel, accepts) = common::issue_734_tunnel().await;
+    let response = http_exchange(&tunnel, b"CONNECT :80 HTTP/1.1\r\n\r\n").await;
+    assert_eq!(response, b"HTTP/1.1 200 Connection established\r\n\r\n");
+    settle().await;
+    assert_eq!(accepts.load(Ordering::SeqCst), 0);
+}
+
+/// Port 0, a port above 65535 and an IPv6 literal route like any other
+/// destination (mihomo `parseHTTPAddr` + `SetRemoteAddress`): the `200` is
+/// sent, the dial is refused and retried, and the client keeps its tunnel
+/// open meanwhile instead of seeing an immediate close or reset.
+#[tokio::test]
+async fn http_connect_unroutable_port_keeps_the_tunnel_open_during_dial_retries() {
     for target in [
-        &b"CONNECT good.example:0 HTTP/1.1\r\n\r\n"[..],
         &b"CONNECT 127.0.0.1:0 HTTP/1.1\r\n\r\n"[..],
         &b"CONNECT 127.0.0.1:99999 HTTP/1.1\r\n\r\n"[..],
-        &b"CONNECT :80 HTTP/1.1\r\n\r\n"[..],
-        &b"CONNECT http://127.0.0.1/ HTTP/1.1\r\n\r\n"[..],
+        &b"CONNECT [::1]:1 HTTP/1.1\r\n\r\n"[..],
     ] {
-        let response = http_exchange(&tunnel, target).await;
-        assert_eq!(
-            response,
-            b"HTTP/1.1 200 Connection established\r\n\r\n",
-            "{:?}",
+        let tunnel = common::direct_tunnel();
+        let (server, mut client) = loopback_pair().await;
+        let src: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        tokio::spawn(async move {
+            meow_listener::http_proxy::handle_http(
+                &tunnel, server, src, None, None, "http", 0, None,
+            )
+            .await;
+        });
+        client.write_all(target).await.unwrap();
+        let mut ack = [0u8; 39];
+        client.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack[..], b"HTTP/1.1 200 Connection established\r\n\r\n");
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_millis(400), client.read(&mut byte)).await;
+        assert!(
+            read.is_err(),
+            "{:?}: tunnel must stay open while the dial retries, got {read:?}",
             String::from_utf8_lossy(target)
         );
     }
+}
+
+#[tokio::test]
+async fn http_connect_bad_port_or_lowercase_verb_gets_no_reply() {
+    let (tunnel, accepts) = common::issue_734_tunnel().await;
     // A non-numeric port and a lower-case verb never get a reply.
     for target in [
         &b"CONNECT 127.0.0.1:abc HTTP/1.1\r\n\r\n"[..],
