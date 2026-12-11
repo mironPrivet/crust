@@ -570,6 +570,11 @@ fn decode_go_json<T: serde::de::DeserializeOwned + Default>(bytes: &[u8]) -> Opt
     if first.is_null() {
         return Some(T::default());
     }
+    // Every target is a Go struct: only an object fits (serde would also
+    // read a struct from an array, Go refuses it).
+    if !first.is_object() {
+        return None;
+    }
     serde_json::from_value(first).ok()
 }
 
@@ -973,15 +978,16 @@ async fn get_proxy(State(state): State<Arc<AppState>>, Path(name): Path<String>)
     Json(ProxyInfo::from_proxy(&proxy, &provider)).into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct UpdateProxyRequest {
+    #[serde(default)]
     name: String,
 }
 
 async fn update_proxy(
     State(state): State<Arc<AppState>>,
     Path(group_name): Path<String>,
-    Json(body): Json<UpdateProxyRequest>,
+    GoJson(body): GoJson<UpdateProxyRequest>,
 ) -> Response {
     let route = state.tunnel.route_snapshot();
     let Some(proxy) = route.proxies.get(group_name.as_str()).cloned() else {
@@ -995,11 +1001,18 @@ async fn update_proxy(
             info!("Proxy group '{}' switched to '{}'", group_name, body.name);
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"message": format!("Selector update error: {e}")})),
-        )
-            .into_response(),
+        // mihomo's `Selector update error: proxy not exist`, without the
+        // `Proxy error:` label this error type prints.
+        Err(e) => {
+            let reason = match e {
+                meow_common::MeowError::Proxy(reason) => reason,
+                other => other.to_string(),
+            };
+            msg_err(
+                StatusCode::BAD_REQUEST,
+                &format!("Selector update error: {reason}"),
+            )
+        }
     }
 }
 
@@ -1756,17 +1769,84 @@ struct UpdateConfigRequest {
     tun: Option<TunFields>,
 }
 
+/// Whether `value` is a JSON integer Go's `*int` takes: no fraction, no
+/// exponent, within int64.
+fn is_go_int(value: &serde_json::Value) -> bool {
+    value.is_i64() || value.as_u64().is_some_and(|n| i64::try_from(n).is_ok())
+}
+
+/// Go's `netip.Prefix.UnmarshalText`: `addr/bits` with bits in range.
+fn is_go_prefix(text: &str) -> bool {
+    let Some((addr, bits)) = text.split_once('/') else {
+        return false;
+    };
+    let Ok(addr) = addr.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    !bits.starts_with(['+', '-'])
+        && bits.parse::<u8>().is_ok_and(|bits| bits <= max)
+        && !(bits.len() > 1 && bits.starts_with('0'))
+}
+
+/// The types mihomo's `configSchema` decodes `PATCH /configs` into. A key
+/// of the wrong type fails the whole decode (400 `Body invalid`) before
+/// anything is applied; unknown keys are ignored, and key names match
+/// case-insensitively like Go's `encoding/json`. Returns the top-level
+/// object with its known keys lower-cased, or `None` for a body Go
+/// refuses.
+fn go_patch_schema(body: serde_json::Value) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use serde_json::Value;
+    let Value::Object(object) = body else {
+        return None;
+    };
+    let mut out = serde_json::Map::new();
+    for (key, value) in object {
+        out.insert(key.to_ascii_lowercase(), value);
+    }
+    let ok = out.iter().all(|(key, value)| {
+        if value.is_null() {
+            return true;
+        }
+        match key.as_str() {
+            "port" | "socks-port" | "redir-port" | "tproxy-port" | "mixed-port" => is_go_int(value),
+            "allow-lan" | "ipv6" | "sniffing" | "tcp-concurrent" | "disable-keep-alive" => {
+                value.is_boolean()
+            }
+            "ss-config" | "vmess-config" | "tcptun-config" | "udptun-config" | "bind-address"
+            | "interface-name" | "mode" | "log-level" | "find-process-mode" | "global-ua" => {
+                value.is_string()
+            }
+            "skip-auth-prefixes" | "lan-allowed-ips" | "lan-disallowed-ips" => value
+                .as_array()
+                .is_some_and(|list| list.iter().all(|p| p.as_str().is_some_and(is_go_prefix))),
+            "tun" | "tuic-server" => value.is_object(),
+            _ => true,
+        }
+    });
+    ok.then_some(out)
+}
+
 async fn update_configs(
     State(state): State<Arc<AppState>>,
-    Json(mut body): Json<UpdateConfigRequest>,
+    GoJson(raw_body): GoJson<serde_json::Value>,
 ) -> Response {
+    // A `null` body leaves mihomo's handler dereferencing nil and the
+    // connection dies; 400 is the closest answer a client can use.
+    let Some(known) = go_patch_schema(raw_body) else {
+        return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
+    };
+    let Ok(mut body) = serde_json::from_value::<UpdateConfigRequest>(known.into()) else {
+        return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
+    };
     // Validate every field first so we never partially apply on error.
     let mode = body.mode.map(|s| s.parse::<TunnelMode>());
     if let Some(Err(_)) = mode {
         return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
     }
+    // mihomo's `LogLevelMapping` has no `warn`: only the full spelling.
     if let Some(ref level) = body.log_level {
-        if !crate::log_stream::is_valid_log_level(level) {
+        if !crate::log_stream::is_valid_log_level(level) || level.eq_ignore_ascii_case("warn") {
             return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
         }
     }

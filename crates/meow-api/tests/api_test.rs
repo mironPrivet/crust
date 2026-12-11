@@ -1756,6 +1756,131 @@ async fn delay_params_follow_mihomo_validation() {
     assert_eq!(text, r#"{"message":"Resource not found"}"#);
 }
 
+async fn send_raw(
+    state: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    content_type: Option<&str>,
+    body: &str,
+) -> (StatusCode, Option<String>, String) {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(ct) = content_type {
+        req = req.header("content-type", ct);
+    }
+    let resp = create_router(Arc::clone(state))
+        .oneshot(req.body(axum::body::Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, ct, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// API-08: a malformed or ill-typed JSON body answers mihomo's
+/// `400 {"message":"Body invalid"}` (application/json), never axum's
+/// plain-text 400/422; what Go's decoder tolerates (trailing bytes,
+/// duplicate keys, key case, unknown keys) is tolerated.
+#[tokio::test]
+async fn malformed_bodies_answer_body_invalid() {
+    let _globals_lane = process_globals_lane().await;
+    let mut raw = test_raw_config();
+    raw.proxy_groups = Some(vec![RawProxyGroup {
+        name: "G".into(),
+        group_type: "select".into(),
+        proxies: Some(vec!["DIRECT".into()]),
+        ..Default::default()
+    }]);
+    let state = test_state(raw);
+    let invalid = r#"{"message":"Body invalid"}"#;
+    for (method, uri, body) in [
+        ("PATCH", "/configs", ""),
+        ("PATCH", "/configs", "{"),
+        ("PATCH", "/configs", "[]"),
+        ("PATCH", "/configs", r#""x""#),
+        ("PATCH", "/configs", r#"{"mode":5}"#),
+        ("PATCH", "/configs", r#"{"log-level":"warn"}"#),
+        ("PATCH", "/configs", r#"{"ipv6":"yes"}"#),
+        ("PATCH", "/configs", r#"{"allow-lan":1}"#),
+        ("PATCH", "/configs", r#"{"port":"x"}"#),
+        ("PATCH", "/configs", r#"{"port":1.5}"#),
+        ("PATCH", "/configs", r#"{"port":99999999999999999999}"#),
+        ("PATCH", "/configs", r#"{"find-process-mode":"bogus"}"#),
+        ("PATCH", "/configs", r#"{"lan-allowed-ips":["bad"]}"#),
+        ("PATCH", "/configs", r#"{"tun":5}"#),
+        ("PUT", "/proxies/G", ""),
+        ("PUT", "/proxies/G", "{"),
+        ("PUT", "/proxies/G", "[]"),
+        ("PUT", "/proxies/G", r#"{"name":5}"#),
+    ] {
+        let (status, ct, text) =
+            send_raw(&state, method, uri, Some("application/json"), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri} {body}");
+        assert_eq!(ct.as_deref(), Some("application/json"), "{body}");
+        assert_eq!(text, invalid, "{method} {uri} {body}");
+    }
+    // Accepted by Go's decoder.
+    for body in [
+        r#"{"mode":"rule"} junk"#,
+        r#"{"mode":"global","mode":"rule"}"#,
+        r#"{"MODE":"rule","Log-Level":"info","foo":{"bar":[1]}}"#,
+        r#"{"port":null,"redir-port":0}"#,
+        "{}",
+    ] {
+        let (status, _, text) =
+            send_raw(&state, "PATCH", "/configs", Some("application/json"), body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}: {text}");
+    }
+    // A text/plain body is decoded all the same.
+    let (status, _, text) = send_raw(
+        &state,
+        "PATCH",
+        "/configs",
+        Some("text/plain"),
+        r#"{"mode":"rule"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+}
+
+/// `PUT /proxies/{group}` with an unknown member answers mihomo's text,
+/// without the `Proxy error:` label.
+#[tokio::test]
+async fn selector_update_error_text_matches_mihomo() {
+    let raw: RawConfig = serde_saphyr::from_str(
+        "mode: rule\nproxy-groups:\n  - {name: sel, type: select, proxies: [DIRECT]}\nrules: ['MATCH,sel']\n",
+    )
+    .unwrap();
+    let state = test_state(raw);
+    for body in [r#"{"name":"nope"}"#, r#"{"name":""}"#, "null", r#"{}"#] {
+        let (status, _, text) = send_raw(
+            &state,
+            "PUT",
+            "/proxies/sel",
+            Some("application/json"),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            text, r#"{"message":"Selector update error: proxy not exist"}"#,
+            "{body}"
+        );
+    }
+    let (status, _, _) = send_raw(
+        &state,
+        "PUT",
+        "/proxies/sel",
+        Some("application/json"),
+        r#"{"name":"DIRECT"} trailing"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
 /// API-01: a `type: direct` node keeps its configured name, so dashboards
 /// can list and select it (`PUT /proxies/{group} {"name":"my-direct"}`).
 #[tokio::test]
@@ -2220,7 +2345,7 @@ async fn patch_configs_tcp_concurrent_lifecycle() {
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
         let before = meow_common::dial::tcp_concurrent();
         let resp = patch(r#"{"tcp-concurrent":"yes","mode":"direct"}"#).await;
-        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(meow_common::dial::tcp_concurrent(), before);
         assert_eq!(
             state.raw_config.read().tcp_concurrent,
@@ -2395,7 +2520,7 @@ async fn patch_configs_find_process_mode_lifecycle() {
     // An unknown spelling fails JSON extraction before anything applies:
     // the bundled `mode` mutation must not land either.
     let resp = patch(r#"{"find-process-mode":"sometimes","mode":"direct"}"#).await;
-    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         state.tunnel.process_lookup_mode(),
         meow_common::ProcessLookupMode::Always
