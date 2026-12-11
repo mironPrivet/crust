@@ -667,20 +667,37 @@ async fn http_origin_form_zero_port_host_is_400() {
     assert_eq!(accepts.load(Ordering::SeqCst), 0);
 }
 
-/// `CONNECT x:0` names the same unusable port-0 authority — it must be
-/// refused with 400 at the shared authority parse, not pre-acked with
-/// `200 Connection established` and left to fail on the dial.
+/// `CONNECT x:0` names an unusable port-0 authority. mihomo (LS-12) answers
+/// `200 Connection established` first (the request line parses fine) and the
+/// flow, which has no destination, simply closes; nothing is ever dialed.
 #[tokio::test]
-async fn http_connect_zero_port_target_is_400() {
+async fn http_connect_zero_port_target_is_acked_then_closed_undialed() {
     let (tunnel, accepts) = common::issue_734_tunnel().await;
     for target in [
         &b"CONNECT good.example:0 HTTP/1.1\r\n\r\n"[..],
         &b"CONNECT 127.0.0.1:0 HTTP/1.1\r\n\r\n"[..],
+        &b"CONNECT 127.0.0.1:99999 HTTP/1.1\r\n\r\n"[..],
+        &b"CONNECT :80 HTTP/1.1\r\n\r\n"[..],
+        &b"CONNECT http://127.0.0.1/ HTTP/1.1\r\n\r\n"[..],
+    ] {
+        let response = http_exchange(&tunnel, target).await;
+        assert_eq!(
+            response,
+            b"HTTP/1.1 200 Connection established\r\n\r\n",
+            "{:?}",
+            String::from_utf8_lossy(target)
+        );
+    }
+    // A non-numeric port and a lower-case verb never get a reply.
+    for target in [
+        &b"CONNECT 127.0.0.1:abc HTTP/1.1\r\n\r\n"[..],
+        &b"connect 127.0.0.1:80 HTTP/1.1\r\n\r\n"[..],
     ] {
         let response = http_exchange(&tunnel, target).await;
         assert!(
-            response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
-            "{:?}",
+            response.is_empty(),
+            "{:?}: {:?}",
+            String::from_utf8_lossy(target),
             String::from_utf8_lossy(&response)
         );
     }

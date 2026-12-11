@@ -251,3 +251,88 @@ async fn single_protocol_listeners_do_not_cross_dispatch() {
     let head = http_connect(http_only, echo, None).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
 }
+
+/// LS-03: mihomo's `trusted` flag is per connection and never cleared: once
+/// one request authenticated, later requests on the same connection are
+/// forwarded even with wrong or no credentials.
+#[tokio::test]
+async fn trusted_connection_skips_later_auth_checks() {
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut c, _) = origin.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = c.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = c
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                }
+            });
+        }
+    });
+    let bound = start(|l| l.with_users(Some(creds(&[("user", "pass")])))).await;
+    let mut s = TcpStream::connect(bound).await.unwrap();
+    let req = |auth: &str| {
+        format!(
+            "GET http://{origin_addr}/x HTTP/1.1\r\nHost: {origin_addr}\r\nProxy-Connection: keep-alive\r\n{auth}\r\n"
+        )
+    };
+    let good = format!("Proxy-Authorization: {}\r\n", basic("user", "pass"));
+    let bad = format!("Proxy-Authorization: {}\r\n", basic("user", "nope"));
+    for auth in [good.as_str(), bad.as_str(), ""] {
+        s.write_all(req(auth).as_bytes()).await.unwrap();
+        let head = read_head(&mut s).await;
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{auth:?}: {head:?}"
+        );
+        let mut body = [0u8; 2];
+        s.read_exact(&mut body).await.unwrap();
+    }
+}
+
+/// Error replies keep the connection when the client sent
+/// `Proxy-Connection: keep-alive` (and are then `Connection: keep-alive`
+/// + `Keep-Alive: timeout=4` + `Proxy-Connection: keep-alive`).
+#[tokio::test]
+async fn auth_error_keeps_the_connection_for_proxy_connection_keep_alive() {
+    let bound = start(|l| l.with_users(Some(creds(&[("user", "pass")])))).await;
+    let mut s = TcpStream::connect(bound).await.unwrap();
+    let req = "GET http://127.0.0.1:9/x HTTP/1.1\r\nHost: 127.0.0.1:9\r\nProxy-Connection: keep-alive\r\n\r\n";
+    for _ in 0..2 {
+        s.write_all(req.as_bytes()).await.unwrap();
+        assert_eq!(
+            read_head(&mut s).await,
+            "HTTP/1.1 407 Proxy Authentication Required\r\nConnection: keep-alive\r\n\
+             Keep-Alive: timeout=4\r\nProxy-Authenticate: Basic\r\n\
+             Proxy-Connection: keep-alive\r\nContent-Length: 0\r\n\r\n"
+        );
+    }
+}
+
+/// `ReadRequest` failures close without a byte; only this listener's extra
+/// strictness (bare LF, oversize head) still answers 400.
+#[tokio::test]
+async fn unparseable_request_line_closes_silently() {
+    let bound = start(|l| l).await;
+    for raw in [
+        &b"GARBAGE\r\n\r\n"[..],
+        b"\x00\x01\x02\x03\r\n\r\n",
+        b"GET http://127.0.0.1:9/x\r\n\r\n",
+        b"GET http://127.0.0.1:9/x HTTP/1.1\r\nBadHeader\r\n\r\n",
+    ] {
+        let mut s = TcpStream::connect(bound).await.unwrap();
+        s.write_all(raw).await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(out.is_empty(), "{raw:?} got a reply: {out:?}");
+    }
+}

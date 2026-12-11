@@ -35,6 +35,9 @@ pub async fn handle_http(
     // Bytes the previous exchange read past its request boundary: the start
     // of the next request on a kept-alive client connection.
     let mut carry: Vec<u8> = Vec::new();
+    // mihomo `trusted`: set by the first request that authenticates and never
+    // cleared, so later requests on the same connection skip the check.
+    let mut trusted = false;
     loop {
         match handle_http_inner(
             tunnel,
@@ -46,6 +49,7 @@ pub async fn handle_http(
             in_port,
             route_override,
             &mut carry,
+            &mut trusted,
         )
         .await
         {
@@ -74,6 +78,7 @@ async fn handle_http_inner(
     in_port: u16,
     route_override: Option<&InboundRouteOverride>,
     carry: &mut Vec<u8>,
+    trusted: &mut bool,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     // Read the HTTP request line and headers in chunks until we find
     // \r\n\r\n. Reading one byte at a time costs ~100 syscalls per CONNECT;
@@ -158,7 +163,9 @@ async fn handle_http_inner(
     let request = match parse_request_head(&request_buf) {
         Ok(request) => request,
         Err(error) => {
-            write_bad_request(stream).await?;
+            if !closes_silently_like_go(error) {
+                write_bad_request(stream).await?;
+            }
             return Err(error.into());
         }
     };
@@ -172,40 +179,97 @@ async fn handle_http_inner(
     let enforce = auth
         .filter(|a| !a.credentials.is_empty())
         .filter(|a| !a.should_skip(&src_addr.ip()));
-    let in_user: Option<String> = match parse_basic_proxy_credentials(&request.headers) {
-        BasicCredential::Missing => {
-            if enforce.is_some() {
-                write_go_status(stream, request.version, 407, true).await?;
-                return Err("proxy authentication required".into());
-            }
-            None
-        }
-        BasicCredential::Malformed => {
-            if enforce.is_some() {
-                write_go_status(stream, request.version, 403, false).await?;
-                return Err("HTTP auth failed: malformed Basic credential".into());
-            }
-            None
-        }
+    let credential = parse_basic_proxy_credentials(&request.headers);
+    // `authenticate` returns the user it decoded even when the check fails;
+    // a failed check only blocks the request while the connection is not yet
+    // trusted.
+    let (denied, in_user): (Option<(u16, bool, String)>, Option<String>) = match credential {
+        BasicCredential::Missing if enforce.is_some() => (
+            Some((407, true, "proxy authentication required".into())),
+            None,
+        ),
+        BasicCredential::Missing => (None, None),
+        BasicCredential::Malformed if enforce.is_some() => (
+            Some((
+                403,
+                false,
+                "HTTP auth failed: malformed Basic credential".into(),
+            )),
+            None,
+        ),
+        BasicCredential::Malformed => (None, None),
         BasicCredential::Decoded(username, password) => {
-            if let Some(auth) = enforce {
-                if !auth.credentials.verify(&username, &password) {
-                    write_go_status(stream, request.version, 403, false).await?;
-                    return Err(format!("HTTP auth failed for user {username:?}").into());
-                }
-            }
-            Some(username)
+            let ok = enforce.is_none_or(|auth| auth.credentials.verify(&username, &password));
+            let denied = (!ok).then(|| {
+                (
+                    403,
+                    false,
+                    format!("HTTP auth failed for user {username:?}"),
+                )
+            });
+            (denied, Some(username))
         }
     };
+    match denied {
+        None => *trusted = true,
+        Some((code, challenge, why)) if !*trusted => {
+            let keep = proxy_connection_keep_alive(&request.headers);
+            write_go_status(stream, request.version, code, challenge, keep).await?;
+            if keep {
+                *carry = leftover;
+                debug!("{why}");
+                return Ok(true);
+            }
+            return Err(why.into());
+        }
+        Some(_) => {}
+    }
 
     let method = request.method;
     let target = request.target;
     // Whether the client connection stays open for another request.
     let mut keep_connection = false;
 
-    if method.eq_ignore_ascii_case("CONNECT") {
-        // HTTPS CONNECT
-        let (host, port) = parse_host_port(target, 443);
+    if method == "CONNECT" {
+        // HTTPS CONNECT. `parseHTTPAddr` defaults a missing port to 80.
+        // `ReadRequest` parses the target as a URL authority: a non-numeric
+        // port fails it (silent close). Anything else is answered `200` and
+        // only then fails to route (empty host, port 0 or > 65535, an
+        // absolute URI) — the client sees the 200 and a closed tunnel.
+        let absolute = split_scheme(target).is_some();
+        let port_text = target.rsplit_once(':').map(|(_, port)| port);
+        if !absolute
+            && port_text.is_some_and(|text| {
+                !text.is_empty() && !text.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            && !target.ends_with(']')
+        {
+            return Err(format!("CONNECT target {target:?} has an invalid port").into());
+        }
+        // An all-digit port above 65535 parses as 0 (`SetRemoteAddress`).
+        let (host, port) = match port_text {
+            Some(text)
+                if !absolute
+                    && !text.is_empty()
+                    && text.bytes().all(|byte| byte.is_ascii_digit())
+                    && text.parse::<u16>().is_err() =>
+            {
+                ("", 0)
+            }
+            _ if absolute => ("", 0),
+            _ => parse_host_port(target, 80),
+        };
+        if host.is_empty() || port == 0 {
+            // Answered `200` first, then the flow has no destination and the
+            // tunnel just closes.
+            let established: &[u8] = if request.version == "HTTP/1.0" {
+                b"HTTP/1.0 200 Connection established\r\n\r\n"
+            } else {
+                b"HTTP/1.1 200 Connection established\r\n\r\n"
+            };
+            stream.write_all(established).await?;
+            return Err(format!("CONNECT target {target:?} names no destination").into());
+        }
         if !meow_common::is_routable_host(host) {
             write_bad_request(stream).await?;
             return Err(format!("CONNECT target {target:?} is not host:port").into());
@@ -271,8 +335,25 @@ async fn handle_http_inner(
         // Anything that is neither an absolute URI nor origin-form (`*`,
         // `?x`, a bare `foo`) names no destination.
         if scheme.is_none() && !origin_form {
-            write_bad_request(stream).await?;
-            return Err(format!("request target {url:?} is not an absolute URI").into());
+            // Go's `url.Parse` rejects a first path segment with a colon
+            // (`connect host:port`, lower-case verb): the request dies
+            // without a reply.
+            if target
+                .split('/')
+                .next()
+                .is_some_and(|seg| seg.contains(':'))
+            {
+                return Err(format!("request target {url:?} is not parseable").into());
+            }
+            return reply_and_continue(
+                stream,
+                &request,
+                400,
+                leftover,
+                carry,
+                "request target is not an absolute URI",
+            )
+            .await;
         }
         if !request.upgrade_requested {
             // mihomo answers 400 for an empty `URL.Scheme` (origin-form, a
@@ -284,12 +365,26 @@ async fn handle_http_inner(
             // (`handleUpgrade`) ignore the scheme and dial the Host.
             match scheme {
                 None => {
-                    write_bad_request(stream).await?;
-                    return Err("origin-form request is not a proxy request".into());
+                    return reply_and_continue(
+                        stream,
+                        &request,
+                        400,
+                        leftover,
+                        carry,
+                        "origin-form request is not a proxy request",
+                    )
+                    .await;
                 }
                 Some(scheme) if !scheme.eq_ignore_ascii_case("http") => {
-                    write_bad_gateway(stream).await?;
-                    return Err(format!("unsupported protocol scheme {scheme:?}").into());
+                    return reply_and_continue(
+                        stream,
+                        &request,
+                        502,
+                        leftover,
+                        carry,
+                        "unsupported protocol scheme",
+                    )
+                    .await;
                 }
                 Some(_) => {}
             }
@@ -304,8 +399,15 @@ async fn handle_http_inner(
             .nth(1)
             .is_some()
         {
-            write_bad_request(stream).await?;
-            return Err("duplicate Host header".into());
+            return reply_and_continue(
+                stream,
+                &request,
+                400,
+                leftover,
+                carry,
+                "duplicate Host header",
+            )
+            .await;
         }
         // `parse_host_port` hands a port-0 authority (`Host: x:0`) back
         // with an empty host, so it dies on the hostname gate below.
@@ -315,8 +417,15 @@ async fn handle_http_inner(
             None => parse_url_host_port(url),
         };
         if !meow_common::is_routable_host(host) {
-            write_bad_request(stream).await?;
-            return Err(format!("request target {url:?} has no valid host").into());
+            return reply_and_continue(
+                stream,
+                &request,
+                400,
+                leftover,
+                carry,
+                "request target has no valid host",
+            )
+            .await;
         }
 
         let mut metadata = Metadata {
@@ -356,13 +465,20 @@ async fn handle_http_inner(
             inner.pre_handle_metadata(&mut metadata),
             meow_tunnel::PreHandleVerdict::Drop
         ) {
-            write_bad_gateway(stream).await?;
-            return Err("unmapped fake-ip destination".into());
+            return reply_and_continue(
+                stream,
+                &request,
+                502,
+                leftover,
+                carry,
+                "unmapped fake-ip destination",
+            )
+            .await;
         }
         let admission = inner.tcp_admission();
         let Some(target) = inner.resolve_proxy_lazy(&mut metadata).await else {
-            write_bad_gateway(stream).await?;
-            return Err("no matching rule".into());
+            return reply_and_continue(stream, &request, 502, leftover, carry, "no matching rule")
+                .await;
         };
 
         info!(
@@ -492,7 +608,7 @@ async fn handle_http_inner(
                                 // close; once response bytes have flowed, appending
                                 // an error would corrupt the stream instead.
                                 if !sent_response_bytes {
-                                    let _ = write_bad_gateway(stream).await;
+                                    let _ = write_go_status(stream, request.version, 502, false, false).await;
                                 }
                             }
                         }
@@ -500,7 +616,12 @@ async fn handle_http_inner(
                     }
                     Err(e) => {
                         warn!("{}:{} HTTP dial error: {}", host, port, e);
-                        write_bad_gateway(stream).await?;
+                        let keep = proxy_connection_keep_alive(&request.headers);
+                        write_go_status(stream, request.version, 502, false, keep).await?;
+                        if keep {
+                            *carry = leftover.clone();
+                            return Ok(true);
+                        }
                     }
                 }
                 Ok::<bool, Box<dyn std::error::Error + Send + Sync>>(false)
@@ -589,6 +710,36 @@ impl<'a> Iterator for CrlfLines<'a> {
     }
 }
 
+/// Go `ParseHTTPVersion`: `HTTP/<digits>.<digits>`; mihomo forwards every
+/// accepted version as HTTP/1.1.
+fn is_http_version(version: &str) -> bool {
+    version.strip_prefix("HTTP/").is_some_and(|rest| {
+        rest.split_once('.').is_some_and(|(major, minor)| {
+            !major.is_empty()
+                && !minor.is_empty()
+                && major.len() <= 9
+                && minor.len() <= 9
+                && major
+                    .bytes()
+                    .chain(minor.bytes())
+                    .all(|b| b.is_ascii_digit())
+        })
+    })
+}
+
+/// Request-head faults mihomo's `ReadRequest` also rejects: the connection
+/// closes without a byte (the 400 pages only exist for the strictness this
+/// listener adds on top: bare LF, ambiguous framing, oversized heads).
+fn closes_silently_like_go(error: &str) -> bool {
+    matches!(
+        error,
+        "invalid HTTP request line"
+            | "HTTP header missing colon"
+            | "invalid HTTP header name"
+            | "invalid Content-Length"
+    )
+}
+
 fn parse_request_head(head: &[u8]) -> Result<RequestHead<'_>, &'static str> {
     if !head.ends_with(b"\r\n\r\n") || has_bare_line_ending(head) {
         return Err("invalid HTTP line ending");
@@ -613,7 +764,7 @@ fn parse_request_head(head: &[u8]) -> Result<RequestHead<'_>, &'static str> {
         || parts.next().is_some()
         || !method.as_bytes().iter().copied().all(is_tchar)
         || !target.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || !is_http_version(version)
     {
         return Err("invalid HTTP request line");
     }
@@ -2416,14 +2567,16 @@ async fn write_bad_request(stream: &mut TcpStream) -> io::Result<()> {
 }
 
 /// Bodyless error response exactly as Go's `http.Response.Write` emits it for
-/// `responseWith(request, code)` + `Close = true`: the request's HTTP version
-/// on the status line, `Connection: close` first, then the (sorted) headers,
-/// then `Content-Length: 0`.
+/// `responseWith(request, code)`: the request's HTTP version on the status
+/// line, then either `Connection: close` (the client did not ask for
+/// `Proxy-Connection: keep-alive`) or the keep-alive trio, the remaining
+/// headers sorted, and `Content-Length: 0`.
 async fn write_go_status(
     stream: &mut TcpStream,
     version: &str,
     code: u16,
     proxy_authenticate: bool,
+    keep: bool,
 ) -> io::Result<()> {
     let text = match code {
         400 => "Bad Request",
@@ -2431,28 +2584,48 @@ async fn write_go_status(
         407 => "Proxy Authentication Required",
         _ => "Bad Gateway",
     };
-    let mut out = String::with_capacity(128);
+    let mut out = String::with_capacity(160);
     out.push_str(version);
     out.push(' ');
     out.push_str(&code.to_string());
     out.push(' ');
     out.push_str(text);
-    out.push_str("\r\nConnection: close\r\n");
-    if proxy_authenticate {
-        out.push_str("Proxy-Authenticate: Basic\r\n");
+    out.push_str("\r\n");
+    if keep {
+        out.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=4\r\n");
+        if proxy_authenticate {
+            out.push_str("Proxy-Authenticate: Basic\r\n");
+        }
+        out.push_str("Proxy-Connection: keep-alive\r\n");
+    } else {
+        out.push_str("Connection: close\r\n");
+        if proxy_authenticate {
+            out.push_str("Proxy-Authenticate: Basic\r\n");
+        }
     }
     out.push_str("Content-Length: 0\r\n\r\n");
     stream.write_all(out.as_bytes()).await
 }
 
-async fn write_bad_gateway(stream: &mut TcpStream) -> io::Result<()> {
-    stream
-        .write_all(
-            b"HTTP/1.1 502 Bad Gateway\r\n\
-              Connection: close\r\n\
-              Content-Length: 0\r\n\r\n",
-        )
-        .await
+/// Answer with Go's bodyless `responseWith` reply and decide whether the
+/// connection serves another request: kept only when the client sent
+/// `Proxy-Connection: keep-alive`.
+async fn reply_and_continue(
+    stream: &mut TcpStream,
+    request: &RequestHead<'_>,
+    code: u16,
+    leftover: Vec<u8>,
+    carry: &mut Vec<u8>,
+    why: &'static str,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let keep = proxy_connection_keep_alive(&request.headers);
+    write_go_status(stream, request.version, code, false, keep).await?;
+    if keep {
+        *carry = leftover;
+        debug!("{why}");
+        return Ok(true);
+    }
+    Err(why.into())
 }
 
 /// Parse an HTTP host token as an IP literal, returning `Some(ip)` when it is
