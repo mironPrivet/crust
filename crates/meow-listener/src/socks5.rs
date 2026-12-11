@@ -82,8 +82,21 @@ pub async fn handle_socks5(
                 debug!("SOCKS5 UDP ASSOCIATE error from {}: {}", src_addr, e);
             }
         }
-        Err(e) => debug!("SOCKS5 error from {}: {}", src_addr, e),
+        Err(e) => {
+            debug!("SOCKS5 error from {}: {}", src_addr, e);
+            close_like_go(&stream);
+        }
     }
+}
+
+/// Discard whatever the client already sent before the connection closes.
+/// mihomo reads through a 4 KiB `bufio.Reader`, so a client that pipelined
+/// its handshake has nothing left in the kernel buffer when mihomo closes
+/// and sees a clean FIN; closing a socket with unread bytes would send an
+/// RST instead.
+fn close_like_go(stream: &TcpStream) {
+    let mut sink = [0u8; 4096];
+    while matches!(stream.try_read(&mut sink), Ok(n) if n > 0) {}
 }
 
 /// Outcome of the SOCKS5 handshake: a CONNECT was fully relayed, or the client
@@ -138,24 +151,31 @@ async fn handle_socks5_inner(
     let in_user: Option<String> = if configured.is_some() || always_valid {
         stream.write_all(&[SOCKS5_VERSION, USER_PASS_AUTH]).await?;
 
-        // RFC 1929 sub-negotiation: [0x01, ulen, user..., plen, pass...]
-        let mut sub_ver = [0u8; 1];
-        read_exact_before(stream, &mut sub_ver, deadline).await?;
-        if sub_ver[0] != 0x01 {
-            return Err("invalid auth sub-negotiation version".into());
+        // RFC 1929 sub-negotiation, read like mihomo: the version byte is not
+        // checked, a zero-length username or password is `01 01` (so a user
+        // with an empty password can never log in over SOCKS5), and the
+        // password length is only read once the username has been.
+        let mut sub = [0u8; 2];
+        read_exact_before(stream, &mut sub, deadline).await?;
+        let ulen = sub[1] as usize;
+        if ulen == 0 {
+            stream.write_all(&[0x01, 0x01]).await?;
+            return Err("SOCKS5 auth failed: empty username".into());
         }
         // Borrow username/password from stack buffers; the username is only
         // copied to the heap after a successful verify (audit #182 — the
         // failure/empty path previously allocated two Strings regardless).
-        let mut ulen = [0u8; 1];
-        read_exact_before(stream, &mut ulen, deadline).await?;
         let mut user_buf = [0u8; 255];
-        read_exact_before(stream, &mut user_buf[..ulen[0] as usize], deadline).await?;
+        read_exact_before(stream, &mut user_buf[..ulen], deadline).await?;
         let mut plen = [0u8; 1];
         read_exact_before(stream, &mut plen, deadline).await?;
+        if plen[0] == 0 {
+            stream.write_all(&[0x01, 0x01]).await?;
+            return Err("SOCKS5 auth failed: empty password".into());
+        }
         let mut pass_buf = [0u8; 255];
         read_exact_before(stream, &mut pass_buf[..plen[0] as usize], deadline).await?;
-        let Ok(username) = std::str::from_utf8(&user_buf[..ulen[0] as usize]) else {
+        let Ok(username) = std::str::from_utf8(&user_buf[..ulen]) else {
             stream.write_all(&[0x01, 0x01]).await?;
             return Err("invalid SOCKS5 username encoding".into());
         };
@@ -178,11 +198,10 @@ async fn handle_socks5_inner(
     };
 
     // 2. Request
+    // mihomo reads `VER CMD RSV` as three opaque bytes: neither VER nor RSV
+    // is checked (LS-05), the address is read before CMD is looked at.
     let mut req = [0u8; 4];
     read_exact_before(stream, &mut req, deadline).await?;
-    if req[0] != SOCKS5_VERSION {
-        return Err("invalid SOCKS version in request".into());
-    }
 
     let cmd = req[1];
     let atyp = req[3];
@@ -200,9 +219,8 @@ async fn handle_socks5_inner(
     }
 
     if cmd != CMD_CONNECT {
-        // Send command not supported
-        let reply = [SOCKS5_VERSION, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
-        stream.write_all(&reply).await?;
+        // mihomo answers BIND and unknown commands with nothing at all: the
+        // connection just closes (`ErrCommandNotSupported`, no REP written).
         return Err(format!("unsupported SOCKS5 command: {cmd}").into());
     }
 
@@ -284,23 +302,40 @@ fn gate_domain(host: &str) -> DomainGate {
     }
 }
 
+/// `05 00 00 ATYP BND.ADDR BND.PORT`: mihomo reports the address the client
+/// connected to (the TCP `LocalAddr`) as BND, not zeros.
 async fn write_success_reply(
     stream: &mut TcpStream,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let reply = [
-        SOCKS5_VERSION,
-        REP_SUCCESS,
-        0x00,
-        ATYP_IPV4,
-        0,
-        0,
-        0,
-        0, // Bind addr
-        0,
-        0, // Bind port
-    ];
+    let reply = success_reply(stream.local_addr().ok());
     stream.write_all(&reply).await?;
     Ok(())
+}
+
+fn success_reply(local: Option<SocketAddr>) -> Vec<u8> {
+    let mut reply = vec![SOCKS5_VERSION, REP_SUCCESS, 0x00];
+    match local {
+        Some(addr) => {
+            // `net.IP.To4()` also folds a v4-mapped v6 address.
+            let ip = match addr.ip() {
+                IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+                v4 => v4,
+            };
+            match ip {
+                IpAddr::V4(v4) => {
+                    reply.push(ATYP_IPV4);
+                    reply.extend_from_slice(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    reply.push(ATYP_IPV6);
+                    reply.extend_from_slice(&v6.octets());
+                }
+            }
+            reply.extend_from_slice(&addr.port().to_be_bytes());
+        }
+        None => reply.extend_from_slice(&[ATYP_IPV4, 0, 0, 0, 0, 0, 0]),
+    }
+    reply
 }
 
 /// Shared tail of a SOCKS CONNECT (v4/4a/5): the handshake reply is already
@@ -392,6 +427,7 @@ pub async fn handle_socks4(
     .await
     {
         debug!("SOCKS4 error from {}: {}", src_addr, e);
+        close_like_go(&stream);
     }
 }
 
