@@ -160,6 +160,10 @@ pub struct Config {
 /// A single parsed entry from the top-level `tunnels:` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelForwardConfig {
+    /// Listener name for `IN-NAME` rules: the `listeners:` entry's name for a
+    /// `type: tunnel` listener, `None` for a top-level `tunnels:` line (the
+    /// app names those `tunnel-<index>`).
+    pub name: Option<String>,
     pub tcp: bool,
     pub udp: bool,
     pub address: std::net::SocketAddr,
@@ -230,10 +234,17 @@ fn parse_tunnel_networks<'a>(
 
 /// Parse the top-level `tunnels:` section into [`TunnelForwardConfig`] entries.
 pub fn parse_tunnels(raw: &raw::RawConfig) -> anyhow::Result<Vec<TunnelForwardConfig>> {
+    let mut out = Vec::new();
+    // `listeners:` entries of `type: tunnel` (mihomo's `TunnelOption`).
+    let (default_bind, _) = listener_bind_inputs(raw);
+    for raw_l in raw.listeners.as_deref().unwrap_or(&[]) {
+        if raw_l.listener_type.eq_ignore_ascii_case("tunnel") {
+            out.extend(tunnel_listener_forwards(raw_l, &default_bind)?);
+        }
+    }
     let Some(entries) = raw.tunnels.as_deref() else {
-        return Ok(Vec::new());
+        return Ok(out);
     };
-    let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
         match entry {
             raw::RawTunnelEntry::String(s) => {
@@ -252,6 +263,7 @@ pub fn parse_tunnels(raw: &raw::RawConfig) -> anyhow::Result<Vec<TunnelForwardCo
                     .filter(|p| !p.is_empty())
                     .map(str::to_string);
                 out.push(TunnelForwardConfig {
+                    name: None,
                     tcp,
                     udp,
                     address,
@@ -277,6 +289,7 @@ pub fn parse_tunnels(raw: &raw::RawConfig) -> anyhow::Result<Vec<TunnelForwardCo
                     .filter(|p| !p.is_empty())
                     .map(str::to_string);
                 out.push(TunnelForwardConfig {
+                    name: None,
                     tcp,
                     udp,
                     address,
@@ -6618,14 +6631,23 @@ fn parse_listener_spec(
                     raw_l.name
                 );
             }
-            if udp && firewall {
-                anyhow::bail!(
-                    "listeners[{}]: `udp: true` requires `firewall: false` — meow does \
-                     not manage UDP TPROXY rules/policy routing (managed mode only \
-                     installs host TCP REDIRECT); install the UDP rules externally",
+            // mihomo's tproxy defaults to `udp: true` and loads either way, so
+            // refusing the config would stop a working mihomo file from
+            // starting at all. The managed firewall cannot express UDP TPROXY
+            // policy routing, so the listener runs TCP-only and says so.
+            let udp = if udp && firewall {
+                warn!(
+                    "listeners[{}]: `udp: true` ignored — meow's managed firewall \
+                     (`firewall: true`, the default) installs host TCP REDIRECT only \
+                     and does not manage UDP TPROXY rules/policy routing; this \
+                     listener serves TCP only. Set `firewall: false` and install the \
+                     UDP rules externally to serve UDP",
                     raw_l.name
                 );
-            }
+                false
+            } else {
+                udp
+            };
             let udp_timeout = match raw_l.udp_timeout {
                 Some(0) => anyhow::bail!(
                     "listeners[{}].udp-timeout: must be at least 1 second",
@@ -7085,9 +7107,17 @@ fn resolve_multi_listener_binds(
                 raw_l.name
             );
         }
-        let (listen, port) = resolve_listener_bind(segment, raw_l.port)
-            .map_err(|e| anyhow::anyhow!("listeners[{}].listen: {e}", raw_l.name))?;
-        addresses.push(ListenerBind { listen, port });
+        // A `port:` range list binds every port on every address, like
+        // mihomo's `Base.RawAddress`.
+        let ports: Vec<Option<u16>> = match raw_l.port.as_ref().map(raw::RawListenerPort::ports) {
+            Some(list) if list.len() > 1 => list.iter().map(|p| Some(*p)).collect(),
+            _ => vec![raw_l.single_port()],
+        };
+        for port in ports {
+            let (listen, port) = resolve_listener_bind(segment, port)
+                .map_err(|e| anyhow::anyhow!("listeners[{}].listen: {e}", raw_l.name))?;
+            addresses.push(ListenerBind { listen, port });
+        }
     }
     // `::1` and `0:0:0:0:0:0:0:1` are the same bind; comparison goes
     // through `IpAddr` so non-canonical spellings still collide.
@@ -9455,6 +9485,136 @@ pub fn resolve_tcp_idle_timeout(
     }
 }
 
+/// Go listener types (`listener/parse.go`) crust parses but has no server for.
+/// Go accepts a config that declares them, so crust loads it too: the entry
+/// is validated for the keys Go requires, warned about once and skipped.
+const ACCEPTED_NOT_SERVED_LISTENER_TYPES: &[(&str, &[&str])] = &[
+    ("snell", &["psk"]),
+    ("vmess", &["users"]),
+    ("trojan", &["users"]),
+    ("hysteria2", &["certificate", "private-key"]),
+    ("hysteria2-realm", &["token"]),
+    ("tuic", &["certificate", "private-key"]),
+    ("shadowquic", &["jls-upstream"]),
+    ("mieru", &["transport", "users"]),
+    ("sudoku", &["key"]),
+    ("trusttunnel", &["certificate", "private-key"]),
+];
+
+/// `Some(required keys)` when `listener_type` is an accepted-but-not-served
+/// Go type.
+fn unserved_listener_required_keys(listener_type: &str) -> Option<&'static [&'static str]> {
+    let lower = listener_type.to_ascii_lowercase();
+    ACCEPTED_NOT_SERVED_LISTENER_TYPES
+        .iter()
+        .find(|(name, _)| *name == lower)
+        .map(|(_, keys)| *keys)
+}
+
+fn listener_has_key(raw_l: &raw::RawListener, key: &str) -> bool {
+    match key {
+        "users" => raw_l.users.is_some(),
+        "certificate" => raw_l.certificate.is_some(),
+        "private-key" => raw_l.private_key.is_some(),
+        other => raw_l.extra.contains_key(other),
+    }
+}
+
+/// Go's decoder fails a listener whose non-`omitempty` keys are absent
+/// (`'' has unset fields: ...`); do the same for the not-served types.
+fn check_unserved_listener(
+    raw_l: &raw::RawListener,
+    required: &[&str],
+) -> Result<(), anyhow::Error> {
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|k| !listener_has_key(raw_l, k))
+        .collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "listeners[{}]: '' has unset fields: {}",
+            raw_l.name,
+            missing.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Resolve a `type: tunnel` listener (`listener/inbound/tunnel.go`) into the
+/// same forwards the top-level `tunnels:` section builds: `network` (list of
+/// `tcp`/`udp`) and `target` are required, `port` may be a range list, and
+/// each port forwards to `target`.
+fn tunnel_listener_forwards(
+    raw_l: &raw::RawListener,
+    default_bind: &str,
+) -> Result<Vec<TunnelForwardConfig>, anyhow::Error> {
+    check_unserved_listener(raw_l, &["network", "target"])?;
+    let network = raw_l.extra.get("network").map(|v| &v.0);
+    let networks: Vec<String> = match network {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|v| match v {
+                serde_json::Value::String(s) => Ok(s.clone()),
+                other => Err(anyhow::anyhow!(
+                    "listeners[{}].network: entries must be strings, got {other}",
+                    raw_l.name
+                )),
+            })
+            .collect::<Result<_, _>>()?,
+        _ => anyhow::bail!("listeners[{}].network: 'network' is not a slice", raw_l.name),
+    };
+    let (mut tcp, mut udp) = (false, false);
+    for n in &networks {
+        match n.as_str() {
+            "tcp" => tcp = true,
+            "udp" => udp = true,
+            // Go: `unknown network type: %s, passed` — the entry is skipped.
+            other => warn!(
+                "listeners[{}].network: unknown network type '{other}' ignored",
+                raw_l.name
+            ),
+        }
+    }
+    let target = match raw_l.extra.get("target").map(|v| &v.0) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => anyhow::bail!("listeners[{}].target: must be a string", raw_l.name),
+    };
+    let (target_host, target_ip, target_port) = parse_tunnel_target(&target)
+        .map_err(|e| anyhow::anyhow!("listeners[{}].target: {e}", raw_l.name))?;
+    let listen = raw_l.listen.as_deref().unwrap_or(default_bind);
+    let ip: std::net::IpAddr = listen.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "listeners[{}].listen: invalid bind address '{listen}'",
+            raw_l.name
+        )
+    })?;
+    let ports: Vec<u16> = match raw_l.port.as_ref().map(raw::RawListenerPort::ports) {
+        Some(p) if !p.is_empty() => p.to_vec(),
+        _ => vec![0],
+    };
+    let proxy = raw_l
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    Ok(ports
+        .into_iter()
+        .map(|port| TunnelForwardConfig {
+            name: Some(raw_l.name.clone()),
+            tcp,
+            udp,
+            address: std::net::SocketAddr::new(ip, port),
+            target_host: target_host.clone(),
+            target_ip,
+            target_port,
+            proxy: proxy.clone(),
+        })
+        .collect())
+}
+
 /// Build the authoritative list of named listeners from the raw config.
 /// Merges shorthand fields with the `listeners:` array and validates:
 ///   - No duplicate ports (Class A per ADR-0002)
@@ -9633,6 +9793,7 @@ fn build_named_listeners(
 
     // Explicit `listeners:` entries
     let mut named_tun_seen: Option<String> = None;
+    let mut range_siblings: Vec<NamedListener> = Vec::new();
     for raw_l in raw.listeners.as_deref().unwrap_or(&[]) {
         // `type: redir` lowers to a `TProxy` spec, which erases its origin —
         // the listen-default and warn-dedupe branches below still need it.
@@ -9641,6 +9802,49 @@ fn build_named_listeners(
         // silently-dead access guard — hard error before `warn_extra`
         // can mislabel them unrecognized.
         check_listener_acl_placement(raw_l)?;
+        // Go listener types crust has no server for: accept like Go, warn,
+        // skip. `type: tunnel` is served through the `tunnels:` machinery.
+        let is_tunnel = raw_l.listener_type.eq_ignore_ascii_case("tunnel");
+        if is_tunnel || unserved_listener_required_keys(&raw_l.listener_type).is_some() {
+            if raw
+                .listeners
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter(|l| l.name == raw_l.name)
+                .count()
+                > 1
+            {
+                anyhow::bail!(
+                    "listener name '{}' already defined (duplicate name, Class A per ADR-0002)",
+                    raw_l.name
+                );
+            }
+            if is_tunnel {
+                tunnel_listener_forwards(raw_l, default_bind)?;
+                let mut rest = raw_l.extra.clone();
+                rest.remove("network");
+                rest.remove("target");
+                validation::warn_extra(&format!("listener '{}'", raw_l.name), &rest);
+                if raw_l.rule.as_deref().is_some_and(|r| !r.is_empty()) {
+                    warn!(
+                        "listeners[{}].rule: not applied to `type: tunnel` (the forward honours `proxy:` only)",
+                        raw_l.name
+                    );
+                }
+            } else {
+                check_unserved_listener(
+                    raw_l,
+                    unserved_listener_required_keys(&raw_l.listener_type).unwrap_or(&[]),
+                )?;
+                warn!(
+                    "listeners[{}]: `type: {}` is accepted like mihomo but crust has no \
+                     {} inbound; the listener is NOT started",
+                    raw_l.name, raw_l.listener_type, raw_l.listener_type
+                );
+            }
+            continue;
+        }
         // `type: tun` — a named TUN device, not a socket listener: it owns
         // no port/listen and stays out of the socket-port registry, but it
         // does share the name-uniqueness check (upstream `parseListeners`
@@ -10018,7 +10222,7 @@ fn build_named_listeners(
         let (listen, port) = match &spec {
             ListenerSpec::Anytls(cfg) => (cfg.addresses[0].listen.clone(), cfg.addresses[0].port),
             ListenerSpec::Vless(cfg) => (cfg.addresses[0].listen.clone(), cfg.addresses[0].port),
-            _ => resolve_listener_bind(listen_raw, raw_l.port)?,
+            _ => resolve_listener_bind(listen_raw, raw_l.single_port())?,
         };
         // `listeners[].rule` selects a `sub-rules:` block BY NAME — not a
         // rule-provider and not an `IN-NAME` rule (upstream
@@ -10087,11 +10291,32 @@ fn build_named_listeners(
         };
         // Every port a multi-address `type: anytls`/`type: vless` binds
         // must join the duplicate-port registry, not just the primary one.
-        let extra_ports: Vec<u16> = match &spec {
+        let mut extra_ports: Vec<u16> = match &spec {
             ListenerSpec::Anytls(cfg) => cfg.addresses[1..].iter().map(|a| a.port).collect(),
             ListenerSpec::Vless(cfg) => cfg.addresses[1..].iter().map(|a| a.port).collect(),
             _ => Vec::new(),
         };
+        // `port: 10000-10010` on a single-socket type: one instance per
+        // port, all under the listener's name (`IN-NAME` matches them all).
+        // anytls/vless already folded the range into their `addresses`.
+        let range_ports: Vec<u16> = match (&spec, raw_l.port.as_ref()) {
+            (ListenerSpec::Anytls(_) | ListenerSpec::Vless(_), _) => Vec::new(),
+            (_, Some(p)) if p.ports().len() > 1 => p.ports()[1..].to_vec(),
+            _ => Vec::new(),
+        };
+        extra_ports.extend(range_ports.iter().copied());
+        for sibling_port in &range_ports {
+            range_siblings.push(NamedListener {
+                name: raw_l.name.clone(),
+                spec: spec.clone(),
+                port: *sibling_port,
+                listen: listen.clone(),
+                max_connections,
+                route_override: route_override.clone(),
+                routing_mark,
+                users: users.clone(),
+            });
+        }
         add(
             &raw_l.name,
             spec,
@@ -10105,6 +10330,17 @@ fn build_named_listeners(
         )?;
     }
 
+    // Range siblings share their listener's name (checked once by `add`) and
+    // follow their primary in declaration order.
+    for sibling in range_siblings {
+        let at = result
+            .iter()
+            .rposition(|l| l.name == sibling.name)
+            .map_or(result.len(), |i| i + 1);
+        result.insert(at, sibling);
+    }
+    // Go names a `type: tunnel` entry's flows after the listener (`IN-NAME`);
+    // the forwards are served through `Config::tunnels`, one per port.
     Ok(result)
 }
 

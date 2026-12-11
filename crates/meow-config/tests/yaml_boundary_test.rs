@@ -580,7 +580,7 @@ listeners:
     assert_eq!(listeners.len(), 1);
     assert_eq!(listeners[0].name, "in-mixed");
     assert_eq!(listeners[0].listener_type, "mixed");
-    assert_eq!(listeners[0].port, Some(17890));
+    assert_eq!(listeners[0].single_port(), Some(17890));
 }
 
 // ── PR #827 review pins ──────────────────────────────────────────────────
@@ -825,7 +825,7 @@ fn typed_errors_carry_line_column_and_field_path() {
     let doc = "listeners:\n  - name: l\n    type: mixed\n    port: nope\n";
     let err = meow_config::parse_raw_yaml(doc).unwrap_err().to_string();
     assert!(
-        err.contains("listeners[0].port") && err.contains("invalid u16"),
+        err.contains("listeners[0].port") && err.contains("invalid range"),
         "expected the `[i]`-indexed field path, got: {err}"
     );
 }

@@ -2507,7 +2507,7 @@ async fn run(
         .max_connections
         .unwrap_or(meow_listener::tunnel::DEFAULT_MAX_CONNECTIONS);
     for (idx, tf) in config.tunnels.iter().enumerate() {
-        let name = format!("tunnel-{idx}");
+        let name = tf.name.clone().unwrap_or_else(|| format!("tunnel-{idx}"));
         let spec = meow_listener::TunnelForwardListener::new(
             tf.tcp,
             tf.udp,

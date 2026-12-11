@@ -2630,12 +2630,11 @@ listeners:
     assert_eq!(udp_timeout, 120);
 }
 
-/// `udp: true` without `firewall: false` is a hard error — the managed
-/// firewall only installs host TCP REDIRECT rules and cannot express UDP
-/// TPROXY policy routing, so silently degrading to TCP-only is not an
-/// option.
+/// CF-03: mihomo's tproxy loads with `udp: true` whatever the firewall mode.
+/// The managed firewall cannot install UDP TPROXY rules, so crust keeps the
+/// config loadable, warns, and serves TCP only (never a silent UDP promise).
 #[tokio::test]
-async fn test_tproxy_udp_requires_external_firewall() {
+async fn test_tproxy_udp_with_managed_firewall_degrades_to_tcp() {
     for firewall_line in ["", "    firewall: true\n"] {
         let yaml = format!(
             r#"
@@ -2646,13 +2645,21 @@ listeners:
 {firewall_line}    udp: true
 "#
         );
-        let err = load_config_from_str(&yaml)
+        let config = load_config_from_str(&yaml)
             .await
-            .err()
-            .expect("udp: true with managed firewall must fail");
+            .expect("udp: true with managed firewall must load");
+        let l = &config.listeners.named[0];
         assert!(
-            err.to_string().contains("firewall: false"),
-            "error must name the required setting, got: {err}"
+            matches!(
+                l.spec,
+                meow_config::ListenerSpec::TProxy {
+                    udp: false,
+                    firewall: true,
+                    ..
+                }
+            ),
+            "{:?}",
+            l.spec
         );
     }
 }
@@ -6528,4 +6535,65 @@ async fn quoted_numeric_proxy_fields_load_like_go() {
     let yaml = "proxies:\n  - {name: a, type: ss, server: 1.1.1.1, port: '8388', cipher: aes-128-gcm, password: 123456, udp: 1}\nrules:\n  - MATCH,a\n";
     let config = load_config_from_str(yaml).await.expect("quoted port loads");
     assert!(config.proxies.contains_key("a"));
+}
+
+// ── CF-03: listener port ranges and Go listener types ───────────────────
+
+/// `port: 10000-10002` and comma lists are mihomo `NewUnsignedRanges`
+/// syntax: one inbound per port under the listener's name.
+#[tokio::test]
+async fn listener_port_ranges_expand_like_go() {
+    let yaml = "listeners:\n  - {name: r, type: mixed, listen: 127.0.0.1, port: '30000-30002'}\n  - {name: c, type: http, listen: 127.0.0.1, port: '30010,30012'}\n  - {name: n, type: socks, listen: 127.0.0.1, port: 30020}\n";
+    let config = load_config_from_str(yaml).await.expect("ranges load");
+    let ports = |name: &str| -> Vec<u16> {
+        config
+            .listeners
+            .named
+            .iter()
+            .filter(|l| l.name == name)
+            .map(|l| l.port)
+            .collect()
+    };
+    assert_eq!(ports("r"), [30000, 30001, 30002]);
+    assert_eq!(ports("c"), [30010, 30012]);
+    assert_eq!(ports("n"), [30020]);
+    // A range colliding with another listener's port is still a duplicate.
+    let dup = "listeners:\n  - {name: r, type: mixed, listen: 127.0.0.1, port: '30000-30002'}\n  - {name: n, type: socks, listen: 127.0.0.1, port: 30001}\n";
+    assert!(load_config_from_str(dup).await.is_err());
+    // Garbage is a config error, as in Go ("invalid range").
+    let bad = "listeners:\n  - {name: r, type: mixed, port: 'abc'}\n";
+    assert!(load_config_from_str(bad).await.is_err());
+}
+
+/// `type: tunnel` is served through the `tunnels:` machinery; `network` and
+/// `target` are required exactly like `TunnelOption`.
+#[tokio::test]
+async fn tunnel_listener_becomes_a_forward() {
+    let yaml = "listeners:\n  - {name: t, type: tunnel, listen: 127.0.0.1, port: '31000-31001', network: [tcp, udp], target: '1.1.1.1:53', proxy: DIRECT}\n";
+    let config = load_config_from_str(yaml).await.expect("tunnel loads");
+    assert_eq!(config.tunnels.len(), 2);
+    let t = &config.tunnels[1];
+    assert_eq!(t.name.as_deref(), Some("t"));
+    assert!(t.tcp && t.udp);
+    assert_eq!(t.address.port(), 31001);
+    assert_eq!(t.target_port, 53);
+    assert_eq!(t.proxy.as_deref(), Some("DIRECT"));
+    let no_target = "listeners:\n  - {name: t, type: tunnel, port: 0, network: [tcp]}\n";
+    let err = load_config_from_str(no_target).await.err().unwrap();
+    assert!(err.to_string().contains("unset fields: target"), "{err}");
+}
+
+/// Go listener types without a crust server load (warn + skip) instead of
+/// stopping the whole config; Go's required keys still fail them.
+#[tokio::test]
+async fn unserved_go_listener_types_load_and_are_skipped() {
+    let yaml = "listeners:\n  - {name: v, type: vmess, port: 0, users: [{username: a, uuid: 11111111-1111-1111-1111-111111111111, alterId: 0}]}\n  - {name: t, type: trojan, port: 0, users: [{username: a, password: b}]}\n  - {name: h, type: hysteria2, port: 0, certificate: c, private-key: k, users: {a: b}}\n  - {name: s, type: snell, port: 0, psk: x}\n  - {name: m, type: mixed, port: 0}\n";
+    let config = load_config_from_str(yaml).await.expect("loads");
+    let names: Vec<&str> = config.listeners.named.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["m"], "only the served type is started");
+    let missing = "listeners:\n  - {name: v, type: vmess, port: 0}\n";
+    let err = load_config_from_str(missing).await.err().unwrap();
+    assert!(err.to_string().contains("unset fields: users"), "{err}");
+    let dup = "listeners:\n  - {name: v, type: vmess, port: 0, users: []}\n  - {name: v, type: mixed, port: 0}\n";
+    assert!(load_config_from_str(dup).await.is_err(), "duplicate name");
 }

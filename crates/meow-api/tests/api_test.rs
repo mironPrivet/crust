@@ -10552,14 +10552,14 @@ async fn put_configs_invalid_listeners_rejected_before_commit() {
     use base64::Engine as _;
     let state = test_state(test_raw_config());
 
-    // `udp: true` without `firewall: false` fails `build_named_listeners`.
+    // `transparent: true` with the managed firewall fails `build_named_listeners`.
     let yaml = concat!(
         "mode: rule\n",
         "listeners:\n",
         "  - name: tp\n",
         "    type: tproxy\n",
         "    port: 7895\n",
-        "    udp: true\n",
+        "    transparent: true\n",
         "rules:\n",
         "  - MATCH,DIRECT\n",
     );

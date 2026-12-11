@@ -1393,6 +1393,137 @@ pub enum RawAutoRoute {
     Mode(String),
 }
 
+/// `listeners[].port` the way mihomo reads it (`utils.NewUnsignedRanges`):
+/// a number or a string of ranges — `7890`, `10000-10010`, `7890,7891`,
+/// `7890/7891-7893`; empty or `*` means no explicit port. Go listens on
+/// every port in the list; the expanded list is kept in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawListenerPort {
+    text: String,
+    ports: Vec<u16>,
+}
+
+/// Go has no cap besides "at most 28 ranges"; a range such as `1-65535`
+/// would open tens of thousands of sockets, so crust refuses past this.
+pub const MAX_LISTENER_PORTS: usize = 4096;
+
+impl RawListenerPort {
+    /// Parse Go's range-list syntax.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed == "*" {
+            return Ok(Self {
+                text: text.to_string(),
+                ports: Vec::new(),
+            });
+        }
+        let unified = trimmed.replace(',', "/");
+        let items: Vec<&str> = unified.split('/').collect();
+        if items.len() > 28 {
+            return Err("too many ranges to use, maximum support 28 ranges".to_string());
+        }
+        let one = |s: &str| -> Result<u16, String> {
+            let s = s.trim_matches(|c| c == '[' || c == ']' || c == ' ');
+            let v: u64 = s.parse().map_err(|_| format!("invalid range: {trimmed}"))?;
+            u16::try_from(v).map_err(|_| format!("port {v} exceeds 65535"))
+        };
+        let mut ports = Vec::new();
+        for item in items {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = item.split('-').collect();
+            let (lo, hi) = match parts.as_slice() {
+                [a] => {
+                    let a = one(a)?;
+                    (a, a)
+                }
+                [a, b] => {
+                    let (a, b) = (one(a)?, one(b)?);
+                    (a.min(b), a.max(b))
+                }
+                _ => return Err(format!("invalid range: {item}")),
+            };
+            for p in lo..=hi {
+                if ports.len() >= MAX_LISTENER_PORTS {
+                    return Err(format!(
+                        "port list expands beyond {MAX_LISTENER_PORTS} ports"
+                    ));
+                }
+                ports.push(p);
+            }
+        }
+        Ok(Self {
+            text: text.to_string(),
+            ports,
+        })
+    }
+
+    /// Every port in written order; empty when the key said `""`/`*`.
+    pub fn ports(&self) -> &[u16] {
+        &self.ports
+    }
+
+    /// The first port, the one a single-socket listener binds.
+    pub fn first(&self) -> Option<u16> {
+        self.ports.first().copied()
+    }
+}
+
+impl RawListener {
+    /// The single port a one-socket listener binds: the first port of
+    /// `port:`, `None` when the key is absent or `""`/`*`.
+    pub fn single_port(&self) -> Option<u16> {
+        self.port.as_ref().and_then(RawListenerPort::first)
+    }
+}
+
+impl From<u16> for RawListenerPort {
+    fn from(p: u16) -> Self {
+        Self {
+            text: p.to_string(),
+            ports: vec![p],
+        }
+    }
+}
+
+impl Serialize for RawListenerPort {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match (self.ports.as_slice(), self.text.trim().parse::<u16>()) {
+            ([_], Ok(n)) => s.serialize_u16(n),
+            _ => s.serialize_str(&self.text),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RawListenerPort {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{self, Visitor};
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = RawListenerPort;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a port number or a port range list such as \"10000-10010,10020\"")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                u16::try_from(v)
+                    .map(RawListenerPort::from)
+                    .map_err(|_| E::custom(format!("port {v} exceeds 65535")))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u16::try_from(v)
+                    .map(RawListenerPort::from)
+                    .map_err(|_| E::custom(format!("invalid port {v}")))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                RawListenerPort::parse(v).map_err(E::custom)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 /// One entry in the `listeners:` array.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -1403,7 +1534,7 @@ pub struct RawListener {
     /// Optional when `listen` is a `host:port` socket address. `0` (or omitted
     /// with no port in `listen`) means the OS assigns an ephemeral port at bind.
     #[serde(default)]
-    pub port: Option<u16>,
+    pub port: Option<RawListenerPort>,
     pub listen: Option<String>,
     pub tproxy_sni: Option<bool>,
     /// `tproxy` listeners only: whether meow installs and owns the platform
