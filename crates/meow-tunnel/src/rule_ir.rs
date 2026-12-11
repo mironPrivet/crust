@@ -256,6 +256,14 @@ struct MatchInput<'a> {
     /// paths never consult it — `Default` (nothing actionable) is their
     /// value.
     gate: DemandGate,
+    /// mihomo resolves a domain flow's `DstIP` lazily from the first rule
+    /// that asks for it (`helper.ResolveIP`), so every rule *before* that
+    /// one evaluated against an unresolved flow — a `no-resolve` IP rule
+    /// above it must not see the address. Rules whose source index is
+    /// `< ip_floor` are evaluated against `early` (the same flow without
+    /// `dst_ip`); later rules see `metadata`. `ip_floor == 0` disables it.
+    early: Option<&'a Metadata>,
+    ip_floor: usize,
 }
 
 /// Control-flow result of one scan pass over a slot range.
@@ -810,6 +818,21 @@ impl CompiledRuleSet {
         probe: &dyn TargetProbe,
         gate: DemandGate,
     ) -> LazyMatchOutcome<'a> {
+        self.match_rules_lazy_view(metadata, None, rules, probe, gate)
+    }
+
+    /// [`Self::match_rules_lazy`] with mihomo's lazy-`DstIP` visibility:
+    /// `early = Some((floor, view))` evaluates every rule whose source
+    /// index is below `floor` against `view` (the flow as it was before
+    /// its destination was resolved) and the rest against `metadata`.
+    pub fn match_rules_lazy_view<'a>(
+        &'a self,
+        metadata: &Metadata,
+        early: Option<(usize, &Metadata)>,
+        rules: &'a [Box<dyn Rule>],
+        probe: &dyn TargetProbe,
+        gate: DemandGate,
+    ) -> LazyMatchOutcome<'a> {
         debug_assert_eq!(
             self.source_rule_count,
             rules.len(),
@@ -826,7 +849,9 @@ impl CompiledRuleSet {
             let mut on_missing = |m: CompiledMatchResult<'a>| skipped.push(m);
 
             let helper = RuleMatchHelper;
-            let input = MatchInput::new(metadata).with_gate(gate);
+            let input = MatchInput::new(metadata)
+                .with_gate(gate)
+                .with_early_view(early);
             'scan: {
                 if self.execution_plan == ExecutionPlan::LinearScan {
                     break 'scan match self.scan_range_ctl::<true, true>(
@@ -1037,6 +1062,20 @@ impl CompiledRuleSet {
     ) -> ScanOutcome<'a> {
         let start = range.start;
         for (offset, slot) in self.slots[range].iter().enumerate() {
+            let early_input;
+            let input = match input.early {
+                Some(early) if STOP_ON_DEMAND && slot.rule_index() < input.ip_floor => {
+                    early_input = MatchInput {
+                        metadata: early,
+                        host: input.host,
+                        gate: input.gate,
+                        early: None,
+                        ip_floor: 0,
+                    };
+                    &early_input
+                }
+                _ => input,
+            };
             if STOP_ON_DEMAND {
                 if let Some((needs_ip, needs_process)) = slot_blocked(slot, input) {
                     return ScanOutcome::Blocked {
@@ -1205,7 +1244,19 @@ impl<'a> MatchInput<'a> {
             metadata,
             host: metadata.rule_host(),
             gate: DemandGate::default(),
+            early: None,
+            ip_floor: 0,
         }
+    }
+
+    /// Rules with a source index below `floor` read `early` instead of the
+    /// resolved metadata — see [`MatchInput::early`].
+    fn with_early_view(mut self, early: Option<(usize, &'a Metadata)>) -> Self {
+        if let Some((floor, early)) = early {
+            self.early = Some(early);
+            self.ip_floor = floor;
+        }
+        self
     }
 
     /// The input with its demand gate set — [`Self::match_rules_lazy`]'s

@@ -1128,8 +1128,19 @@ impl TunnelInner {
         // copy so the scan sees it without a second OS walk.
         let mut enriched = stored_process_clone(metadata);
         let rematch = std::cell::Cell::new(None);
+        // mihomo resolves `DstIP` lazily from the first rule that asks for
+        // it, so rules above that one never saw the address: a `no-resolve`
+        // IP rule up there must stay a miss for a domain flow. Remember the
+        // rule that triggered the resolve and hide the address from every
+        // rule before it on the following scans.
+        let mut ip_floor: Option<usize> = None;
         loop {
             let input = enriched.as_ref().unwrap_or(&*metadata);
+            let early_view = ip_floor.map(|floor| {
+                let mut view = input.clone();
+                view.dst_ip = None;
+                (floor, view)
+            });
             let gate = DemandGate {
                 ip: allow_ip && !*ip_attempted,
                 process: process_mode != ProcessLookupMode::Off
@@ -1138,8 +1149,9 @@ impl TunnelInner {
             // Bind the outcome first: the probe's `&Cell` would otherwise
             // live as a match scrutinee temporary across the enrichment
             // awaits below, and `&Cell` is not `Send`.
-            let outcome = scan.compiled.match_rules_lazy(
+            let outcome = scan.compiled.match_rules_lazy_view(
                 input,
+                early_view.as_ref().map(|(floor, view)| (*floor, view)),
                 scan.rules,
                 &Self::target_probe(route, input, scan.stats, scan.fail_closed_udp, &rematch),
                 gate,
@@ -1197,6 +1209,7 @@ impl TunnelInner {
                             if let Some(working) = enriched.as_mut() {
                                 working.dst_ip = Some(real_ip);
                             }
+                            ip_floor = Some(blocked_rule);
                         } else {
                             conn_note!(
                                 Rule,
@@ -6112,6 +6125,64 @@ sub-rules:
                 ))),
                 "the lookup ran once, inside the pass that demanded it"
             );
+        }
+
+        /// mihomo resolves `DstIP` lazily from the first rule that asks
+        /// for it: a `no-resolve` IP rule *above* that rule never sees the
+        /// address of a domain flow (RT-03), while the same rule after it
+        /// would. The flow below must hit rule 2 (REJECT), not rule 1.
+        #[tokio::test]
+        async fn no_resolve_rule_above_the_resolving_rule_stays_a_miss() {
+            use meow_dns::HostEntry;
+            use meow_rules::ipcidr::IpCidrRule;
+            let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+            hosts.insert(
+                "nr.test",
+                vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 1, 1))].into(),
+            );
+            let resolver = Resolver::new(vec![], vec![], DnsMode::Normal, hosts, true, true);
+            let tunnel = Tunnel::new(Arc::new(resolver));
+            let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+            tunnel.set_mode(TunnelMode::Rule);
+            let rules = || -> Vec<Box<dyn Rule>> {
+                vec![
+                    Box::new(IpCidrRule::new("10.0.0.0/8", "DIRECT", false, true).unwrap()),
+                    Box::new(IpCidrRule::new("10.0.0.0/8", "REJECT", false, false).unwrap()),
+                    Box::new(IpCidrRule::new("10.0.0.0/8", "DIRECT", false, true).unwrap()),
+                    Box::new(FinalRule::new("DIRECT")),
+                ]
+            };
+            tunnel.update_routing(
+                res.proxies,
+                rules(),
+                HashMap::new(),
+                res.dialer_registry,
+            );
+            let mut md = Metadata {
+                host: "nr.test".into(),
+                dst_port: 443,
+                network: Network::Tcp,
+                ..Default::default()
+            };
+            let target = tunnel
+                .inner()
+                .resolve_proxy_lazy(&mut md)
+                .await
+                .expect("route resolves");
+            assert_eq!(target.adapter.name(), "REJECT", "rule 1 must not see the IP");
+            // A literal IP (or a hosts-filled one) is visible to no-resolve rules.
+            let mut ip_md = Metadata {
+                dst_ip: Some("10.1.1.1".parse().unwrap()),
+                dst_port: 443,
+                network: Network::Tcp,
+                ..Default::default()
+            };
+            let target = tunnel
+                .inner()
+                .resolve_proxy_lazy(&mut ip_md)
+                .await
+                .expect("route resolves");
+            assert_eq!(target.adapter.name(), "DIRECT");
         }
 
         /// A malformed `REMATCH-NAME` line drops itself, not the
