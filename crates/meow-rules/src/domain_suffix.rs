@@ -11,7 +11,8 @@ pub struct DomainSuffixRule {
 impl DomainSuffixRule {
     pub fn new(suffix: &str, adapter: &str) -> Self {
         Self {
-            suffix: suffix.to_ascii_lowercase().into(),
+            // Go: `strings.ToLower` (Unicode), as `payload` reports it.
+            suffix: suffix.to_lowercase().into(),
             adapter: intern_adapter(adapter),
         }
     }

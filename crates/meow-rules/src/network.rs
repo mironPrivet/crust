@@ -5,20 +5,21 @@ use smol_str::SmolStr;
 
 pub struct NetworkRule {
     network: NetType,
+    /// Go prints `NetWork.String()` (`tcp`/`udp`), whatever case the config used.
     raw: SmolStr,
     adapter: Adapter,
 }
 
 impl NetworkRule {
     pub fn new(network: &str, adapter: &str) -> Result<Self, String> {
-        let net = match network.to_lowercase().as_str() {
-            "tcp" => NetType::Tcp,
-            "udp" => NetType::Udp,
+        let (net, raw) = match network.to_uppercase().as_str() {
+            "TCP" => (NetType::Tcp, "tcp"),
+            "UDP" => (NetType::Udp, "udp"),
             _ => return Err(format!("unknown network: {network}")),
         };
         Ok(Self {
             network: net,
-            raw: network.into(),
+            raw: raw.into(),
             adapter: intern_adapter(adapter),
         })
     }

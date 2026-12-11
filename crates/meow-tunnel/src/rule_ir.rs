@@ -2039,9 +2039,7 @@ fn wildcard_match_ignore_ascii_case(pattern: &[u8], text: &[u8]) -> bool {
     let mut star_t: usize = 0;
 
     while t < text.len() {
-        if p < pattern.len()
-            && (pattern[p] == b'?' || pattern[p].eq_ignore_ascii_case(&text[t]))
-        {
+        if p < pattern.len() && (pattern[p] == b'?' || pattern[p].eq_ignore_ascii_case(&text[t])) {
             p += 1;
             t += 1;
         } else if p < pattern.len() && pattern[p] == b'*' {
@@ -2447,7 +2445,7 @@ mod tests {
             ("x.blocked7.example.com", "W7"),   // one label
             ("blocked7.example.com", "DIRECT"), // apex: needs a dot before blocked7
             ("a.b.blocked7.example.com", "W7"), // two labels: `*` matches across dots (mihomo)
-            ("X.BLOCKED9.EXAMPLE.COM", "W9"),       // case-folded by lower_host
+            ("X.BLOCKED9.EXAMPLE.COM", "W9"),   // case-folded by lower_host
             ("unrelated.test", "DIRECT"),
         ] {
             let meta = Metadata {
@@ -3704,10 +3702,7 @@ mod tests {
         assert_eq!(result.adapter_name, "FallbackProxy");
         assert_eq!(result.adapter_index, None);
         assert_eq!(result.rule_type, RuleType::SubRule);
-        assert_eq!(
-            result.rule_payload,
-            "(DOMAIN,cond.example),blk,FallbackProxy"
-        );
+        assert_eq!(result.rule_payload, "(DOMAIN,cond.example)");
     }
 
     /// A false condition must *not* yield the fallback — the fourth

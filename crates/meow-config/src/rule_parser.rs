@@ -293,7 +293,13 @@ mod tests {
             let ok =
                 parse_one_rule_or_subrule(line, &providers, &ParserContext::default(), &sub_rules);
             let rule = ok.unwrap_or_else(|e| panic!("{line}: must parse, got {e}"));
-            assert_eq!(rule.payload(), &line[9..], "{line}: /rules payload");
+            // mihomo's SUB-RULE payload is the cond text alone (the block
+            // name is the rule's target); a plain reference shows the name.
+            let expected = match line[9..].rfind(')') {
+                Some(close) if line[9..].starts_with('(') => &line[9..][..=close],
+                _ => &line[9..],
+            };
+            assert_eq!(rule.payload(), expected, "{line}: /rules payload");
         }
 
         for (line, needle) in [

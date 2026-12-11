@@ -835,6 +835,16 @@ impl Statistics {
         via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
         udp: bool,
     ) -> (Uuid, Arc<ConnCounters>) {
+        // mihomo's tracker fills `rule`/`rulePayload` only when a rule
+        // matched (`if rule != nil`). The tunnel's own decisions (no-match
+        // tail, Direct/Global mode, a listener `proxy:` override) carry
+        // meow-side names for logs and the /rules aggregate; /connections
+        // reports them empty, like upstream.
+        let (rule, rule_payload) = if is_synthetic_rule(&rule) {
+            (SmolStr::default(), SmolStr::default())
+        } else {
+            (rule, rule_payload)
+        };
         let uuid = Uuid::new_v4();
         let counters = ConnCounters::filed(
             notes,
@@ -1130,6 +1140,12 @@ impl Serialize for EntryRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.value().serialize(serializer)
     }
+}
+
+/// The decision names the tunnel invents where mihomo has no rule (a nil
+/// `C.Rule`): none is a mihomo `RuleType.String()`.
+fn is_synthetic_rule(rule: &str) -> bool {
+    matches!(rule, "Final" | "Direct" | "Global" | "ListenerProxy")
 }
 
 fn chrono_now() -> SmolStr {

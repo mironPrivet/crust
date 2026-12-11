@@ -3562,7 +3562,9 @@ async fn append_sub_rule_lines_dry_parse() {
         .unwrap();
     let json = body_json(resp).await;
     let rules = json["rules"].as_array().unwrap();
-    for payload in ["blk", "(DOMAIN,ok.test),blk", "(DOMAIN,ok.test),blk,DIRECT"] {
+    // Conditional payload is the cond alone (mihomo's SUB-RULE payload);
+    // the plain meow-only form keeps the block name.
+    for payload in ["blk", "(DOMAIN,ok.test)"] {
         assert!(
             rules
                 .iter()

@@ -38,7 +38,8 @@ impl InTypeRule {
     /// upstream: `rules/common/inbound.go::NewInType`
     pub fn new(type_str: &str, adapter: &str) -> Result<Self, String> {
         let mut r = Self {
-            raw: type_str.into(),
+            // Go: `payload: strings.ToUpper(iTypes)`.
+            raw: type_str.to_uppercase().into(),
             adapter: intern_adapter(adapter),
             match_http: false,
             match_https: false,

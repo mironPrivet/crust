@@ -11,7 +11,8 @@ pub struct DomainKeywordRule {
 impl DomainKeywordRule {
     pub fn new(keyword: &str, adapter: &str) -> Self {
         Self {
-            keyword: keyword.to_ascii_lowercase().into(),
+            // Go: `strings.ToLower` (Unicode), as `payload` reports it.
+            keyword: keyword.to_lowercase().into(),
             adapter: intern_adapter(adapter),
         }
     }

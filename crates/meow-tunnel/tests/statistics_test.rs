@@ -170,6 +170,39 @@ fn test_track_connection() {
     assert_eq!(&*conns[0].chains[0], "DIRECT");
 }
 
+/// RT-05: mihomo's tracker fills `rule`/`rulePayload` only for a matched
+/// rule; the tunnel's own decisions (no-match tail, mode shortcuts,
+/// listener `proxy:` override) must show empty strings in `/connections`.
+#[test]
+fn track_connection_without_a_matched_rule_reports_empty_rule_strings() {
+    let stats = Statistics::new();
+    for name in ["Final", "Direct", "Global", "ListenerProxy"] {
+        stats.track_connection(
+            Metadata::default(),
+            smol_str::SmolStr::new_static(name),
+            smol_str::SmolStr::new_static("payload"),
+            smallvec![Arc::from("DIRECT")],
+        );
+    }
+    let conns = stats.active_connections();
+    assert_eq!(conns.len(), 4);
+    for c in conns {
+        assert_eq!(&*c.rule, "");
+        assert_eq!(&*c.rule_payload, "");
+    }
+    // A real rule type (even the explicit MATCH) is untouched.
+    stats.track_connection(
+        Metadata::default(),
+        smol_str::SmolStr::new_static("Match"),
+        smol_str::SmolStr::default(),
+        smallvec![Arc::from("DIRECT")],
+    );
+    assert!(stats
+        .active_connections()
+        .iter()
+        .any(|c| &*c.rule == "Match"));
+}
+
 #[test]
 fn test_close_connection() {
     let stats = Statistics::new();
