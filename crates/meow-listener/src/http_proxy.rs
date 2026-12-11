@@ -151,7 +151,12 @@ async fn handle_http_inner(
         match tokio::time::timeout(crate::DEFAULT_HANDSHAKE_TIMEOUT, read_headers).await {
             Err(_) => return Err("HTTP proxy handshake timed out".into()),
             Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                write_bad_request(stream).await?;
+                // The 400 is this listener's own strictness (bare LF, a
+                // too-large head); a head whose request line Go itself
+                // rejects (`\n` alone, binary junk) closes without a byte.
+                if first_line_parses(&request_buf) {
+                    write_bad_request(stream).await?;
+                }
                 return Err(error.into());
             }
             Ok(Err(error)) => return Err(error.into()),
@@ -727,15 +732,9 @@ fn closes_silently_like_go(error: &str) -> bool {
     )
 }
 
-fn parse_request_head(head: &[u8]) -> Result<RequestHead<'_>, &'static str> {
-    if !head.ends_with(b"\r\n\r\n") || has_bare_line_ending(head) {
-        return Err("invalid HTTP line ending");
-    }
-
-    let mut lines = CrlfLines {
-        remaining: Some(&head[..head.len() - 4]),
-    };
-    let request_line = lines.next().ok_or("empty HTTP request")?;
+/// Split a request line into `(method, target, version)`, refusing what
+/// Go's `ReadRequest` refuses (it then closes without a reply).
+fn split_request_line(request_line: &[u8]) -> Result<(&str, &str, &str), &'static str> {
     let request_line =
         std::str::from_utf8(request_line).map_err(|_| "non-ASCII HTTP request line")?;
     if !request_line.is_ascii() {
@@ -755,6 +754,31 @@ fn parse_request_head(head: &[u8]) -> Result<RequestHead<'_>, &'static str> {
     {
         return Err("invalid HTTP request line");
     }
+    Ok((method, target, version))
+}
+
+/// Whether the head's first line, cut at its first line feed (a lone `\n`
+/// ends it as readily as `\r\n` for Go's `textproto.ReadLine`), is a request
+/// line Go would parse. A bare-LF head that fails here dies silently in Go.
+fn first_line_parses(head: &[u8]) -> bool {
+    let end = head
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap_or(head.len());
+    let line = head[..end].strip_suffix(b"\r").unwrap_or(&head[..end]);
+    split_request_line(line).is_ok()
+}
+
+fn parse_request_head(head: &[u8]) -> Result<RequestHead<'_>, &'static str> {
+    if !head.ends_with(b"\r\n\r\n") || has_bare_line_ending(head) {
+        return Err("invalid HTTP line ending");
+    }
+
+    let mut lines = CrlfLines {
+        remaining: Some(&head[..head.len() - 4]),
+    };
+    let request_line = lines.next().ok_or("empty HTTP request")?;
+    let (method, target, version) = split_request_line(request_line)?;
 
     let mut headers = Vec::new();
     for line in lines {

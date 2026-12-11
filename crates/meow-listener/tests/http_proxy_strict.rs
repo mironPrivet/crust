@@ -56,6 +56,42 @@ async fn bare_lf_header_is_rejected_instead_of_normalized() {
         .await;
 }
 
+/// Go's `ReadRequest` closes without a byte on a head whose request line it
+/// cannot parse; the 400 above is only this listener's extra strictness for
+/// a head Go would otherwise accept.
+#[tokio::test]
+async fn bare_lf_unparseable_request_line_closes_silently_like_go() {
+    for request in [&b"\n"[..], &b"\x00\x01\n\n"[..], &b"GARBAGE\n\n"[..]] {
+        let (server_stream, mut client_stream) = loopback_pair().await;
+        let tunnel = direct_tunnel();
+        let src: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let handle = tokio::spawn(async move {
+            meow_listener::http_proxy::handle_http(
+                &tunnel,
+                server_stream,
+                src,
+                None,
+                None,
+                "test",
+                0,
+                None,
+            )
+            .await;
+        });
+        client_stream.write_all(request).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            client_stream.read_to_end(&mut response),
+        )
+        .await
+        .expect("proxy did not close promptly")
+        .unwrap();
+        assert!(response.is_empty(), "{request:?}: {response:?}");
+        handle.await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn bare_cr_header_is_rejected() {
     assert_bad_request(b"GET http://127.0.0.1:9/ HTTP/1.1\r\nX-A: 1\rContent-Length: 0\r\n\r\n")
