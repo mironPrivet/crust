@@ -16538,9 +16538,25 @@ mod listener_surface_tests {
                 .type_name(),
             "anytls"
         );
-        // `users:`/`certificate:` on a non-anytls type warn, not error.
+        // `certificate:` on a non-anytls type warns, not errors.
         let raw: raw::RawConfig = crate::parse_raw_yaml(
-            "listeners:\n  - name: m\n    type: mixed\n    port: 0\n    users: {a: x}\n    allow-insecure: true\n    enable: true\n",
+            "listeners:\n  - name: m\n    type: mixed\n    port: 0\n    certificate: x\n    allow-insecure: true\n    enable: true\n",
+        )
+        .unwrap();
+        build_named_listeners(&raw, "127.0.0.1", false).unwrap();
+        // `users:` on http/socks/mixed is a LIST of {username, password} (Go
+        // `inbound.AuthUsers`); the anytls-style mapping is a decode error there
+        // ("'users' is not a slice"), not a warning.
+        let raw: raw::RawConfig = crate::parse_raw_yaml(
+            "listeners:\n  - name: m\n    type: mixed\n    port: 0\n    users: {a: x}\n    enable: true\n",
+        )
+        .unwrap();
+        let err = build_named_listeners(&raw, "127.0.0.1", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("takes a LIST"), "{err}");
+        let raw: raw::RawConfig = crate::parse_raw_yaml(
+            "listeners:\n  - name: m\n    type: mixed\n    port: 0\n    users: [{username: a, password: x}]\n    enable: true\n",
         )
         .unwrap();
         build_named_listeners(&raw, "127.0.0.1", false).unwrap();
