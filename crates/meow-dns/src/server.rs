@@ -431,37 +431,18 @@ impl DnsServer {
             // over the global ipv6 toggle. Only fall through to the
             // empty-answer short-circuit below when the hosts table has no
             // matching entry at all.
-            let ip = if qtype == 1 {
-                all_ips.iter().find(|ip| ip.is_ipv4()).copied()
+            let ips = Self::hosts_family_ips(all_ips, qtype);
+            return Ok(if ips.is_empty() {
+                Self::build_noerror_empty(id, data, flags, question_len, Dress::Local)
             } else {
-                all_ips.iter().find(|ip| ip.is_ipv6()).copied()
-            };
-            return Ok(match ip {
-                Some(addr) => {
-                    // The answer hook runs on the blocking pool (it can
-                    // wait on a netlink ack); awaiting it here keeps the
-                    // ordering — the element is in before this answer is
-                    // sent.
-                    if let Some(work) = crate::answer_hook::pending(
-                        resolver,
-                        &domain,
-                        addr,
-                        std::time::Duration::from_secs(u64::from(DEFAULT_ANSWER_TTL_SECS)),
-                    ) {
-                        crate::answer_hook::run_blocking(work, charge.clone()).await;
-                    }
-                    Self::build_response(
-                        id,
-                        data,
-                        flags,
-                        question_len,
-                        qtype,
-                        addr,
-                        DEFAULT_ANSWER_TTL_SECS,
-                        Dress::Local,
-                    )
+                // The answer hook runs on the blocking pool (it can wait on
+                // a netlink ack); awaiting it here keeps the ordering — the
+                // element is in before this answer is sent.
+                let ttl = std::time::Duration::from_secs(u64::from(DEFAULT_ANSWER_TTL_SECS));
+                if let Some(work) = crate::answer_hook::pending_all(resolver, &domain, &ips, ttl) {
+                    crate::answer_hook::run_blocking(work, charge.clone()).await;
                 }
-                None => Self::build_noerror_empty(id, data, flags, question_len, Dress::Local),
+                Self::build_hosts_response(id, data, flags, question_len, qtype, ips)
             });
         }
 
@@ -646,40 +627,32 @@ impl DnsServer {
             // suppresses v6 first, which is correct for name resolution but
             // not on the wire.)
             if let Some(all_ips) = resolver.lookup_hosts_all(&domain) {
-                let ip = if qtype == 1 {
-                    all_ips.iter().find(|ip| ip.is_ipv4()).copied()
-                } else {
-                    all_ips.iter().find(|ip| ip.is_ipv6()).copied()
-                };
-                LocalAnswer::Answer(match ip {
-                    // The hook's `(domain, addr, ttl)` is captured for the
-                    // caller to run off the loop — the response bytes are
-                    // built here as usual.
-                    Some(addr) => LocalResponse {
-                        response: Self::build_response(
-                            id,
-                            data,
-                            flags,
-                            question_len,
-                            qtype,
-                            addr,
-                            DEFAULT_ANSWER_TTL_SECS,
-                            Dress::Local,
-                        ),
-                        hook: crate::answer_hook::pending(
-                            resolver,
-                            &domain,
-                            addr,
-                            std::time::Duration::from_secs(u64::from(DEFAULT_ANSWER_TTL_SECS)),
-                        ),
-                    },
-                    None => LocalResponse::plain(Self::build_noerror_empty(
+                let ips = Self::hosts_family_ips(all_ips, qtype);
+                LocalAnswer::Answer(if ips.is_empty() {
+                    LocalResponse::plain(Self::build_noerror_empty(
                         id,
                         data,
                         flags,
                         question_len,
                         Dress::Local,
-                    )),
+                    ))
+                } else {
+                    // The hook's `(domain, addr, ttl)` is captured for the
+                    // caller to run off the loop — the response bytes are
+                    // built here as usual.
+                    let ttl = std::time::Duration::from_secs(u64::from(DEFAULT_ANSWER_TTL_SECS));
+                    let hook = crate::answer_hook::pending_all(resolver, &domain, &ips, ttl);
+                    LocalResponse {
+                        response: Self::build_hosts_response(
+                            id,
+                            data,
+                            flags,
+                            question_len,
+                            qtype,
+                            ips,
+                        ),
+                        hook,
+                    }
                 })
             } else if qtype == 28 && !resolver.ipv6_enabled() {
                 LocalAnswer::Answer(LocalResponse::plain(Self::build_noerror_empty(
@@ -819,6 +792,18 @@ impl DnsServer {
             {
                 return Ok(answer.response);
             }
+        }
+
+        if matches!(record_type, RecordType::HTTPS | RecordType::SVCB)
+            && resolver.fake_ip_answers_svc_empty(domain)
+        {
+            return Ok(Self::build_noerror_empty(
+                id,
+                query,
+                flags,
+                question_len,
+                Dress::Relay { ra: true },
+            ));
         }
 
         // The name sent upstream is the wire-faithful `Name` hickory decoded
@@ -1303,6 +1288,40 @@ impl DnsServer {
         response
     }
 
+    /// Every hosts address of the queried family, in configured order
+    /// (mihomo `withHosts.handleIPs` appends one record per matching IP).
+    fn hosts_family_ips(all_ips: &[std::net::IpAddr], qtype: u16) -> crate::cache::IpList {
+        all_ips
+            .iter()
+            .copied()
+            .filter(|ip| {
+                if qtype == 1 {
+                    ip.is_ipv4()
+                } else {
+                    ip.is_ipv6()
+                }
+            })
+            .collect()
+    }
+
+    /// A `hosts:` answer: the whole family RRset, TTL 10, AA/RA forced on.
+    fn build_hosts_response(
+        id: u16,
+        query: &[u8],
+        flags: u16,
+        question_len: usize,
+        _qtype: u16,
+        ips: crate::cache::IpList,
+    ) -> Vec<u8> {
+        let set = crate::answer_set::AnswerSet {
+            ips,
+            ttl: std::time::Duration::from_secs(u64::from(DEFAULT_ANSWER_TTL_SECS)),
+            shape: None,
+            aged: false,
+        };
+        Self::build_set_response_dressed(id, query, flags, question_len, &set, Dress::Local)
+    }
+
     /// The upstream's address answer relayed intact: every record of the
     /// RRset and the CNAME chain, in upstream order (see `answer_set`), with
     /// the authority / additional records that came with it.
@@ -1316,6 +1335,17 @@ impl DnsServer {
         let dress = Dress::Relay {
             ra: set.shape.as_ref().is_none_or(|shape| shape.ra()),
         };
+        Self::build_set_response_dressed(id, query, flags, question_len, set, dress)
+    }
+
+    fn build_set_response_dressed(
+        id: u16,
+        query: &[u8],
+        flags: u16,
+        question_len: usize,
+        set: &crate::answer_set::AnswerSet,
+        dress: Dress,
+    ) -> Vec<u8> {
         let mut response = Vec::with_capacity(64 + set.ips.len() * 28);
         let header_pos = response.len();
 
@@ -4205,7 +4235,9 @@ mod tests {
         })
         .await;
         // A hosts-trie mapping is an explicit override: "static.test" is
-        // never faked even in FakeIp mode.
+        // never faked even in FakeIp mode. The query name itself is
+        // skipper-bypassed (mihomo answers HTTPS/SVCB for fake-ip names
+        // locally), so the relay and its hint strip still run.
         let mut hosts = meow_trie::DomainTrie::new();
         hosts.insert(
             "static.test",
@@ -4226,8 +4258,15 @@ mod tests {
             )
             .unwrap(),
         ));
+        resolver.set_fakeip_skipper(crate::fakeip::Skipper::new(
+            &["bypass.test".to_string()],
+            crate::fakeip::SkipperMode::BlackList,
+        ));
 
-        let query = sample_query(7, u16::from(RecordType::HTTPS));
+        let mut query = sample_query(7, u16::from(RecordType::HTTPS));
+        // Rename the question: 7"example" 3"com" -> 6"bypass" 4"test".
+        query.truncate(12);
+        query.extend_from_slice(b"\x06bypass\x04test\x00\x00\x41\x00\x01");
         let response = DnsServer::handle_query(&query, &resolver).await.unwrap();
         let response = Message::from_vec(&response).unwrap();
 

@@ -280,7 +280,7 @@ async fn oversize_set_is_truncated_for_udp_clients_only() {
 }
 
 #[tokio::test]
-async fn hosts_entries_stay_single_record_with_hosts_ttl() {
+async fn hosts_entries_answer_every_address_of_the_family_with_hosts_ttl() {
     let mut hosts = meow_trie::DomainTrie::new();
     hosts.insert(
         "myhost.test",
@@ -293,11 +293,14 @@ async fn hosts_entries_stay_single_record_with_hosts_ttl() {
     let wire = DnsServer::handle_query(&query("myhost.test.", RecordType::A, false), &r)
         .await
         .unwrap();
-    // Unchanged by DNS-01 (multi-address hosts parity is DNS-12); the TTL is
-    // mihomo's hard-coded 10 s (DNS-04).
+    // mihomo `withHosts.handleIPs` appends one record per address of the
+    // queried family; the TTL is its hard-coded 10 s (DNS-04).
     assert_eq!(
         rows(&wire),
-        [row("myhost.test.", RecordType::A, 10, "9.9.9.9")]
+        [
+            row("myhost.test.", RecordType::A, 10, "9.9.9.9"),
+            row("myhost.test.", RecordType::A, 10, "9.9.9.8")
+        ]
     );
 }
 

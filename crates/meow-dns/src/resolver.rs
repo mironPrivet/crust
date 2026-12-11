@@ -2360,6 +2360,14 @@ impl Resolver {
     /// client that reads them connects straight to the real IP, bypassing
     /// the fake-IP mapping the tunnel relies on for domain-based routing
     /// and sniffing.
+    /// mihomo `withFakeIP`: an HTTPS/SVCB query for a name the skipper does
+    /// not bypass is answered with an empty NOERROR and never reaches an
+    /// upstream (a hosts mapping does not exempt it — the hosts middleware
+    /// only handles A/AAAA/CNAME).
+    pub fn fake_ip_answers_svc_empty(&self, host: &str) -> bool {
+        self.mode == DnsMode::FakeIp && !self.skipper_bypasses(host)
+    }
+
     pub fn fake_ip_active_for(&self, host: &str) -> bool {
         if self.mode != DnsMode::FakeIp {
             return false;

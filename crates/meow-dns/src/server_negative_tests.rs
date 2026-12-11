@@ -228,7 +228,8 @@ async fn cname_only_answer_is_relayed_not_emptied() {
 }
 
 /// HTTPS / SVCB for a fake-ip name that the upstream has no record for get
-/// mihomo's empty NOERROR (`handleMsgWithEmptyAnswer`) — no SOA, no NXDOMAIN.
+/// mihomo's empty NOERROR (`handleMsgWithEmptyAnswer`) — no SOA, no NXDOMAIN —
+/// without an upstream round trip.
 #[tokio::test]
 async fn fake_ip_https_and_svcb_are_empty_answers() {
     use crate::fakeip::{MemoryStore, Pool};
@@ -260,7 +261,6 @@ async fn fake_ip_https_and_svcb_are_empty_answers() {
         assert_eq!(m.metadata.response_code, ResponseCode::NoError, "{qtype}");
         assert!(m.answers.is_empty() && m.authorities.is_empty(), "{qtype}");
     }
-    // The upstream is still consulted (ADR 0013 keeps real HTTPS records,
-    // minus their IP hints); only the empty case is flattened.
-    assert!(seen.load(Ordering::SeqCst) >= 2);
+    // `withFakeIP` answers HTTPS/SVCB itself: the upstream is never asked.
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
 }
