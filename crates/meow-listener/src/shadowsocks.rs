@@ -1453,7 +1453,10 @@ async fn run_ss_udp_flow<S>(
             MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
             UsingProxy::new(proxy.as_ref(), &metadata)
         );
-        match inner.dial_udp(proxy.as_ref(), &metadata).await {
+        match inner
+            .dial_udp_tracked(proxy.as_ref(), &metadata, &rule_name, &rule_payload)
+            .await
+        {
             Ok(conn) => (Arc::from(conn), dst_addr),
             Err(e) => {
                 debug!(

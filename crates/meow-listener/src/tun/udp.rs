@@ -751,7 +751,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
             drop_held(&held);
             return Ok(());
         }
-        result = inner.dial_udp(proxy.as_ref(), &metadata) => result,
+        result = inner.dial_udp_tracked(proxy.as_ref(), &metadata, &rule_name, &rule_payload) => result,
     };
     let conn: std::sync::Arc<dyn meow_common::ProxyPacketConn> = match dialed {
         Ok(conn) => std::sync::Arc::from(conn),

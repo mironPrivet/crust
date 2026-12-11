@@ -784,12 +784,63 @@ impl Statistics {
         fingerprint: (Option<SmolStr>, Option<bool>),
         via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
     ) -> (Uuid, Arc<ConnCounters>) {
+        self.track_flow(
+            metadata,
+            rule,
+            rule_payload,
+            chains,
+            notes,
+            fingerprint,
+            via,
+            false,
+        )
+    }
+
+    /// [`Self::track_connection_with_counters`] for a UDP flow: the same
+    /// `/connections` row (mihomo lists a UDP flow like a TCP one, network
+    /// `udp`), filed in the traffic ledger as a UDP flow — a request with
+    /// its first bytes sent, not as it opens.
+    pub(crate) fn track_udp_connection(
+        &self,
+        metadata: Metadata,
+        rule: SmolStr,
+        rule_payload: SmolStr,
+        chains: SmallVec<[Arc<str>; 1]>,
+        via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
+    ) -> (Uuid, Arc<ConnCounters>) {
+        self.track_flow(
+            metadata,
+            rule,
+            rule_payload,
+            chains,
+            ConnNotes::current(),
+            (None, None),
+            via,
+            true,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the TCP and UDP trackers differ only in `udp`"
+    )]
+    fn track_flow(
+        &self,
+        metadata: Metadata,
+        rule: SmolStr,
+        rule_payload: SmolStr,
+        chains: SmallVec<[Arc<str>; 1]>,
+        notes: Option<ConnNotes>,
+        fingerprint: (Option<SmolStr>, Option<bool>),
+        via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
+        udp: bool,
+    ) -> (Uuid, Arc<ConnCounters>) {
         let uuid = Uuid::new_v4();
         let counters = ConnCounters::filed(
             notes,
             chains.first().and_then(|leaf| self.proxy_counters(leaf)),
             &metadata,
-            false,
+            udp,
             || Some(self.route(Arc::clone(chains.first()?), via())),
             &self.process_policy(),
         );
