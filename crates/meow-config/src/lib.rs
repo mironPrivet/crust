@@ -3250,20 +3250,6 @@ fn reject_group_membership_cycles(
     Ok(())
 }
 
-/// Policy names resolved internally rather than declared as usable outbounds.
-/// They must not become the default member of an auto-created `GLOBAL` group:
-/// choosing `DIRECT` would make global mode silently bypass every proxy.
-const BUILTIN_GLOBAL_POLICIES: [&str; 8] = [
-    "DIRECT",
-    "REJECT",
-    "REJECT-DROP",
-    "PASS",
-    "PASS-RULE",
-    "COMPATIBLE",
-    "GLOBAL",
-    "BLOCK",
-];
-
 /// Built-in adapter names a `proxies:` leaf or `proxy-groups:` entry must
 /// not shadow. Upstream hard-errors on the duplicate (`proxy %s is the
 /// duplicate name`); meow keeps the built-in and drops the shadowing entry
@@ -3277,23 +3263,6 @@ const BUILTIN_ADAPTER_NAMES: [&str; 6] = [
     "PASS",
     "PASS-RULE",
 ];
-
-fn is_usable_global_target(name: &str, proxies: &HashMap<SmolStr, Arc<dyn Proxy>>) -> bool {
-    !BUILTIN_GLOBAL_POLICIES
-        .iter()
-        .any(|policy| name.eq_ignore_ascii_case(policy))
-        // Rematch and dns leaves are routing controls / in-process resolver
-        // endpoints, not dialable outbounds — they stay in the member list
-        // (upstream `proxyList` semantics) but can never be the synthetic
-        // GLOBAL selector's primary pick, on ANY path this predicate feeds:
-        // the last-MATCH scan, the first-group scan, the leaf scan — the
-        // picked name then becomes `default_position`, which is also the
-        // selector's fallback for a saved/invalid selection (issue #974
-        // review: an ordinary TCP flow must never default to a dns leaf).
-        && proxies.get(name).is_some_and(|p| {
-            !matches!(p.adapter_type(), AdapterType::Rematch | AdapterType::Dns)
-        })
-}
 
 /// The target of the LAST top-level `MATCH,<target>` rule — the config's
 /// default egress. A `MATCH` line can only appear at top level (the rule
@@ -3314,36 +3283,6 @@ fn last_match_target(raw: &raw::RawConfig) -> Option<&str> {
             }
             parts.next()
         })
-}
-
-/// Find the outbound a config is built around, preserving declaration order.
-/// The final valid `MATCH` target is authoritative; otherwise prefer the first
-/// successfully-built group, then the first successfully-built leaf proxy.
-fn primary_global_target<'a>(
-    raw: &'a raw::RawConfig,
-    proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
-) -> Option<&'a str> {
-    let match_target = last_match_target(raw);
-    if let Some(target) = match_target.filter(|target| is_usable_global_target(target, proxies)) {
-        return Some(target);
-    }
-
-    if let Some(group) = raw
-        .proxy_groups
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .find(|group| is_usable_global_target(&group.name, proxies))
-    {
-        return Some(&group.name);
-    }
-
-    raw.proxies
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|proxy| proxy.get("name").and_then(serde_json::Value::as_str))
-        .find(|name| is_usable_global_target(name, proxies))
 }
 
 /// Post-#562 a declared group dep that stays unbuilt can only mean it
@@ -4485,48 +4424,56 @@ fn build_proxy_layer(
 
     // Auto-create GLOBAL selector if not defined by user (mihomo compatibility).
     // clash-nyanpasu and other frontends depend on GLOBAL to build proxy tree.
-    // Keep the complete sorted list they expect, but put the config's primary
-    // outbound first: SelectorGroup uses its first member when no choice has
-    // been stored, and sorting every registry key previously made global mode
-    // default to DIRECT or an alphabetically-first quota/expiry pseudo-node.
+    // Same shape as `config.go`: a `select` over `proxyList` — DIRECT,
+    // REJECT, the `proxies:` leaves in declaration order, then the groups in
+    // declaration order — with NO default selection, so `selectedProxy`
+    // falls to member 0 = DIRECT. `mode: global` therefore sends traffic
+    // DIRECT until a client picks a member (it used to default to the
+    // config's "primary" outbound, which no mihomo build does).
     let had_global = proxies.contains_key("GLOBAL");
     if !had_global {
-        let mut all_proxy_names: Vec<String> = proxies
-            .iter()
-            // Upstream seeds the GLOBAL member provider from `proxyList` —
-            // DIRECT, REJECT, user leaves and groups — so RejectDrop and
-            // Compatible never appear as members (COMPATIBLE is only the
-            // default selection), and the Pass/PassRule types are filtered
-            // as match-loop signals (config.go ~line 967).
-            .filter(|(_, p)| {
+        let member_allowed = |name: &str| {
+            proxies.get(name).is_some_and(|p| {
                 !matches!(
                     p.adapter_type(),
+                    // Upstream seeds the GLOBAL member provider from
+                    // `proxyList`, so RejectDrop and Compatible never
+                    // appear as members and the Pass/PassRule types are
+                    // filtered as match-loop signals (config.go ~line 967).
                     AdapterType::Pass
                         | AdapterType::PassRule
                         | AdapterType::Compatible
                         | AdapterType::RejectDrop
                 )
             })
-            .map(|(name, _)| name.to_string())
-            .collect();
-        all_proxy_names.sort();
-        let primary = primary_global_target(raw, &proxies).map(str::to_string);
-        // The member at index 0 is the selector's default pick: the
-        // primary when it resolves, else the first non-control member —
-        // a sorted-first rematch or dns leaf answers no ordinary flow
-        // and can never be a dialable default (issue #974 review).
-        let default_position = match primary.as_deref() {
-            Some(primary) => all_proxy_names.iter().position(|name| name == primary),
-            None => all_proxy_names.iter().position(|name| {
-                proxies.get(name.as_str()).is_some_and(|p| {
-                    !matches!(p.adapter_type(), AdapterType::Rematch | AdapterType::Dns)
-                })
-            }),
         };
-        if let Some(position) = default_position {
-            let name = all_proxy_names.remove(position);
-            all_proxy_names.insert(0, name);
+        let mut all_proxy_names: Vec<String> = Vec::with_capacity(proxies.len());
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let declared_leaves = raw
+            .proxies
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|proxy| proxy.get("name").and_then(serde_json::Value::as_str));
+        let declared_groups = raw_groups.iter().map(|group| group.name.as_str());
+        for name in ["DIRECT", "REJECT"]
+            .into_iter()
+            .chain(declared_leaves)
+            .chain(declared_groups)
+        {
+            if member_allowed(name) && seen.insert(name.to_string()) {
+                all_proxy_names.push(name.to_string());
+            }
         }
+        // Registry entries no declaration names (provider nodes, ...) keep
+        // the sorted tail frontends already expect.
+        let mut rest: Vec<String> = proxies
+            .keys()
+            .filter(|name| member_allowed(name) && !seen.contains(name.as_str()))
+            .map(|name| name.to_string())
+            .collect();
+        rest.sort();
+        all_proxy_names.extend(rest);
         let global_config = raw::RawProxyGroup {
             name: "GLOBAL".to_string(),
             group_type: "select".to_string(),
@@ -4542,10 +4489,7 @@ fn build_proxy_layer(
         ) {
             Ok(group) => {
                 proxies.insert(SmolStr::new_static("GLOBAL"), group);
-                info!(
-                    primary = primary.as_deref().unwrap_or("DIRECT"),
-                    "Auto-created GLOBAL selector with all proxies"
-                );
+                info!("Auto-created GLOBAL selector with all proxies");
             }
             Err(e) => warn!("Failed to create GLOBAL selector: {}", e),
         }
@@ -14747,9 +14691,8 @@ rules:
         );
     }
 
-    /// A `type: rematch` leaf must not become the synthesized GLOBAL's
-    /// primary: the first member is global mode's default pick, and a
-    /// control outbound cannot carry traffic. It still lists as a member
+    /// A `type: rematch` leaf is never the synthesized GLOBAL's default:
+    /// the first member (DIRECT, like mihomo) is global mode's default pick. It still lists as a member
     /// (upstream `proxyList` semantics) so an explicit selection fails
     /// closed at dial (issue #974).
     #[test]
@@ -14771,7 +14714,7 @@ rules:
             names.contains(&"inspect"),
             "the rematch leaf stays a GLOBAL member: {names:?}"
         );
-        assert_eq!(names[0], "node", "the primary is a dialable outbound");
+        assert_eq!(names[0], "DIRECT", "mihomo's GLOBAL opens with DIRECT");
     }
 
     /// The same verdict for a `type: dns` leaf (issue #974 review): it
@@ -14798,10 +14741,8 @@ rules:
             names.contains(&"dns-out"),
             "the dns leaf stays a GLOBAL member: {names:?}"
         );
-        assert_eq!(
-            names[0], "node",
-            "the primary is a dialable outbound even when MATCH names the dns leaf"
-        );
+        assert_eq!(names[0], "DIRECT", "mihomo's GLOBAL opens with DIRECT");
+        assert_eq!(names[1..3], ["REJECT", "dns-out"], "proxyList order");
     }
 
     /// A blank `dialer-proxy` on a `type: rematch` node is unset, not a

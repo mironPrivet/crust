@@ -328,7 +328,7 @@ fn rebuild_from_raw_with_groups() {
 }
 
 #[test]
-fn auto_global_defaults_to_final_match_group() {
+fn auto_global_defaults_to_direct_like_mihomo() {
     let raw: RawConfig = serde_saphyr::from_str(
         r#"
 proxies:
@@ -347,9 +347,14 @@ rules:
     let proxies = rebuild_from_raw(&raw).unwrap().proxies;
     let global = proxies.get("GLOBAL").expect("auto-created GLOBAL");
 
-    assert_eq!(global.current().as_deref(), Some("Proxies"));
+    // RT-06: mihomo seeds GLOBAL from `proxyList` with no default
+    // selection, so it opens on DIRECT whatever MATCH names.
+    assert_eq!(global.current().as_deref(), Some("DIRECT"));
     let members = global.members().expect("GLOBAL selector members");
-    assert_eq!(members.first().map(String::as_str), Some("Proxies"));
+    assert_eq!(
+        members,
+        ["DIRECT", "REJECT", "137.15 G | 500.00 G", "HK 01", "AutoSelect", "Proxies"]
+    );
     assert!(members.contains(&"137.15 G | 500.00 G".to_string()));
     assert!(members.contains(&"AutoSelect".to_string()));
     assert!(members.contains(&"HK 01".to_string()));
@@ -494,7 +499,7 @@ rules:
 }
 
 #[test]
-fn auto_global_falls_back_to_first_declared_outbound() {
+fn auto_global_ignores_declaration_order_and_opens_on_direct() {
     let group_first: RawConfig = serde_saphyr::from_str(
         r#"
 proxies:
@@ -512,7 +517,7 @@ rules:
             .get("GLOBAL")
             .and_then(|global| global.current())
             .as_deref(),
-        Some("Proxies")
+        Some("DIRECT")
     );
 
     let proxy_only: RawConfig = serde_saphyr::from_str(
@@ -530,7 +535,7 @@ rules:
             .get("GLOBAL")
             .and_then(|global| global.current())
             .as_deref(),
-        Some("HK 01")
+        Some("DIRECT")
     );
 }
 
