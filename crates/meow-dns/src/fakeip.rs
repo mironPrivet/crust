@@ -742,19 +742,30 @@ fn contained_in_range(ip: IpAddr, first: IpAddr, last: IpAddr) -> bool {
 // ----------------------------------------------------------------------------
 
 /// Filter mode: BlackList (default) bypasses fake-ip when the host matches;
-/// WhiteList bypasses when it does NOT match.
+/// WhiteList bypasses when it does NOT match; Rule evaluates an ordered
+/// `<rule>,<fake-ip|real-ip>` list (see [`Skipper::with_rules`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SkipperMode {
     #[default]
     BlackList,
     WhiteList,
+    Rule,
 }
+
+/// A host predicate built from a `geosite:` / `rule-set:` filter entry or a
+/// `rule` mode rule.
+pub type HostMatcher = Arc<dyn Fn(&str) -> bool + Send + Sync + 'static>;
 
 /// Decides whether a hostname should bypass fake-IP synthesis and resolve
 /// normally instead.
 pub struct Skipper {
     trie: DomainTrie<()>,
     mode: SkipperMode,
+    /// `geosite:` / `rule-set:` entries (mihomo `Skipper.Host` matchers
+    /// beyond the domain set); any hit counts as a filter match.
+    matchers: Vec<HostMatcher>,
+    /// `rule` mode: first matching rule decides; `true` = real-ip (skip).
+    rules: Vec<(HostMatcher, bool)>,
     /// `+.*` covers any single-label apex and all its subdomains.
     match_all: bool,
     /// True if no patterns were configured. WhiteList with an empty trie is
@@ -802,21 +813,50 @@ impl Skipper {
         Self {
             trie,
             mode,
+            matchers: Vec::new(),
+            rules: Vec::new(),
             match_all,
             empty,
         }
     }
 
+    /// Add `geosite:` / `rule-set:` matchers next to the plain patterns
+    /// (mihomo `parseDomain` appends one `DomainMatcher` per such entry).
+    pub fn with_matchers(mut self, matchers: Vec<HostMatcher>) -> Self {
+        if !matchers.is_empty() {
+            self.empty = false;
+        }
+        self.matchers = matchers;
+        self
+    }
+
+    /// `fake-ip-filter-mode: rule`: ordered rules, first match wins, the
+    /// bool is "real-ip" (bypass fake-ip). No match means fake-ip, and an
+    /// empty list never skips (mihomo `Skipper.ShouldSkipped`).
+    pub fn with_rules(rules: Vec<(HostMatcher, bool)>) -> Self {
+        let mut skipper = Self::new(&[], SkipperMode::Rule);
+        skipper.rules = rules;
+        skipper
+    }
+
     /// True if `host` should bypass fake-IP and go to a real resolver.
     pub fn should_skip(&self, host: &str) -> bool {
+        if self.mode == SkipperMode::Rule {
+            return self
+                .rules
+                .iter()
+                .find(|(matcher, _)| matcher(host))
+                .is_some_and(|(_, real_ip)| *real_ip);
+        }
         if self.empty {
             // Empty filter ⇒ never skip (BlackList semantics by default).
             return false;
         }
         let matched = (self.match_all && !host.trim_end_matches('.').is_empty())
-            || self.trie.search(host).is_some();
+            || self.trie.search(host).is_some()
+            || self.matchers.iter().any(|matcher| matcher(host));
         match self.mode {
-            SkipperMode::BlackList => matched,
+            SkipperMode::BlackList | SkipperMode::Rule => matched,
             SkipperMode::WhiteList => !matched,
         }
     }

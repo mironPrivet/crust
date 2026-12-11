@@ -6132,8 +6132,8 @@ fn dns_policy_uses_geosite(raw: &raw::RawConfig) -> bool {
     if !enabled {
         return false;
     }
-    dns_parser::dns_policy_keys(raw)
-        .flat_map(dns_parser::expand_policy_keys)
+    dns_parser::dns_policy_expanded_keys(raw)
+        .iter()
         .any(|key| key.to_ascii_lowercase().starts_with("geosite:"))
 }
 
@@ -6141,7 +6141,7 @@ fn collect_dns_policy_geosite_categories(
     raw: &raw::RawConfig,
 ) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
-    for expanded in dns_parser::dns_policy_keys(raw).flat_map(dns_parser::expand_policy_keys) {
+    for expanded in dns_parser::dns_policy_expanded_keys(raw) {
         let lower = expanded.to_ascii_lowercase();
         let Some(rest) = lower.strip_prefix("geosite:") else {
             continue;
