@@ -706,6 +706,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // Self-diagnostics report (meow extension)
         .route("/doctor", get(crate::doctor::get_doctor))
         .route("/diagnostics/report", get(crate::doctor::get_doctor));
+    // Unknown paths answer inside the layer stack below, so they carry the
+    // CORS `Vary` like every other response (chi's `NotFound` runs behind
+    // the router-level CORS middleware too).
+    let api = api.fallback(go_not_found);
     let auth_required = state.auth_required();
     let api = if auth_required {
         api.route_layer(middleware::from_fn_with_state(
@@ -747,7 +751,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     } else {
         router
     };
-    let app = router.fallback(go_not_found).with_state(state);
+    let app = router.with_state(state);
     // `allow_header_compat` has to see the response after the method
     // router attaches `allow`, so the routes are served behind a catch-all
     // fallback service — a `Route` endpoint carries no allow list of its
