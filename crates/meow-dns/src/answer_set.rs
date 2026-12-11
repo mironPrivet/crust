@@ -13,6 +13,8 @@
 //! them from it without any per-record bookkeeping.
 
 use crate::cache::IpList;
+use hickory_proto::op::Message;
+use hickory_proto::rr::{Name, Record, RecordType};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -246,5 +248,100 @@ mod tests {
         assert_eq!(&b[r2..r2 + 2], &(0xc000u16 | hop1_at as u16).to_be_bytes());
         assert_eq!(&b[r2 + 2..r2 + 4], &5u16.to_be_bytes());
         assert_eq!(&b[r2 + 6..r2 + 10], &65u32.to_be_bytes());
+    }
+}
+
+/// The sections of an upstream answer that carries no addresses — an
+/// NXDOMAIN/NODATA with its SOA, or a CNAME that leads nowhere — relayed to
+/// the client as mihomo does: `withResolver` hands the upstream message on
+/// with only the rcode/AA touched, so the client sees the same answer,
+/// authority and additional records, each with the TTL the cache ages it to.
+#[derive(Debug, Default)]
+pub(crate) struct Sections {
+    answers: Box<[Record]>,
+    authority: Box<[Record]>,
+    additional: Box<[Record]>,
+}
+
+impl Sections {
+    /// The relayable records of `message`; `None` when it has none. Hop-level
+    /// TSIG/SIG records never travel (they cannot verify client-side).
+    pub(crate) fn from_message(message: &Message) -> Option<Arc<Self>> {
+        let keep = |records: &[Record]| -> Box<[Record]> {
+            records
+                .iter()
+                .filter(|r| !matches!(r.record_type(), RecordType::TSIG | RecordType::SIG))
+                .cloned()
+                .collect()
+        };
+        let sections = Self {
+            answers: keep(&message.answers),
+            authority: keep(&message.authorities),
+            additional: keep(&message.additionals),
+        };
+        let empty = sections.answers.is_empty()
+            && sections.authority.is_empty()
+            && sections.additional.is_empty();
+        (!empty).then(|| Arc::new(sections))
+    }
+
+    /// Add the records to `response`. `remaining` is `None` for an answer
+    /// straight from the upstream (TTLs as sent) and the cache entry's
+    /// remaining whole seconds for a hit: mihomo's `updateTTL` then shifts
+    /// each section so its minimum reads `remaining`, never above a record's
+    /// own TTL and never below 1. Records owned by the query name are written
+    /// under the name the client asked with.
+    pub(crate) fn add_to(&self, response: &mut Message, qname: &Name, remaining: Option<u32>) {
+        let aged = |records: &[Record]| -> Vec<Record> {
+            let min = records.iter().map(|r| r.ttl).min().unwrap_or(0);
+            records
+                .iter()
+                .map(|record| {
+                    let mut record = record.clone();
+                    if record.name.eq_ignore_root(qname) {
+                        record.name = qname.clone();
+                    }
+                    if let Some(remaining) = remaining {
+                        let aged = i64::from(record.ttl) - i64::from(min) + i64::from(remaining);
+                        record.ttl = aged.clamp(1, i64::from(record.ttl.max(1))) as u32;
+                    }
+                    record
+                })
+                .collect()
+        };
+        response.add_answers(aged(&self.answers));
+        response.add_authorities(aged(&self.authority));
+        response.add_additionals(aged(&self.additional));
+    }
+}
+
+/// A negative address answer — NODATA or NXDOMAIN — plus what the upstream
+/// sent alongside it, as the server relays it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Negative {
+    pub(crate) sections: Option<Arc<Sections>>,
+    /// Remaining whole seconds of the cache entry the answer came from;
+    /// `None` for an answer straight from the upstream.
+    pub(crate) remaining: Option<u32>,
+}
+
+impl Negative {
+    /// A synthesised negative with nothing to relay (hosts, ipv6 off, ...).
+    pub(crate) fn bare() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn fresh(sections: Option<Arc<Sections>>) -> Self {
+        Self {
+            sections,
+            remaining: None,
+        }
+    }
+
+    pub(crate) fn cached(sections: Option<Arc<Sections>>, remaining: Duration) -> Self {
+        Self {
+            sections,
+            remaining: Some(remaining.as_secs().min(u64::from(u32::MAX)) as u32),
+        }
     }
 }

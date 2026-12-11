@@ -4,6 +4,8 @@
 
 use super::*;
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
+use hickory_proto::rr::rdata::{CNAME, SOA};
+use hickory_proto::rr::{RData, Record};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use meow_common::DnsMode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +18,9 @@ fn query(host: &str, qtype: RecordType) -> Vec<u8> {
 }
 
 /// An upstream that answers every query with `build`, counting them.
-async fn upstream(build: impl Fn(&mut Message) + Send + 'static) -> (Resolver, Arc<AtomicUsize>) {
+async fn upstream_addr(
+    build: impl Fn(&mut Message) + Send + 'static,
+) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let seen = Arc::new(AtomicUsize::new(0));
@@ -32,6 +36,11 @@ async fn upstream(build: impl Fn(&mut Message) + Send + 'static) -> (Resolver, A
             let _ = socket.send_to(&resp.to_bytes().unwrap(), peer).await;
         }
     });
+    (addr, seen)
+}
+
+async fn upstream(build: impl Fn(&mut Message) + Send + 'static) -> (Resolver, Arc<AtomicUsize>) {
+    let (addr, seen) = upstream_addr(build).await;
     let resolver = Resolver::new(
         vec![addr],
         Vec::new(),
@@ -84,4 +93,174 @@ async fn upstream_error_rcodes_follow_mihomo() {
             assert!(seen.load(Ordering::SeqCst) >= 2, "{code} {qtype}");
         }
     }
+}
+
+fn soa(ttl: u32) -> Record {
+    Record::from_rdata(
+        "zone.t.".parse().unwrap(),
+        ttl,
+        RData::SOA(SOA::new(
+            "ns.zone.t.".parse().unwrap(),
+            "h.zone.t.".parse().unwrap(),
+            7,
+            3600,
+            600,
+            86400,
+            45,
+        )),
+    )
+}
+
+fn soa_rows(m: &Message) -> Vec<(String, u32)> {
+    m.authorities
+        .iter()
+        .map(|r| (r.name.to_string(), r.ttl))
+        .collect()
+}
+
+/// DNS-03: an NXDOMAIN / NODATA keeps the upstream's SOA in the authority
+/// section — on the answer that went upstream and on the cache hit that
+/// follows, whose TTL has aged (mihomo returns the upstream message intact).
+/// The cache lifetime is the SOA *record's* TTL (120), not its MINIMUM (45).
+#[tokio::test]
+async fn negative_answers_relay_the_upstream_soa() {
+    for (nxdomain, qtype) in [
+        (true, RecordType::A),
+        (true, RecordType::AAAA),
+        (false, RecordType::A),
+        (false, RecordType::AAAA),
+    ] {
+        let (resolver, seen) = upstream(move |m| {
+            if nxdomain {
+                m.metadata.response_code = ResponseCode::NXDomain;
+            }
+            m.add_authority(soa(120));
+        })
+        .await;
+        let q = query("neg.t.", qtype);
+        let want_rcode = if nxdomain {
+            ResponseCode::NXDomain
+        } else {
+            ResponseCode::NoError
+        };
+
+        let first = decode(&DnsServer::handle_query(&q, &resolver).await.unwrap());
+        let label = format!("nxdomain={nxdomain} {qtype}");
+        assert_eq!(first.metadata.response_code, want_rcode, "{label}");
+        assert!(first.answers.is_empty(), "{label}");
+        assert_eq!(soa_rows(&first), [("zone.t.".to_string(), 120)], "{label}");
+
+        // The inline probe answers from cache without asking again, SOA aged.
+        let LocalAnswer::Answer(LocalResponse { response, .. }) =
+            DnsServer::try_answer_local(&q, &resolver)
+        else {
+            panic!("{label}: a negative with an SOA must be cached");
+        };
+        let hit = decode(&response);
+        assert_eq!(hit.metadata.response_code, want_rcode, "{label}: hit");
+        let rows = soa_rows(&hit);
+        assert_eq!(rows.len(), 1, "{label}: hit keeps the SOA");
+        assert!((118..=120).contains(&rows[0].1), "{label}: aged {rows:?}");
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "{label}: one upstream query"
+        );
+    }
+}
+
+/// A negative with no record at all has minimal TTL 0 in mihomo and is not
+/// cached; it carries no authority section either.
+#[tokio::test]
+async fn negative_without_soa_is_empty_and_not_cached() {
+    let (resolver, seen) = upstream(|m| m.metadata.response_code = ResponseCode::NXDomain).await;
+    let q = query("nosoa.t.", RecordType::A);
+    for _ in 0..2 {
+        let m = decode(&DnsServer::handle_query(&q, &resolver).await.unwrap());
+        assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+        assert!(m.authorities.is_empty() && m.answers.is_empty());
+    }
+    assert_eq!(seen.load(Ordering::SeqCst), 2, "asked again, not cached");
+}
+
+/// A name whose CNAME leads to no address (NODATA with only the CNAME) is
+/// answered with that CNAME, not an empty answer (mihomo relays the message).
+#[tokio::test]
+async fn cname_only_answer_is_relayed_not_emptied() {
+    let (resolver, _seen) = upstream(|m| {
+        m.add_answer(Record::from_rdata(
+            "alias.t.".parse().unwrap(),
+            100,
+            RData::CNAME(CNAME("dangling.zone.t.".parse().unwrap())),
+        ));
+    })
+    .await;
+    for qtype in [RecordType::A, RecordType::AAAA] {
+        let q = {
+            let mut m = Message::new(0x4242, MessageType::Query, OpCode::Query);
+            m.metadata.recursion_desired = true;
+            m.add_query(Query::query(
+                hickory_proto::rr::Name::from_ascii("Alias.T.").unwrap(),
+                qtype,
+            ));
+            m.to_bytes().unwrap()
+        };
+        for round in ["upstream", "cache"] {
+            let wire = DnsServer::handle_query(&q, &resolver).await.unwrap();
+            let m = decode(&wire);
+            assert_eq!(m.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(m.answers.len(), 1, "{qtype} {round}");
+            let rec = &m.answers[0];
+            assert_eq!(rec.record_type(), RecordType::CNAME, "{qtype} {round}");
+            assert_eq!(
+                rec.name.to_string(),
+                "Alias.T.",
+                "owner keeps the client's case"
+            );
+            assert!(
+                (99..=100).contains(&rec.ttl),
+                "{qtype} {round}: {}",
+                rec.ttl
+            );
+            assert!(matches!(&rec.data, RData::CNAME(t) if t.0.to_string() == "dangling.zone.t."));
+        }
+    }
+}
+
+/// HTTPS / SVCB for a fake-ip name that the upstream has no record for get
+/// mihomo's empty NOERROR (`handleMsgWithEmptyAnswer`) — no SOA, no NXDOMAIN.
+#[tokio::test]
+async fn fake_ip_https_and_svcb_are_empty_answers() {
+    use crate::fakeip::{MemoryStore, Pool};
+    let (addr, seen) = upstream_addr(|m| {
+        m.add_authority(soa(120));
+    })
+    .await;
+    let mut resolver = Resolver::new(
+        vec![addr],
+        Vec::new(),
+        DnsMode::FakeIp,
+        meow_trie::DomainTrie::new(),
+        false,
+        true,
+    );
+    resolver.set_fakeip_v4(Arc::new(
+        Pool::new(
+            "198.18.0.0/16".parse().unwrap(),
+            Arc::new(MemoryStore::new(32)),
+        )
+        .unwrap(),
+    ));
+    for qtype in [RecordType::HTTPS, RecordType::SVCB] {
+        let m = decode(
+            &DnsServer::handle_query(&query("fake.t.", qtype), &resolver)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(m.metadata.response_code, ResponseCode::NoError, "{qtype}");
+        assert!(m.answers.is_empty() && m.authorities.is_empty(), "{qtype}");
+    }
+    // The upstream is still consulted (ADR 0013 keeps real HTTPS records,
+    // minus their IP hints); only the empty case is flattened.
+    assert!(seen.load(Ordering::SeqCst) >= 2);
 }

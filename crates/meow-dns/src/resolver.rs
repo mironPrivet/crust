@@ -1,4 +1,4 @@
-use crate::answer_set::AnswerSet;
+use crate::answer_set::{AnswerSet, Negative};
 use crate::cache::{DnsCache, DnsCacheSnapshotEntry, FamilyCacheHit, FamilyNeg, QueryFamilies};
 use crate::client::{prefer_errno, ClientError, DnsClient, FamilyAnswer, FamilySet};
 use crate::fakeip::{Pool, Skipper};
@@ -506,8 +506,9 @@ pub(crate) enum AddressLookupResult {
     /// The upstream's multi-record or CNAME-bearing answer, relayed intact
     /// (mihomo `withResolver` returns the upstream message unchanged).
     Set(AnswerSet),
-    NoData,
-    NxDomain,
+    /// NOERROR with no address; carries the upstream's SOA / CNAME to relay.
+    NoData(Negative),
+    NxDomain(Negative),
     /// An upstream error rcode (NOTIMP, FORMERR, ...) relayed as it came.
     Rcode(ResponseCode),
     Failed,
@@ -565,8 +566,8 @@ impl FamilySet {
         let family_ok = |ans: &Option<FamilyAnswer>| {
             matches!(
                 ans,
-                Some(FamilyAnswer::NoData(_))
-                    | Some(FamilyAnswer::NxDomain(_))
+                Some(FamilyAnswer::NoData(..))
+                    | Some(FamilyAnswer::NxDomain(..))
                     | Some(FamilyAnswer::Rcode(_))
             )
         };
@@ -1640,8 +1641,8 @@ impl Resolver {
         match self.lookup_ipv4_result(host).await {
             AddressLookupResult::Answer(ip, ttl) => Some((ip, ttl)),
             AddressLookupResult::Set(set) => set.ips.first().map(|ip| (*ip, set.ttl)),
-            AddressLookupResult::NoData
-            | AddressLookupResult::NxDomain
+            AddressLookupResult::NoData(_)
+            | AddressLookupResult::NxDomain(_)
             | AddressLookupResult::Rcode(_)
             | AddressLookupResult::Failed => None,
         }
@@ -1659,7 +1660,7 @@ impl Resolver {
                         ips.iter()
                             .find(|ip| ip.is_ipv4())
                             .copied()
-                            .map_or(AddressLookupResult::NoData, |ip| {
+                            .map_or(AddressLookupResult::NoData(Negative::bare()), |ip| {
                                 AddressLookupResult::Answer(ip, HOSTS_ANSWER_TTL)
                             }),
                     );
@@ -1707,8 +1708,8 @@ impl Resolver {
         match self.lookup_ipv6_result(host).await {
             AddressLookupResult::Answer(ip, ttl) => Some((ip, ttl)),
             AddressLookupResult::Set(set) => set.ips.first().map(|ip| (*ip, set.ttl)),
-            AddressLookupResult::NoData
-            | AddressLookupResult::NxDomain
+            AddressLookupResult::NoData(_)
+            | AddressLookupResult::NxDomain(_)
             | AddressLookupResult::Rcode(_)
             | AddressLookupResult::Failed => None,
         }
@@ -1719,7 +1720,7 @@ impl Resolver {
     /// cache entries (issue #515).
     pub(crate) fn lookup_ipv6_local<'a>(&'a self, host: &'a str) -> LocalLookup<'a> {
         if !self.ipv6 {
-            return LocalLookup::Decided(AddressLookupResult::NoData);
+            return LocalLookup::Decided(AddressLookupResult::NoData(Negative::bare()));
         }
         if self.use_hosts {
             match self.lookup_hosts_entry(host) {
@@ -1728,7 +1729,7 @@ impl Resolver {
                         ips.iter()
                             .find(|ip| ip.is_ipv6())
                             .copied()
-                            .map_or(AddressLookupResult::NoData, |ip| {
+                            .map_or(AddressLookupResult::NoData(Negative::bare()), |ip| {
                                 AddressLookupResult::Answer(ip, HOSTS_ANSWER_TTL)
                             }),
                     );
@@ -1753,7 +1754,7 @@ impl Resolver {
                 }
             } else if self.fakeip_v4.is_some() && !self.skipper_bypasses(host) {
                 // v4-only fake-ip config: suppress AAAA so clients fall back.
-                return LocalLookup::Decided(AddressLookupResult::NoData);
+                return LocalLookup::Decided(AddressLookupResult::NoData(Negative::bare()));
             }
         }
         if let Some(hit) = self.fresh_family_hit(host, QueryFamilies::IPV6) {
@@ -1802,8 +1803,8 @@ impl Resolver {
             FamilyCacheHit::Answer(ips, ttl, shape) => {
                 Some(cached_answer(ips, *ttl, shape.as_ref()))
             }
-            FamilyCacheHit::NoData => Some(AddressLookupResult::NoData),
-            FamilyCacheHit::NxDomain => Some(AddressLookupResult::NxDomain),
+            FamilyCacheHit::NoData(n) => Some(AddressLookupResult::NoData(n.clone())),
+            FamilyCacheHit::NxDomain(n) => Some(AddressLookupResult::NxDomain(n.clone())),
             FamilyCacheHit::Miss => None,
         }
     }
@@ -1834,8 +1835,8 @@ impl Resolver {
                 FamilyCacheHit::Answer(ips, ttl, shape) => {
                     return cached_answer(ips, *ttl, shape.as_ref());
                 }
-                FamilyCacheHit::NoData => return AddressLookupResult::NoData,
-                FamilyCacheHit::NxDomain => return AddressLookupResult::NxDomain,
+                FamilyCacheHit::NoData(n) => return AddressLookupResult::NoData(n.clone()),
+                FamilyCacheHit::NxDomain(n) => return AddressLookupResult::NxDomain(n.clone()),
                 FamilyCacheHit::Miss => {}
             }
         }
@@ -1861,8 +1862,8 @@ impl Resolver {
                     FamilyCacheHit::Answer(ips, ttl, shape) => {
                         cached_answer(ips, *ttl, shape.as_ref())
                     }
-                    FamilyCacheHit::NoData => AddressLookupResult::NoData,
-                    FamilyCacheHit::NxDomain => AddressLookupResult::NxDomain,
+                    FamilyCacheHit::NoData(n) => AddressLookupResult::NoData(n.clone()),
+                    FamilyCacheHit::NxDomain(n) => AddressLookupResult::NxDomain(n.clone()),
                     FamilyCacheHit::Miss => AddressLookupResult::Failed,
                 };
             }
@@ -1877,7 +1878,7 @@ impl Resolver {
             Some(FamilyAnswer::Answer { ips, ttl, shape }) => {
                 let mut matching = ips.iter().copied().filter(|ip| family.contains_ip(*ip));
                 match (matching.next(), matching.next()) {
-                    (None, _) => AddressLookupResult::NoData,
+                    (None, _) => AddressLookupResult::NoData(Negative::bare()),
                     (Some(ip), None) if shape.is_none() => AddressLookupResult::Answer(ip, *ttl),
                     _ => AddressLookupResult::Set(AnswerSet {
                         ips: ips
@@ -1890,8 +1891,12 @@ impl Resolver {
                     }),
                 }
             }
-            Some(FamilyAnswer::NoData(_)) => AddressLookupResult::NoData,
-            Some(FamilyAnswer::NxDomain(_)) => AddressLookupResult::NxDomain,
+            Some(FamilyAnswer::NoData(_, sections)) => {
+                AddressLookupResult::NoData(Negative::fresh(sections.clone()))
+            }
+            Some(FamilyAnswer::NxDomain(_, sections)) => {
+                AddressLookupResult::NxDomain(Negative::fresh(sections.clone()))
+            }
             Some(FamilyAnswer::Rcode(code)) => AddressLookupResult::Rcode(*code),
             Some(FamilyAnswer::Failed) | None => AddressLookupResult::Failed,
         }
@@ -2209,26 +2214,31 @@ impl Resolver {
                         Some(&set.source),
                         FamilyNeg::None,
                         shape.clone(),
+                        None,
                     );
                 }
-                FamilyAnswer::NoData(ttl) => {
-                    self.cache.merge_family(
+                FamilyAnswer::NoData(ttl, sections) => {
+                    self.cache.merge_family_shaped(
                         host,
                         family,
                         &[],
                         *ttl,
                         Some(&set.source),
                         FamilyNeg::NoData,
+                        None,
+                        sections.clone(),
                     );
                 }
-                FamilyAnswer::NxDomain(ttl) => {
-                    self.cache.merge_family(
+                FamilyAnswer::NxDomain(ttl, sections) => {
+                    self.cache.merge_family_shaped(
                         host,
                         family,
                         &[],
                         *ttl,
                         Some(&set.source),
                         FamilyNeg::NxDomain,
+                        None,
+                        sections.clone(),
                     );
                 }
                 // Nothing to cache: transient failures, and error rcodes
@@ -2891,7 +2901,7 @@ mod tests {
         let result = resolver.lookup_ipv6_result("v4only.example").await;
         let elapsed = start.elapsed();
         assert!(
-            matches!(result, AddressLookupResult::NoData),
+            matches!(result, AddressLookupResult::NoData(_)),
             "expected NoData, got {result:?}"
         );
         // The per-query timeout is 5 s; first-definitive-negative must return
@@ -3331,11 +3341,11 @@ mod tests {
         ));
         assert!(matches!(
             resolver.lookup_ipv6_result("nodata.example").await,
-            AddressLookupResult::NoData
+            AddressLookupResult::NoData(_)
         ));
         assert!(matches!(
             resolver.lookup_ipv6_result("nodata.example").await,
-            AddressLookupResult::NoData
+            AddressLookupResult::NoData(_)
         ));
         assert!(matches!(
             resolver.lookup_ipv4_result("nodata.example").await,
@@ -4451,17 +4461,17 @@ mod tests {
         assert_eq!(resolver.resolve_ips("missing.example").await.unwrap(), None);
         assert!(matches!(
             resolver.lookup_ipv4_result("missing.example").await,
-            AddressLookupResult::NxDomain
+            AddressLookupResult::NxDomain(_)
         ));
         // v6 NXDOMAIN is cached from the parallel A+AAAA query — both
         // families return NXDOMAIN and are cached per-family.
         assert!(matches!(
             resolver.lookup_ipv6_result("missing.example").await,
-            AddressLookupResult::NxDomain
+            AddressLookupResult::NxDomain(_)
         ));
         assert!(matches!(
             resolver.lookup_ipv4_result("missing.example").await,
-            AddressLookupResult::NxDomain
+            AddressLookupResult::NxDomain(_)
         ));
         // Both A and AAAA were queried once (parallel dual-stack path);
         // subsequent lookups are served from cache.

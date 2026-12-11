@@ -18,7 +18,7 @@
 // Per-entry savings: CacheEntry 40 B → 32 B (−8 B); ReverseEntry 40 B → 32 B (−8 B).
 // At default caps (1024 fwd, 4096 rev): total struct savings ≈ 40 KiB; on top,
 // reverse-entry domain allocation drops from N+1 to 1 per cache write.
-use crate::answer_set::AnswerShape;
+use crate::answer_set::{AnswerShape, Negative, Sections};
 use hickory_proto::rr::RecordType;
 use lru::LruCache;
 use parking_lot::Mutex;
@@ -87,6 +87,10 @@ struct EntryMeta {
     source: Option<Arc<str>>,
     v4: Option<Arc<AnswerShape>>,
     v6: Option<Arc<AnswerShape>>,
+    /// Per family, what the upstream sent with a NODATA / NXDOMAIN (its SOA,
+    /// a CNAME that leads nowhere) — relayed on a cache hit.
+    neg_v4: Option<Arc<Sections>>,
+    neg_v6: Option<Arc<Sections>>,
 }
 
 impl EntryMeta {
@@ -98,9 +102,22 @@ impl EntryMeta {
         }
     }
 
+    fn sections(&self, family: QueryFamilies) -> Option<&Arc<Sections>> {
+        if family == QueryFamilies::IPV4 {
+            self.neg_v4.as_ref()
+        } else {
+            self.neg_v6.as_ref()
+        }
+    }
+
     /// `None` when there is nothing to remember, so plain entries stay unboxed.
     fn boxed(self) -> Option<Box<Self>> {
-        (self.source.is_some() || self.v4.is_some() || self.v6.is_some()).then(|| Box::new(self))
+        (self.source.is_some()
+            || self.v4.is_some()
+            || self.v6.is_some()
+            || self.neg_v4.is_some()
+            || self.neg_v6.is_some())
+        .then(|| Box::new(self))
     }
 }
 
@@ -242,12 +259,12 @@ pub(crate) enum FamilyCacheHit {
     /// The family was queried and is still fresh, but the upstream returned no
     /// IPs of this family (NOERROR with zero answers). Serve NODATA without
     /// re-querying until this family's own expiry fires.
-    NoData,
+    NoData(Negative),
     /// The family was queried and is still fresh, and the upstream
     /// authoritatively said the name does not exist (NXDOMAIN). Serve the
     /// NXDOMAIN rcode from cache — preserving the rcode on a cache hit (RFC
     /// 2308) instead of collapsing it to NODATA.
-    NxDomain,
+    NxDomain(Negative),
     /// The family was never queried, or its answer has expired — the caller
     /// must query it upstream.
     Miss,
@@ -394,9 +411,17 @@ fn family_hit(
         // Fresh negative for this family. Distinguish a cached NXDOMAIN
         // (serve the real rcode) from a plain NODATA so the DNS server can
         // emit rcode 3 vs rcode 0 on a cache hit (RFC 2308).
+        let negative = Negative::cached(
+            entry
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.sections(family))
+                .cloned(),
+            remaining,
+        );
         match entry.neg.family_kind(family) {
-            FamilyNeg::NxDomain => FamilyCacheHit::NxDomain,
-            _ => FamilyCacheHit::NoData,
+            FamilyNeg::NxDomain => FamilyCacheHit::NxDomain(negative),
+            _ => FamilyCacheHit::NoData(negative),
         }
     } else {
         let shape = entry
@@ -582,6 +607,7 @@ impl DnsCache {
     /// own TTL fires). `neg` records whether the empty-ips case is NODATA or
     /// NXDOMAIN so the rcode is preserved on a cache hit (RFC 2308). `ttl` is
     /// the upstream TTL.
+    #[cfg(test)]
     pub(crate) fn merge_family(
         &self,
         domain: &str,
@@ -591,7 +617,7 @@ impl DnsCache {
         source: Option<&str>,
         neg: FamilyNeg,
     ) {
-        self.merge_family_shaped(domain, family, ips, ttl, source, neg, None);
+        self.merge_family_shaped(domain, family, ips, ttl, source, neg, None, None);
     }
 
     /// [`Self::merge_family`] that also records the upstream answer's CNAME
@@ -608,6 +634,7 @@ impl DnsCache {
         source: Option<&str>,
         neg: FamilyNeg,
         shape: Option<Arc<AnswerShape>>,
+        sections: Option<Arc<Sections>>,
     ) {
         debug_assert!(
             ips.iter().all(|ip| family.contains_ip(*ip)),
@@ -660,6 +687,8 @@ impl DnsCache {
         let mut merged_source = source.map(Arc::from);
         let mut this_shape = shape;
         let mut other_shape: Option<Arc<AnswerShape>> = None;
+        let mut this_sections = sections;
+        let mut other_sections: Option<Arc<Sections>> = None;
         // Start with this family's kind; preserve the other family's kind if
         // its answer is still fresh (so a later A query doesn't wipe a cached
         // AAAA NXDOMAIN, and vice versa).
@@ -696,6 +725,11 @@ impl DnsCache {
                     .meta
                     .as_ref()
                     .and_then(|meta| meta.shape(family))
+                    .cloned();
+                this_sections = existing
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.sections(family))
                     .cloned();
                 merged.extend_from_slice(&existing_family_ips);
                 merged_neg = merged_neg.with(
@@ -746,6 +780,11 @@ impl DnsCache {
                         .as_ref()
                         .and_then(|meta| meta.shape(other))
                         .cloned();
+                    other_sections = existing
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.sections(other))
+                        .cloned();
                 }
             }
             if merged_source.is_none() {
@@ -779,10 +818,17 @@ impl DnsCache {
                     } else {
                         (other_shape, this_shape)
                     };
+                    let (neg_v4, neg_v6) = if family == QueryFamilies::IPV4 {
+                        (this_sections, other_sections)
+                    } else {
+                        (other_sections, this_sections)
+                    };
                     EntryMeta {
                         source: merged_source,
                         v4,
                         v6,
+                        neg_v4,
+                        neg_v6,
                     }
                     .boxed()
                 },
@@ -994,7 +1040,10 @@ mod tests {
     fn cache_keys_strip_trailing_dots_and_case_fold() {
         let c = DnsCache::new(64);
         c.put("Example.COM.", &[ipv4(1, 2, 3, 4)], Duration::from_secs(60));
-        assert_eq!(c.get("example.com").as_deref(), Some(&[ipv4(1, 2, 3, 4)][..]));
+        assert_eq!(
+            c.get("example.com").as_deref(),
+            Some(&[ipv4(1, 2, 3, 4)][..])
+        );
         assert_eq!(
             c.get("EXAMPLE.COM..").as_deref(),
             Some(&[ipv4(1, 2, 3, 4)][..])
@@ -1240,7 +1289,7 @@ mod tests {
         // v4 is a fresh answer; v6 is a fresh negative (NoData) — both families
         // are now answered from cache without dropping the v4 address.
         assert!(matches!(no_v6.v4, FamilyCacheHit::Answer(..)));
-        assert!(matches!(no_v6.v6, FamilyCacheHit::NoData));
+        assert!(matches!(no_v6.v6, FamilyCacheHit::NoData(_)));
 
         c.merge_family(
             "dual.example",
@@ -1296,7 +1345,7 @@ mod tests {
             v4_ttl > Duration::from_secs(3500),
             "A TTL {v4_ttl:?} must not be collapsed to the AAAA's 10 s",
         );
-        assert!(matches!(entry.v6, FamilyCacheHit::NoData));
+        assert!(matches!(entry.v6, FamilyCacheHit::NoData(_)));
     }
 
     #[test]
@@ -1374,7 +1423,7 @@ mod tests {
         );
         let hit = c.get_lookup("gone.example").expect("entry cached");
         assert!(
-            matches!(hit.v4, FamilyCacheHit::NxDomain),
+            matches!(hit.v4, FamilyCacheHit::NxDomain(_)),
             "cached v4 NXDOMAIN must read back as NxDomain, got {:?}",
             hit.v4
         );
@@ -1406,7 +1455,7 @@ mod tests {
             FamilyNeg::NoData,
         );
         let hit = c.get_lookup("race.example").unwrap();
-        assert!(matches!(hit.v4, FamilyCacheHit::NxDomain));
+        assert!(matches!(hit.v4, FamilyCacheHit::NxDomain(_)));
         assert!(hit.v4.is_fresh());
     }
 
@@ -1450,7 +1499,7 @@ mod tests {
             FamilyNeg::NoData,
         );
         let hit = c.get_lookup("empty.example").unwrap();
-        assert!(matches!(hit.v4, FamilyCacheHit::NoData));
+        assert!(matches!(hit.v4, FamilyCacheHit::NoData(_)));
     }
 
     /// Merging a fresh A answer over a cached AAAA NXDOMAIN must preserve the
@@ -1483,7 +1532,7 @@ mod tests {
         assert!(matches!(hit.v4, FamilyCacheHit::Answer(ips, _, _) if ips == [v4].into()));
         // The AAAA NXDOMAIN kind survived the A merge.
         assert!(
-            matches!(hit.v6, FamilyCacheHit::NxDomain),
+            matches!(hit.v6, FamilyCacheHit::NxDomain(_)),
             "AAAA NXDOMAIN kind must survive the A merge, got {:?}",
             hit.v6
         );
@@ -1497,8 +1546,8 @@ mod tests {
         let c = DnsCache::new(64);
         c.put("nope.example", &[], Duration::from_secs(30));
         let hit = c.get_lookup("nope.example").unwrap();
-        assert!(matches!(hit.v4, FamilyCacheHit::NxDomain));
-        assert!(matches!(hit.v6, FamilyCacheHit::NxDomain));
+        assert!(matches!(hit.v4, FamilyCacheHit::NxDomain(_)));
+        assert!(matches!(hit.v6, FamilyCacheHit::NxDomain(_)));
     }
 
     /// Regression: `merge_family` must NOT revive an expired sibling family.

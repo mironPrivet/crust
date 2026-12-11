@@ -414,8 +414,12 @@ impl DnsServer {
                 }
                 Self::build_set_response(id, data, flags, question_len, &set)
             }
-            AddressLookupResult::NoData => Self::build_noerror_empty(id, data, flags, question_len),
-            AddressLookupResult::NxDomain => Self::build_nxdomain(id, data, flags, question_len),
+            AddressLookupResult::NoData(negative) => {
+                Self::build_negative(id, data, flags, question_len, false, &negative)
+            }
+            AddressLookupResult::NxDomain(negative) => {
+                Self::build_negative(id, data, flags, question_len, true, &negative)
+            }
             AddressLookupResult::Rcode(code) => {
                 Self::build_error_rcode(id, data, flags, question_len, code)
             }
@@ -608,12 +612,26 @@ impl DnsServer {
                                     resolver, &domain, &set.ips, set.ttl,
                                 ),
                             },
-                            AddressLookupResult::NoData => LocalResponse::plain(
-                                Self::build_noerror_empty(id, data, flags, question_len),
-                            ),
-                            AddressLookupResult::NxDomain => LocalResponse::plain(
-                                Self::build_nxdomain(id, data, flags, question_len),
-                            ),
+                            AddressLookupResult::NoData(negative) => {
+                                LocalResponse::plain(Self::build_negative(
+                                    id,
+                                    data,
+                                    flags,
+                                    question_len,
+                                    false,
+                                    &negative,
+                                ))
+                            }
+                            AddressLookupResult::NxDomain(negative) => {
+                                LocalResponse::plain(Self::build_negative(
+                                    id,
+                                    data,
+                                    flags,
+                                    question_len,
+                                    true,
+                                    &negative,
+                                ))
+                            }
                             AddressLookupResult::Rcode(code) => LocalResponse::plain(
                                 Self::build_error_rcode(id, data, flags, question_len, code),
                             ),
@@ -734,6 +752,22 @@ impl DnsServer {
                 // the same way, and unrelated glue keeps its hints. The
                 // ipv6 hint additionally drops whenever the client cannot
                 // use IPv6 anyway.
+                // A fake-ip name's HTTPS/SVCB with nothing to say is mihomo's
+                // `handleMsgWithEmptyAnswer`: NOERROR, no records of any kind
+                // (not the upstream's NXDOMAIN or its SOA). Real records keep
+                // the ADR-0013 hint-stripping path below.
+                if matches!(record_type, RecordType::HTTPS | RecordType::SVCB)
+                    && l.answers.is_empty()
+                    && matches!(
+                        l.metadata.response_code,
+                        ResponseCode::NoError | ResponseCode::NXDomain
+                    )
+                    && resolver.fake_ip_active_for(domain)
+                {
+                    l.metadata.response_code = ResponseCode::NoError;
+                    l.authorities.clear();
+                    l.additionals.clear();
+                }
                 let strip_ipv6_hint = !resolver.ipv6_enabled();
                 for rec in l
                     .answers
@@ -1254,6 +1288,37 @@ impl DnsServer {
         }
 
         response
+    }
+
+    /// A NODATA / NXDOMAIN with what the upstream sent alongside it — its SOA
+    /// (negative-caching information for the client's own resolver), or the
+    /// CNAME of a name that leads to no address — relayed like mihomo's
+    /// `withResolver` hands the upstream message on. Without any, the plain
+    /// empty answer.
+    fn build_negative(
+        id: u16,
+        query: &[u8],
+        flags: u16,
+        question_len: usize,
+        nxdomain: bool,
+        negative: &crate::answer_set::Negative,
+    ) -> Vec<u8> {
+        let base = if nxdomain {
+            Self::build_nxdomain(id, query, flags, question_len)
+        } else {
+            Self::build_noerror_empty(id, query, flags, question_len)
+        };
+        let Some(sections) = &negative.sections else {
+            return base;
+        };
+        let Ok(mut response) = Message::from_vec(&base) else {
+            return base;
+        };
+        let Some(qname) = response.queries.first().map(|q| q.name.clone()) else {
+            return base;
+        };
+        sections.add_to(&mut response, &qname, negative.remaining);
+        response.to_vec().unwrap_or(base)
     }
 
     /// SERVFAIL as mihomo's `ServeDNS` builds it on a failed lookup:
