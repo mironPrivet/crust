@@ -1419,6 +1419,7 @@ impl ProxyProvider {
         // `ss://`/`vmess://`/... links instead of YAML, and mihomo's
         // provider parser has the same fallback (`convert.ConvertsV2Ray`).
         let mut proxy_maps = parse_payload_maps(content)?;
+        crate::weak_decode::weak_decode_proxies(&mut proxy_maps);
 
         // Pre-resolve any DNS-sourced ECH configs into inline base64 — keeps
         // `parse_proxy` itself sync. An `ech-opts.enable: true` node with no

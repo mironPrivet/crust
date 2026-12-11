@@ -392,6 +392,8 @@ pub fn parse_subscription_yaml(
                 tracing::warn!("subscription 'proxies' entry has no string 'name'; skipping");
                 continue;
             }
+            let mut hm = hm;
+            crate::weak_decode::weak_decode_proxy(&mut hm);
             proxies.push(hm);
         } else {
             // A non-mapping `proxies:` entry is a payload shape defect — it

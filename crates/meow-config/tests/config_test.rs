@@ -5459,9 +5459,20 @@ proxies:
     assert_dead_placeholder(&config, "bad-direct", meow_common::AdapterType::Unavailable);
 }
 
+/// Go's weak decoder renders a numeric `name: 7` as the string "7"
+/// (`structure.decodeString`), so it is a valid node name, not an unusable one.
+#[tokio::test]
+async fn numeric_static_leaf_name_is_weak_decoded_like_go() {
+    let yaml = "proxies:\n  - type: socks5\n    name: 7\n    server: 127.0.0.1\n    port: 1080\n";
+    let config = load_config_from_str(&format!("strict: true\n{yaml}"))
+        .await
+        .expect("numeric name loads");
+    assert!(config.proxies.contains_key("7"));
+}
+
 #[tokio::test]
 async fn invalid_static_leaf_names_skip_leniently_and_fail_strictly() {
-    for name_line in ["    name: \"\"\n", "    name: \"   \"\n", "    name: 7\n"] {
+    for name_line in ["    name: \"\"\n", "    name: \"   \"\n"] {
         let yaml = format!(
             "proxies:\n  - type: socks5\n{name_line}    server: 127.0.0.1\n    port: 1080\n"
         );
@@ -6508,4 +6519,13 @@ listeners:
         panic!("a mapping-shaped `users:` on a mixed listener must not load");
     };
     assert!(err.to_string().contains("users"), "{err}");
+}
+
+/// CF-01: Go weak-decodes quoted numbers in `proxies:` (`port: '8388'`,
+/// converters emit it). Out-of-range values are still rejected by crust (CF-05).
+#[tokio::test]
+async fn quoted_numeric_proxy_fields_load_like_go() {
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.1.1.1, port: '8388', cipher: aes-128-gcm, password: 123456, udp: 1}\nrules:\n  - MATCH,a\n";
+    let config = load_config_from_str(yaml).await.expect("quoted port loads");
+    assert!(config.proxies.contains_key("a"));
 }

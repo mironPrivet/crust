@@ -48,6 +48,7 @@ pub fn global_ua_serial() -> &'static tokio::sync::Mutex<()> {
 }
 
 pub(crate) mod validation;
+mod weak_decode;
 mod yaml_tree;
 
 pub use dropped_providers::DroppedProviders;
@@ -2135,6 +2136,10 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
     // Alias-conflict warnings are scoped to the document admission — this
     // parse — not to the rebuild passes it later fans out to (issue #974).
     validation::warn_store_fake_ip_alias(&raw);
+    let mut raw = raw;
+    if let Some(proxies) = raw.proxies.as_mut() {
+        weak_decode::weak_decode_proxies(proxies);
+    }
     Ok(raw)
 }
 
