@@ -20,7 +20,22 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 #[cfg(test)]
 type AcceptedSocketInspector = Arc<dyn Fn(&tokio::net::TcpStream) + Send + Sync>;
 
+/// Which protocols a [`MixedListener`] accepts (mihomo's `type: mixed`,
+/// `http` and `socks` listeners share the accept loop, not the dispatch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListenerProtocols {
+    /// SOCKS4/4a, SOCKS5 and HTTP, told apart by the first byte.
+    #[default]
+    Mixed,
+    /// HTTP proxy only: every connection is an HTTP request, a SOCKS
+    /// greeting is garbage and gets the HTTP parser's silence.
+    Http,
+    /// SOCKS4/4a and SOCKS5 only: any other first byte closes the socket.
+    Socks,
+}
+
 pub struct MixedListener {
+    protocols: ListenerProtocols,
     tunnel: Tunnel,
     listen_addr: SocketAddr,
     sniffer: Option<Arc<SnifferRuntime>>,
@@ -59,6 +74,7 @@ pub struct MixedListener {
 impl MixedListener {
     pub fn new(tunnel: Tunnel, listen_addr: SocketAddr, name: String) -> Self {
         Self {
+            protocols: ListenerProtocols::Mixed,
             tunnel,
             listen_addr,
             sniffer: None,
@@ -78,6 +94,13 @@ impl MixedListener {
     #[cfg(test)]
     fn with_accepted_socket_inspector(mut self, inspector: AcceptedSocketInspector) -> Self {
         self.accepted_socket_inspector = Some(inspector);
+        self
+    }
+
+    /// Restrict the listener to one protocol family (`type: http` /
+    /// `type: socks`); the default accepts all of them.
+    pub fn with_protocols(mut self, protocols: ListenerProtocols) -> Self {
+        self.protocols = protocols;
         self
     }
 
@@ -316,8 +339,10 @@ impl MixedListener {
             let auth = self.auth.clone();
             let route_override = self.route_override.clone();
             let routing_mark = self.routing_mark;
+            let protocols = self.protocols;
             conns.spawn(async move {
                 handle_connection(
+                    protocols,
                     tunnel,
                     stream,
                     src_addr,
@@ -341,6 +366,7 @@ impl MixedListener {
               handler forwards; bundling them only renames the list"
 )]
 async fn handle_connection(
+    protocols: ListenerProtocols,
     tunnel: Tunnel,
     stream: tokio::net::TcpStream,
     src_addr: SocketAddr,
@@ -366,7 +392,17 @@ async fn handle_connection(
         }
     }
 
-    if peek[0] == 0x04 {
+    let (socks, http) = match protocols {
+        ListenerProtocols::Mixed => (true, true),
+        ListenerProtocols::Http => (false, true),
+        ListenerProtocols::Socks => (true, false),
+    };
+    if !http && !matches!(peek[0], 0x04 | 0x05) {
+        // mihomo's `type: socks` closes on any other first byte.
+        socks5::close_like_go(&stream);
+        return;
+    }
+    if socks && peek[0] == 0x04 {
         // SOCKS4 / SOCKS4a (upstream mixed `socks4.Version` arm)
         socks5::handle_socks4(
             &tunnel,
@@ -379,7 +415,7 @@ async fn handle_connection(
             route_override.as_ref(),
         )
         .await;
-    } else if peek[0] == 0x05 {
+    } else if socks && peek[0] == 0x05 {
         // SOCKS5
         socks5::handle_socks5(
             &tunnel,

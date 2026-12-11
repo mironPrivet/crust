@@ -212,3 +212,42 @@ async fn http_auth_error_bytes_match_mihomo() {
     let ok = http_connect(bound, echo, Some("basic dXNlcjpwYXNz")).await;
     assert!(ok.starts_with("HTTP/1.1 200 "), "{ok:?}");
 }
+
+/// `type: socks` closes on an HTTP request and `type: http` never answers a
+/// SOCKS greeting (mihomo dispatches by listener type; only `mixed` peeks).
+#[tokio::test]
+async fn single_protocol_listeners_do_not_cross_dispatch() {
+    use meow_listener::ListenerProtocols;
+    let echo = spawn_echo_server().await;
+
+    let socks_only = start(|l| l.with_protocols(ListenerProtocols::Socks)).await;
+    let mut c = TcpStream::connect(socks_only).await.unwrap();
+    c.write_all(format!("CONNECT {echo} HTTP/1.1\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut out))
+        .await
+        .expect("socks listener kept an HTTP client open")
+        .unwrap();
+    assert!(out.is_empty(), "socks listener answered HTTP: {out:?}");
+    // SOCKS5 still works there.
+    let mut c = TcpStream::connect(socks_only).await.unwrap();
+    c.write_all(&[5, 1, 0]).await.unwrap();
+    let mut r = [0u8; 2];
+    c.read_exact(&mut r).await.unwrap();
+    assert_eq!(r, [5, 0]);
+
+    let http_only = start(|l| l.with_protocols(ListenerProtocols::Http)).await;
+    let mut c = TcpStream::connect(http_only).await.unwrap();
+    c.write_all(&[5, 1, 0]).await.unwrap();
+    let mut r = [0u8; 2];
+    let got = tokio::time::timeout(Duration::from_millis(500), c.read_exact(&mut r)).await;
+    assert!(
+        got.is_err(),
+        "http listener answered a SOCKS greeting: {r:?}"
+    );
+    // HTTP CONNECT still works there.
+    let head = http_connect(http_only, echo, None).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+}

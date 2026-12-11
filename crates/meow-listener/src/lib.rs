@@ -80,7 +80,7 @@ pub mod wireguard;
 pub(crate) mod stream_sniff;
 
 #[cfg(feature = "listener-mixed")]
-pub use mixed::MixedListener;
+pub use mixed::{ListenerProtocols, MixedListener};
 #[cfg(feature = "listener-shadowsocks")]
 pub use shadowsocks::{validate_listener_material, ShadowsocksListener, SsObfsMode};
 pub use sniffer::SnifferRuntime;

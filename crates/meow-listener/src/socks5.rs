@@ -94,7 +94,7 @@ pub async fn handle_socks5(
 /// its handshake has nothing left in the kernel buffer when mihomo closes
 /// and sees a clean FIN; closing a socket with unread bytes would send an
 /// RST instead.
-fn close_like_go(stream: &TcpStream) {
+pub(crate) fn close_like_go(stream: &TcpStream) {
     let mut sink = [0u8; 4096];
     while matches!(stream.try_read(&mut sink), Ok(n) if n > 0) {}
 }

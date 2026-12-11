@@ -2101,7 +2101,15 @@ async fn run(
                     }
                     let bound = socket.local_addr().unwrap_or(addr);
                     nl.port = bound.port();
+                    // `type: http` / `type: socks` are single-protocol like
+                    // mihomo's; only `mixed` sniffs the first byte.
+                    let protocols = match &nl.spec {
+                        ListenerSpec::Http => meow_listener::ListenerProtocols::Http,
+                        ListenerSpec::Socks5 => meow_listener::ListenerProtocols::Socks,
+                        _ => meow_listener::ListenerProtocols::Mixed,
+                    };
                     let listener = MixedListener::new(tunnel.clone(), bound, nl.name.clone())
+                        .with_protocols(protocols)
                         .with_sniffer(Arc::clone(&sniffer_runtime))
                         .with_auth(Arc::clone(&auth))
                         .with_users(nl.users.clone())
