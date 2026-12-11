@@ -479,22 +479,28 @@ proxy-groups:
     );
 }
 
-/// `strict: true` must not false-positive on legal `hosts:` keys: a
-/// trailing-dot spelling (`x.com.`, `x.com..`, `+.z.com.`) normalizes
-/// onto the same live trie slot as `x.com` — only genuinely dead keys
-/// (empty labels, refused bodies) are flagged.
+/// A trailing-dot `hosts:` key is not a valid domain pattern in mihomo
+/// (`ValidAndSplitDomain` rejects it, so Go refuses the config), and the
+/// trie has refused such keys since `7653e1ff`. `strict: true` therefore
+/// hard-errors on it; lenient mode warns and skips the key. (This test used
+/// to assert the pre-rework #822 behaviour, where the trie stripped the dot.)
 #[tokio::test]
-async fn test_strict_hosts_accepts_trailing_dot_keys() {
-    let yaml = r#"
-strict: true
-hosts:
-  "x.com.": "1.2.3.4"
-  "y.com..": "1.2.3.5"
-  "+.z.com.": "1.2.3.6"
-"#;
-    load_config_from_str(yaml)
+async fn test_strict_hosts_rejects_trailing_dot_keys() {
+    for key in ["x.com.", "y.com..", "+.z.com."] {
+        let yaml = format!("strict: true\nhosts:\n  \"{key}\": \"1.2.3.4\"\n");
+        let err = load_config_from_str(&yaml)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("strict must reject the trailing-dot key {key:?}"));
+        assert!(
+            err.to_string().contains("not a valid domain pattern"),
+            "{key:?}: unexpected error: {err}"
+        );
+    }
+    // The same keys without `strict` load (warn + skip) and a plain key stays live.
+    load_config_from_str("hosts:\n  \"x.com.\": \"1.2.3.4\"\n  \"ok.com\": \"1.2.3.5\"\n")
         .await
-        .expect("trailing-dot hosts keys are live keys — strict must not flag them");
+        .expect("lenient mode warns about the key instead of failing");
 }
 
 /// The same strict run must still catch a key that is actually dead: an
