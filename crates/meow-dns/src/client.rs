@@ -1304,9 +1304,7 @@ impl DnsClient {
     /// question must match the request before any response flags or records
     /// are used.
     pub async fn query(&self, name: &str, record_type: RecordType) -> Result<Message, ClientError> {
-        let parsed: Name = name
-            .parse()
-            .map_err(|_| ClientError::Protocol("invalid query name"))?;
+        let parsed = parse_query_name(name)?;
         self.query_name(&parsed, record_type).await
     }
 
@@ -1332,9 +1330,7 @@ impl DnsClient {
         name: &str,
         record_type: RecordType,
     ) -> Result<Message, ClientError> {
-        let parsed: Name = name
-            .parse()
-            .map_err(|_| ClientError::Protocol("invalid query name"))?;
+        let parsed = parse_query_name(name)?;
         self.query_parsed(Query::query(parsed, record_type)).await
     }
 
@@ -2627,6 +2623,20 @@ fn ip_from_record(rec: &Record) -> Option<IpAddr> {
     }
 }
 
+/// The name an upstream query carries. mihomo forwards the client's spelling
+/// untouched (`PLAIN.T` stays `PLAIN.T` on the wire), while `Name::from_str`
+/// lowercases through its IDNA path — ASCII names go through `from_ascii`,
+/// which keeps the case; anything else takes the IDNA parse.
+fn parse_query_name(name: &str) -> Result<Name, ClientError> {
+    if name.is_ascii() {
+        if let Ok(parsed) = Name::from_ascii(name) {
+            return Ok(parsed);
+        }
+    }
+    name.parse()
+        .map_err(|_| ClientError::Protocol("invalid query name"))
+}
+
 fn canonical_name(name: &Name) -> Name {
     let mut canonical = name.to_lowercase();
     canonical.set_fqdn(true);
@@ -3520,6 +3530,29 @@ fn tls_layer(sni: &str, alpn: &[&str], extra_roots: &[Vec<u8>]) -> Result<TlsLay
         ..TlsConfig::new(sni)
     };
     TlsLayer::new(&config).map_err(|e| ClientError::Tls(format!("invalid SNI '{sni}': {e}")))
+}
+
+#[cfg(test)]
+mod query_name_case_tests {
+    use super::parse_query_name;
+
+    #[test]
+    fn upstream_query_name_keeps_the_clients_case() {
+        let trim = |n: &str| {
+            parse_query_name(n)
+                .unwrap()
+                .to_ascii()
+                .trim_end_matches('.')
+                .to_owned()
+        };
+        assert_eq!(trim("PLAIN.T"), "PLAIN.T");
+        assert_eq!(trim("Plain.t."), "Plain.t");
+        // Non-ASCII names still take the IDNA path.
+        assert!(parse_query_name("bücher.example")
+            .unwrap()
+            .to_ascii()
+            .starts_with("xn--"));
+    }
 }
 
 #[cfg(test)]
