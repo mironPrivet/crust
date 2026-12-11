@@ -461,7 +461,6 @@ impl DnsCache {
         let domain = normalize_domain(domain);
         let shard = &self.cache[shard_str(&domain)];
         let mut cache = shard.lock();
-        let mut expired = false;
         let lookup = cache.get(domain.as_ref()).map(|entry| {
             let now = Instant::now();
             let v4_fresh = entry.queried.contains(QueryFamilies::IPV4) && entry.expire_v4 > now;
@@ -492,13 +491,36 @@ impl DnsCache {
                     v6,
                 });
             }
-            // No family is still fresh — evict on the way out.
-            expired = true;
-        }
-        if expired {
-            cache.pop(domain.as_ref());
+            // No family is still fresh. The entry stays: it is the stale
+            // answer `get_stale_family` serves (bounded by the LRU cap).
         }
         None
+    }
+
+    /// The entry's answer for one family even when it has expired, aged to
+    /// one second (mihomo's `lru.WithStale` cache: an expired message is
+    /// still served, with every TTL set to 1, while a refresh runs in the
+    /// background). `None` when the family was never cached. Unlike
+    /// [`Self::get_lookup`] this never evicts.
+    pub(crate) fn get_stale_family(
+        &self,
+        domain: &str,
+        family: QueryFamilies,
+    ) -> Option<FamilyCacheHit> {
+        let domain = normalize_domain(domain);
+        let cache = self.cache[shard_str(&domain)].lock();
+        let entry = cache.peek(domain.as_ref())?;
+        if !entry.queried.contains(family) {
+            return None;
+        }
+        let expire = if family == QueryFamilies::IPV4 {
+            entry.expire_v4
+        } else {
+            entry.expire_v6
+        };
+        let one = Duration::from_secs(1);
+        let now = expire.checked_sub(one).unwrap_or(expire);
+        Some(family_hit(entry, family, true, now))
     }
 
     /// Insert a resolved-domain record. Takes the IP list by reference to
@@ -558,6 +580,7 @@ impl DnsCache {
         let reverse_expire_at = now + ttl.max(REVERSE_TTL_FLOOR);
         let domain = normalize_domain(domain);
         let key: Arc<str> = Arc::from(domain.as_ref());
+        let rev_key: Arc<str> = fold_domain(domain.as_ref());
 
         // One reverse-shard lock per unique shard; common case is N=2-4 IPs
         // so we just take each shard's lock per insert. For larger N we
@@ -568,7 +591,7 @@ impl DnsCache {
             reverse.put(
                 ip,
                 ReverseEntry {
-                    domain: Arc::clone(&key),
+                    domain: Arc::clone(&rev_key),
                     expire_at: reverse_expire_at,
                 },
             );
@@ -663,13 +686,14 @@ impl DnsCache {
         let reverse_expire_at = now + ttl.max(REVERSE_TTL_FLOOR);
         let domain = normalize_domain(domain);
         let key: Arc<str> = Arc::from(domain.as_ref());
+        let rev_key: Arc<str> = fold_domain(domain.as_ref());
 
         for &ip in ips {
             let mut reverse = self.reverse[shard_ip(ip)].lock();
             reverse.put(
                 ip,
                 ReverseEntry {
-                    domain: Arc::clone(&key),
+                    domain: Arc::clone(&rev_key),
                     expire_at: reverse_expire_at,
                 },
             );
@@ -1000,12 +1024,20 @@ impl DnsCache {
     }
 }
 
+/// The forward cache key. mihomo keys its message cache on `q.String()`, so
+/// the client's case is part of the key (`PLAIN.T` and `plain.t` are two
+/// entries, each fetched from the upstream); only the trailing dot is dropped.
 fn normalize_domain(domain: &str) -> Cow<'_, str> {
-    let domain = domain.trim_end_matches('.');
+    Cow::Borrowed(domain.trim_end_matches('.'))
+}
+
+/// The name stored in the reverse (IP -> host) map: case-folded, so rule
+/// matching on a recovered host does not depend on how the client spelled it.
+fn fold_domain(domain: &str) -> Arc<str> {
     if domain.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(domain.to_ascii_lowercase())
+        Arc::from(domain.to_ascii_lowercase())
     } else {
-        Cow::Borrowed(domain)
+        Arc::from(domain)
     }
 }
 
@@ -1037,15 +1069,15 @@ mod tests {
     }
 
     #[test]
-    fn cache_keys_strip_trailing_dots_and_case_fold() {
+    fn cache_keys_strip_trailing_dots() {
         let c = DnsCache::new(64);
         c.put("Example.COM.", &[ipv4(1, 2, 3, 4)], Duration::from_secs(60));
         assert_eq!(
-            c.get("example.com").as_deref(),
+            c.get("Example.COM").as_deref(),
             Some(&[ipv4(1, 2, 3, 4)][..])
         );
         assert_eq!(
-            c.get("EXAMPLE.COM..").as_deref(),
+            c.get("Example.COM..").as_deref(),
             Some(&[ipv4(1, 2, 3, 4)][..])
         );
     }
@@ -1060,26 +1092,42 @@ mod tests {
     }
 
     #[test]
-    fn cache_keys_are_ascii_case_insensitive() {
+    fn cache_keys_are_case_sensitive_like_mihomo() {
         let c = DnsCache::new(64);
         let ip = ipv4(1, 2, 3, 4);
         c.put("GitHub.COM", &[ip], Duration::from_secs(30));
-        assert_eq!(c.get("github.com").as_deref(), Some(&[ip][..]));
-        assert_eq!(c.get("GITHUB.com").as_deref(), Some(&[ip][..]));
+        assert_eq!(c.get("GitHub.COM").as_deref(), Some(&[ip][..]));
+        assert!(c.get("github.com").is_none());
         assert_eq!(c.reverse_lookup(ip).as_deref(), Some("github.com"));
     }
 
     #[test]
-    fn get_on_expired_entry_returns_none_and_evicts() {
+    fn get_on_expired_entry_returns_none_but_keeps_the_stale_answer() {
         let c = DnsCache::new(64);
         c.put("x.example", &[ipv4(1, 1, 1, 1)], Duration::from_millis(1));
         std::thread::sleep(Duration::from_millis(10));
         assert!(
             c.get("x.example").is_none(),
-            "expired entry must not be returned"
+            "expired entry must not be returned as fresh"
         );
-        // Eviction happened as a side-effect of the failed read.
-        assert_eq!(c.forward_len(), 0);
+        // mihomo's stale LRU: the expired answer stays available at TTL 1.
+        let Some(FamilyCacheHit::Answer(ips, ttl, _)) =
+            c.get_stale_family("x.example", QueryFamilies::IPV4)
+        else {
+            panic!("stale answer must be served");
+        };
+        assert_eq!(ips.as_slice(), &[ipv4(1, 1, 1, 1)][..]);
+        assert!(ttl <= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn forward_keys_keep_case_but_reverse_is_folded() {
+        let c = DnsCache::new(64);
+        let ip = ipv4(9, 9, 9, 9);
+        c.put("PLAIN.T", &[ip], Duration::from_secs(30));
+        assert!(c.get("PLAIN.T").is_some());
+        assert!(c.get("plain.t").is_none(), "mihomo keys on q.String()");
+        assert_eq!(c.reverse_lookup(ip).as_deref(), Some("plain.t"));
     }
 
     #[test]

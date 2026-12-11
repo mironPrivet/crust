@@ -1871,6 +1871,10 @@ impl Resolver {
             }
         }
 
+        if let Some(stale) = self.stale_hit(host, family) {
+            return stale;
+        }
+
         let result = self.run_pipeline(host, family).await;
         // `run_pipeline` gives `Ok(None)`/`Err` when no upstream produced a
         // usable answer — including a missed single-flight broadcast (the
@@ -2574,6 +2578,22 @@ impl Resolver {
     /// two queries). Call once, right after the resolver is shared.
     pub fn arm_retry(self: &Arc<Self>) {
         let _ = self.retry_self.set(Arc::downgrade(self));
+    }
+
+    /// Serve an expired cached answer (TTL 1) and refresh it in the
+    /// background — mihomo's stale-while-revalidate message cache. Only an
+    /// armed resolver (see [`Self::arm_retry`]) does so.
+    fn stale_hit(&self, host: &str, family: QueryFamilies) -> Option<AddressLookupResult> {
+        self.retry_self.get()?;
+        let hit = self.cache.get_stale_family(host, family)?;
+        let result = match hit {
+            FamilyCacheHit::Answer(ips, ttl, shape) => cached_answer(&ips, ttl, shape.as_ref()),
+            FamilyCacheHit::NoData(n) => AddressLookupResult::NoData(n),
+            FamilyCacheHit::NxDomain(n) => AddressLookupResult::NxDomain(n),
+            FamilyCacheHit::Miss => return None,
+        };
+        self.spawn_retry(host, family);
+        Some(result)
     }
 
     fn spawn_retry(&self, host: &str, family: QueryFamilies) {
