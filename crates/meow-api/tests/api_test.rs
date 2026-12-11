@@ -1267,7 +1267,7 @@ async fn provider_member_delay_resolves_through_proxies_route() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["message"], "resource not found");
+    assert_eq!(body["message"], "Resource not found");
 }
 
 /// Names the route table and the providers share resolve the way groups
@@ -1429,6 +1429,94 @@ rules: ['MATCH,DIRECT']
         assert_eq!(group["hidden"], true, "{path}");
         assert_eq!(group["icon"], "https://example.com/hk.png", "{path}");
     }
+}
+
+/// API-03/04: the `/proxies`, `/group` and `/providers/proxies` JSON carries
+/// the key set mihomo's `Proxy.MarshalJSON` emits, with the same types.
+#[tokio::test]
+async fn proxy_json_has_mihomo_key_set() {
+    let raw: RawConfig = serde_saphyr::from_str(
+        r#"
+mode: rule
+proxies:
+  - {name: n1, type: direct}
+proxy-groups:
+  - {name: sel, type: select, proxies: [n1]}
+  - {name: ut, type: url-test, proxies: [n1], url: "http://127.0.0.1:1/x"}
+rules: ['MATCH,sel']
+"#,
+    )
+    .unwrap();
+    let state = test_state(raw);
+    let (_, all) = get_json(&state, "/proxies").await;
+    let keys = |v: &serde_json::Value| -> std::collections::BTreeSet<String> {
+        v.as_object().unwrap().keys().cloned().collect()
+    };
+    let common = [
+        "alive",
+        "dialer-proxy",
+        "extra",
+        "history",
+        "interface",
+        "mptcp",
+        "name",
+        "provider-name",
+        "routing-mark",
+        "smux",
+        "tfo",
+        "type",
+        "udp",
+        "uot",
+        "xudp",
+    ];
+    let leaf: std::collections::BTreeSet<String> = common
+        .iter()
+        .chain(&["id"])
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(keys(&all["proxies"]["n1"]), leaf);
+    assert_eq!(keys(&all["proxies"]["DIRECT"]), leaf);
+    assert_eq!(all["proxies"]["n1"]["routing-mark"], 0);
+    assert_eq!(all["proxies"]["n1"]["extra"], serde_json::json!({}));
+    assert!(all["proxies"]["n1"]["id"].as_str().unwrap().len() == 36);
+
+    let mut sel: std::collections::BTreeSet<String> =
+        common.iter().map(|s| s.to_string()).collect();
+    sel.extend(["all", "now", "testUrl", "hidden", "icon", "emptyFallback"].map(String::from));
+    assert_eq!(keys(&all["proxies"]["sel"]), sel);
+    assert_eq!(all["proxies"]["sel"]["testUrl"], "");
+    assert_eq!(all["proxies"]["sel"]["emptyFallback"], "COMPATIBLE");
+    sel.extend(["fixed", "expectedStatus"].map(String::from));
+    assert_eq!(keys(&all["proxies"]["ut"]), sel);
+    assert_eq!(all["proxies"]["ut"]["expectedStatus"], "*");
+    assert!(all["proxies"]["ut"].get("delay").is_none());
+
+    // /group: a list of the same objects.
+    let (_, groups) = get_json(&state, "/group").await;
+    let list = groups["proxies"].as_array().unwrap();
+    assert!(list.iter().any(|g| g["name"] == "sel"));
+    assert!(list.iter().all(|g| g.get("all").is_some()));
+
+    // `default` pseudo-provider lists every outbound.
+    let (_, providers) = get_json(&state, "/providers/proxies").await;
+    let default = &providers["providers"]["default"];
+    assert_eq!(default["vehicleType"], "Compatible");
+    assert_eq!(default["type"], "Proxy");
+    assert_eq!(default["expectedStatus"], "*");
+    assert_eq!(default["testUrl"], "");
+    let names: Vec<&str> = default["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["DIRECT", "REJECT", "n1", "sel", "ut"]);
+    let (status, one) = get_json(&state, "/providers/proxies/default").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one["name"], "default");
+    let (status, one) = get_json(&state, "/providers/proxies/nope").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(one["message"], "Resource not found");
 }
 
 /// API-01: a `type: direct` node keeps its configured name, so dashboards
@@ -5304,8 +5392,15 @@ async fn group_routes_filter_leaf_proxies() {
         .await
         .unwrap();
     let json = body_json(groups).await;
-    assert!(json["proxies"].get("Choice").is_some());
-    assert!(json["proxies"].get("DIRECT").is_none());
+    // mihomo: a list of group objects, not a name-keyed map.
+    let names: Vec<&str> = json["proxies"]
+        .as_array()
+        .expect("/group is a list")
+        .iter()
+        .map(|g| g["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"Choice"), "{names:?}");
+    assert!(!names.contains(&"DIRECT"), "{names:?}");
 
     let leaf = app
         .oneshot(
@@ -6179,7 +6274,7 @@ async fn b_series_delay_error_table() {
             label: "b5 unknown proxy is 404 resource not found",
             path: format!("/proxies/NOPE/delay?url={}&timeout=1000", url_q()),
             expected_status: StatusCode::NOT_FOUND,
-            expected_body: Some(br#"{"message":"resource not found"}"#),
+            expected_body: Some(br#"{"message":"Resource not found"}"#),
         },
     ];
 
@@ -6322,7 +6417,7 @@ async fn d2_d3_group_delay_404_table() {
             let bytes = resp.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(
                 &bytes[..],
-                br#"{"message":"resource not found"}"#,
+                br#"{"message":"Resource not found"}"#,
                 "case {case_label}: unexpected error body"
             );
         }
@@ -7985,7 +8080,8 @@ async fn rule_provider_format_uses_mihomo_names() {
                 payload: Some(vec!["+.example.com".into()]),
                 ..file(&yaml, None)
             },
-            "YamlRule",
+            // mihomo's inline provider has no format: `""`.
+            "",
         ),
     ];
     let raw: HashMap<String, RawRuleProvider> = cases
@@ -8001,6 +8097,7 @@ async fn rule_provider_format_uses_mihomo_names() {
     )
     .expect("every provider loads");
     let state = test_state_default();
+    state.raw_config.write().rule_providers = Some(raw);
     *state.rule_providers.write() = providers;
 
     let get = |uri: String| {
@@ -8016,6 +8113,14 @@ async fn rule_provider_format_uses_mihomo_names() {
         let one = body_json(get(format!("/providers/rules/{name}")).await.unwrap()).await;
         assert_eq!(one["format"], *expected, "one: {name}");
     }
+    // Inline providers echo their payload (mihomo `providerForApi.Payload`);
+    // the others carry no such key.
+    assert_eq!(
+        list["providers"]["inline"]["payload"],
+        serde_json::json!(["+.example.com"])
+    );
+    assert!(list["providers"]["yaml"].get("payload").is_none());
+    assert_eq!(list["providers"]["inline"]["vehicleType"], "Inline");
 }
 
 // Exercise actual sockets: an empty statistics map alone cannot prove closure.

@@ -760,9 +760,26 @@ struct ProxyInfo {
     test_url: Option<String>,
     #[serde(rename = "expectedStatus", skip_serializing_if = "Option::is_none")]
     expected_status: Option<String>,
-    /// Last measured delay in ms; omitted until a probe has succeeded.
+    /// Group-only: the proxy a group with no live member falls back to.
+    #[serde(rename = "emptyFallback", skip_serializing_if = "Option::is_none")]
+    empty_fallback: Option<&'static str>,
+    /// Leaf-only: mihomo's per-adapter uuid, stable for the adapter's life.
     #[serde(skip_serializing_if = "Option::is_none")]
-    delay: Option<u16>,
+    id: Option<String>,
+    /// Per-test-URL delay histories (`{url: {alive, history}}`).
+    extra: serde_json::Map<String, serde_json::Value>,
+    /// Transport knobs mihomo reports on every proxy and group. Dashboards
+    /// read them as plain booleans/strings, so they are always present.
+    #[serde(rename = "dialer-proxy")]
+    dialer_proxy: &'static str,
+    interface: &'static str,
+    #[serde(rename = "routing-mark")]
+    routing_mark: u32,
+    mptcp: bool,
+    smux: bool,
+    tfo: bool,
+    uot: bool,
+    xudp: bool,
     /// The proxy-provider the proxy came from; `""` for inline proxies,
     /// groups and built-ins. Present on every entry, as in mihomo, and GUIs
     /// key on it: Clash Party probes a node whose `provider-name` is set
@@ -783,6 +800,22 @@ struct ProxyInfo {
     fingerprint_mlkem: Option<bool>,
 }
 
+/// A stable uuid for an adapter, shaped like mihomo's per-adapter `id`.
+/// mihomo draws a random v4 at construction; deriving it from the name
+/// keeps it stable across requests, which is all clients rely on.
+fn adapter_id(name: &str, kind: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut bytes = [0u8; 16];
+    for (i, chunk) in bytes.chunks_mut(8).enumerate() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (i, name, kind).hash(&mut h);
+        chunk.copy_from_slice(&h.finish().to_be_bytes());
+    }
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
 impl ProxyInfo {
     /// `provider` names the proxy-provider `proxy` was read from; pass `""`
     /// for route-table entries, which never come from one.
@@ -801,7 +834,14 @@ impl ProxyInfo {
             current = ?current,
             "building ProxyInfo",
         );
-        let delay = Some(proxy.last_delay()).filter(|&d| d > 0);
+        let is_group = members.is_some();
+        // mihomo's selector reports `testUrl` as `""` unless the user set
+        // one, and its load-balance group has no `now`.
+        let test_url = proxy
+            .test_url()
+            .map(str::to_string)
+            .or_else(|| is_group.then(String::new));
+        let load_balance = proxy.adapter_type() == meow_common::AdapterType::LoadBalance;
         Self {
             name: proxy.name().to_string(),
             proxy_type: proxy.adapter_type().to_string(),
@@ -809,13 +849,26 @@ impl ProxyInfo {
             history: proxy.delay_history(),
             udp: proxy.support_udp(),
             all: members,
-            now: current,
+            now: current.filter(|_| !load_balance),
             fixed: proxy
                 .selection()
                 .and_then(meow_common::ProxySelection::fixed),
-            test_url: proxy.test_url().map(str::to_string),
-            expected_status: proxy.expected_status().map(str::to_string),
-            delay,
+            test_url,
+            // A blank `expected-status` means "any" and mihomo says so: `*`.
+            expected_status: proxy
+                .expected_status()
+                .map(|e| if e.trim().is_empty() { "*" } else { e }.to_string()),
+            empty_fallback: is_group.then_some("COMPATIBLE"),
+            id: (!is_group).then(|| adapter_id(proxy.name(), &proxy.adapter_type().to_string())),
+            extra: serde_json::Map::new(),
+            dialer_proxy: "",
+            interface: "",
+            routing_mark: 0,
+            mptcp: false,
+            smux: false,
+            tfo: false,
+            uot: false,
+            xudp: false,
             provider_name: provider.to_string(),
             hidden: display.as_ref().map(|d| d.hidden),
             icon: display.map(|d| d.icon.into_string()),
@@ -932,15 +985,24 @@ async fn unfix_proxy(
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn get_groups(State(state): State<Arc<AppState>>) -> Json<ProxiesResponse> {
+/// `GET /group` is a list in mihomo (`{"proxies":[{...}]}`), unlike
+/// `/proxies`, which is a name-keyed object.
+#[derive(Serialize)]
+struct GroupsResponse {
+    proxies: Vec<ProxyInfo>,
+}
+
+async fn get_groups(State(state): State<Arc<AppState>>) -> Json<GroupsResponse> {
     let route = state.tunnel.route_snapshot();
-    let proxies = route
+    let mut proxies: Vec<ProxyInfo> = route
         .proxies
-        .iter()
-        .filter(|(_, proxy)| proxy.members().is_some())
-        .map(|(name, proxy)| (name.to_string(), ProxyInfo::from_proxy(proxy, "")))
+        .values()
+        .filter(|proxy| proxy.members().is_some())
+        .map(|proxy| ProxyInfo::from_proxy(proxy, ""))
         .collect();
-    Json(ProxiesResponse { proxies })
+    // mihomo walks a Go map (random order); a stable one is kinder to diffs.
+    proxies.sort_by(|a, b| a.name.cmp(&b.name));
+    Json(GroupsResponse { proxies })
 }
 
 async fn get_group(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
@@ -4127,7 +4189,7 @@ async fn get_proxy_delay(
     // upstream: hub/route/proxies.go::getProxyDelay — findProxyByName
     // middleware; provider members also resolve here (see `find_proxy`).
     let Some((proxy, _)) = find_proxy(&state, &route.proxies, &name) else {
-        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+        return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
     // `route` stays alive across the probe — it owns this generation's
     // dialer registry, and a mid-probe route swap would fail a chained
@@ -4156,14 +4218,14 @@ async fn get_group_delay(
 
     let route = state.tunnel.route_snapshot();
     let Some(group) = route.proxies.get(name.as_str()).cloned() else {
-        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+        return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
     // upstream: findProxyByName rejects non-groups with 404 for this route.
     // Resolved through the group rather than the proxies map so `use:` /
     // `include-all` provider members — which are not registry keys — are
     // probed and reported too (issue #543 item 1).
     let Some(member_proxies) = group.member_proxies() else {
-        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+        return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
 
     let timeout = match parse_delay_params(&params) {
@@ -6843,14 +6905,81 @@ fn provider_to_info(name: &str, provider: &ProxyProvider) -> ProviderInfo {
         expected_status: provider
             .health_check
             .as_ref()
-            .map_or_else(String::new, |hc| hc.expected_status.clone()),
-        updated_at: unix_rfc3339(provider.updated_at_secs()),
+            .map(|hc| hc.expected_status.trim())
+            .filter(|e| !e.is_empty())
+            .unwrap_or("*")
+            .to_string(),
+        updated_at: Some(
+            unix_rfc3339(provider.updated_at_secs()).unwrap_or_else(|| ZERO_TIME.to_string()),
+        ),
         subscription_info: provider.subscription_userinfo().map(Into::into),
     }
 }
 
+/// mihomo's synthetic `Compatible` providers: `default` (every outbound and
+/// group, config order) plus one per group that lists `proxies:` itself.
+/// Dashboards skip them by `vehicleType`, but they are in the listing and
+/// `GET /providers/proxies/{name}` answers for them.
+fn compatible_providers(state: &AppState) -> Vec<(String, Vec<Arc<dyn meow_common::Proxy>>)> {
+    let route = state.tunnel.route_snapshot();
+    let raw = state.raw_config.read();
+    let groups = raw.proxy_groups.clone().unwrap_or_default();
+    let has_global = groups.iter().any(|g| g.name == "GLOBAL");
+    let mut default_names: Vec<String> = vec!["DIRECT".into(), "REJECT".into()];
+    for proxy in raw.proxies.iter().flatten() {
+        if let Some(name) = proxy.get("name").and_then(|n| n.as_str()) {
+            default_names.push(name.to_string());
+        }
+    }
+    default_names.extend(groups.iter().map(|g| g.name.clone()));
+    let pick = |names: &[String]| -> Vec<Arc<dyn meow_common::Proxy>> {
+        names
+            .iter()
+            .filter_map(|n| route.proxies.get(n.as_str()).cloned())
+            .collect()
+    };
+    let mut out = vec![("default".to_string(), pick(&default_names))];
+    for group in &groups {
+        if group.name == "GLOBAL" && !has_global {
+            continue;
+        }
+        let Some(names) = group.proxies.as_ref().filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let members = pick(names);
+        if !members.is_empty() {
+            out.push((group.name.clone(), members));
+        }
+    }
+    out
+}
+
+fn compatible_provider_info(name: &str, members: &[Arc<dyn meow_common::Proxy>]) -> ProviderInfo {
+    ProviderInfo {
+        name: name.to_string(),
+        provider_type: "Proxy".to_string(),
+        vehicle_type: "Compatible".to_string(),
+        proxies: members
+            .iter()
+            .map(|proxy| ProxyInfo::from_proxy(proxy, ""))
+            .collect(),
+        test_url: String::new(),
+        expected_status: "*".to_string(),
+        updated_at: Some(ZERO_TIME.to_string()),
+        subscription_info: None,
+    }
+}
+
+/// Go's zero `time.Time`, which `providerForApi.UpdatedAt` serialises when
+/// a provider has never updated.
+const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
+
 async fn get_providers(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let mut map = serde_json::Map::new();
+    for (name, members) in compatible_providers(&state) {
+        let info = compatible_provider_info(&name, &members);
+        map.insert(name, serde_json::to_value(info).unwrap_or_default());
+    }
     for entry in state.proxy_providers.iter() {
         let info = provider_to_info(entry.key(), entry.value());
         map.insert(
@@ -6862,9 +6991,15 @@ async fn get_providers(State(state): State<Arc<AppState>>) -> Json<serde_json::V
 }
 
 async fn get_provider(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
-    match state.proxy_providers.get(&name) {
-        Some(entry) => Json(provider_to_info(&name, entry.value())).into_response(),
-        None => msg_err(StatusCode::NOT_FOUND, "resource not found"),
+    if let Some(entry) = state.proxy_providers.get(&name) {
+        return Json(provider_to_info(&name, entry.value())).into_response();
+    }
+    match compatible_providers(&state)
+        .into_iter()
+        .find(|(n, _)| *n == name)
+    {
+        Some((name, members)) => Json(compatible_provider_info(&name, &members)).into_response(),
+        None => msg_err(StatusCode::NOT_FOUND, "Resource not found"),
     }
 }
 
@@ -6874,7 +7009,7 @@ async fn refresh_provider(
 ) -> Response {
     let provider = match state.proxy_providers.get(&name) {
         Some(entry) => Arc::clone(entry.value()),
-        None => return msg_err(StatusCode::NOT_FOUND, "resource not found"),
+        None => return msg_err(StatusCode::NOT_FOUND, "Resource not found"),
     };
     match provider.refresh().await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -6896,7 +7031,7 @@ async fn provider_healthcheck(
 ) -> Response {
     let provider = match state.proxy_providers.get(&name) {
         Some(entry) => Arc::clone(entry.value()),
-        None => return msg_err(StatusCode::NOT_FOUND, "resource not found"),
+        None => return msg_err(StatusCode::NOT_FOUND, "Resource not found"),
     };
 
     // mihomo's `execute` skips an empty testUrl ("Health Check has been
@@ -7002,6 +7137,9 @@ struct RuleProviderInfo {
     updated_at: String,
     #[serde(rename = "vehicleType")]
     vehicle_type: String,
+    /// Inline providers only: the `payload:` lines as written.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    payload: Vec<String>,
 }
 
 /// A rule-provider format by the name mihomo reports it under, which
@@ -7016,7 +7154,8 @@ fn rule_format_name(format: meow_rules::RuleSetFormat) -> &'static str {
 }
 
 impl RuleProviderInfo {
-    fn from_provider(p: &Arc<RuleProvider>) -> Self {
+    fn from_provider(p: &Arc<RuleProvider>, raw: &RawConfig) -> Self {
+        let inline = p.provider_type == meow_config::rule_provider::ProviderType::Inline;
         let vehicle_type = match p.provider_type {
             meow_config::rule_provider::ProviderType::Http => "HTTP",
             meow_config::rule_provider::ProviderType::File => "File",
@@ -7026,10 +7165,24 @@ impl RuleProviderInfo {
             name: p.name.clone(),
             provider_type: "Rule".to_string(),
             behavior: p.behavior.to_string(),
-            format: rule_format_name(p.format()),
+            // mihomo's inline provider has no format and says so with "".
+            format: if inline {
+                ""
+            } else {
+                rule_format_name(p.format())
+            },
             rule_count: p.rule_count(),
-            updated_at: unix_rfc3339(p.updated_at_secs()).unwrap_or_default(),
+            updated_at: unix_rfc3339(p.updated_at_secs()).unwrap_or_else(|| ZERO_TIME.to_string()),
             vehicle_type: vehicle_type.to_string(),
+            payload: if inline {
+                raw.rule_providers
+                    .as_ref()
+                    .and_then(|m| m.get(&p.name))
+                    .and_then(|r| r.payload.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -7041,10 +7194,11 @@ struct RuleProvidersResponse {
 
 async fn get_rule_providers(State(state): State<Arc<AppState>>) -> Json<RuleProvidersResponse> {
     let providers = state.rule_providers.read();
+    let raw = state.raw_config.read();
     let map: HashMap<String, RuleProviderInfo> = providers
         .iter()
         .map(|(name, p): (&String, &Arc<RuleProvider>)| {
-            (name.clone(), RuleProviderInfo::from_provider(p))
+            (name.clone(), RuleProviderInfo::from_provider(p, &raw))
         })
         .collect();
     Json(RuleProvidersResponse { providers: map })
@@ -7056,7 +7210,10 @@ async fn get_rule_provider(
 ) -> Result<Json<RuleProviderInfo>, StatusCode> {
     let providers = state.rule_providers.read();
     let p = providers.get(&name).ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(RuleProviderInfo::from_provider(p)))
+    Ok(Json(RuleProviderInfo::from_provider(
+        p,
+        &state.raw_config.read(),
+    )))
 }
 
 async fn refresh_rule_provider(
@@ -7068,7 +7225,7 @@ async fn refresh_rule_provider(
         providers.get(&name).cloned()
     };
     let Some(p) = provider else {
-        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+        return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
     // The provider re-parses in its own load-time ParserContext, so a
     // classical payload with GEOIP/GEOSITE entries survives the refresh

@@ -523,7 +523,9 @@ impl ProxyProvider {
                     .map_err(|e| format!("proxy-provider '{name}': {e}"))?;
                 std::fs::write(&path, text)
                     .map_err(|e| format!("proxy-provider '{name}': writing inline payload: {e}"))?;
-                (Vehicle::File(path), "File")
+                // Reported as `Inline`, as mihomo does; the file is an
+                // implementation detail.
+                (Vehicle::File(path), "Inline")
             }
             "http" => {
                 let url = raw
