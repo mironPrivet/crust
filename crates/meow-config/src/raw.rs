@@ -875,11 +875,111 @@ pub struct RawGeoXUrl {
     pub extra: BTreeMap<String, UnknownYamlValue>,
 }
 
+/// Top-level inbound ports (`port`, `socks-port`, `mixed-port`, `redir-port`,
+/// `tproxy-port`) the way Go reads them: a YAML `int` that is later formatted
+/// into `host:port`. A float is truncated (`7890.5` -> `7890`), and a value
+/// outside `0..=65535` (`-1`, `65536`) loads fine — Go only logs `Start HTTP
+/// server error` when it tries to bind. crust does the same: warn, leave the
+/// inbound off (`None`), keep starting. Booleans, lists and non-numeric text
+/// stay hard errors, as in Go. Quoted integers keep loading (crust has always
+/// coerced them; Go rejects them, a pending-decision divergence CF-08).
+fn deserialize_lenient_port<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{self, Visitor};
+    use std::fmt;
+
+    struct LenientPort;
+
+    fn narrow(v: i128) -> Option<u16> {
+        match u16::try_from(v) {
+            Ok(p) => Some(p),
+            Err(_) => {
+                tracing::warn!(
+                    "inbound port {v} is outside 0-65535 — like mihomo the config loads, \
+                     but that inbound will not start"
+                );
+                None
+            }
+        }
+    }
+
+    impl<'de> Visitor<'de> for LenientPort {
+        type Value = Option<u16>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a port number")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(narrow(i128::from(v)))
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(narrow(i128::from(v)))
+        }
+
+        fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+            Ok(narrow(v))
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            if !v.is_finite() {
+                return Err(E::custom("invalid u16"));
+            }
+            Ok(narrow(v.trunc() as i128))
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let t = v.trim();
+            let (neg, rest) = match t.strip_prefix('-') {
+                Some(r) => (true, r),
+                None => (false, t.strip_prefix('+').unwrap_or(t)),
+            };
+            let lower = rest.to_ascii_lowercase();
+            let (radix, digits) = if let Some(d) = lower.strip_prefix("0x") {
+                (16, d.to_string())
+            } else if let Some(d) = lower.strip_prefix("0o") {
+                (8, d.to_string())
+            } else if let Some(d) = lower.strip_prefix("0b") {
+                (2, d.to_string())
+            } else {
+                (10, lower.clone())
+            };
+            if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') {
+                return Err(E::custom("invalid u16"));
+            }
+            match i128::from_str_radix(&digits.replace('_', ""), radix) {
+                Ok(n) => Ok(narrow(if neg { -n } else { n })),
+                Err(_) => Err(E::custom("invalid u16")),
+            }
+        }
+    }
+
+    deserializer.deserialize_any(LenientPort)
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawConfig {
+    #[serde(default, deserialize_with = "deserialize_lenient_port")]
     pub port: Option<u16>,
+    #[serde(default, deserialize_with = "deserialize_lenient_port")]
     pub socks_port: Option<u16>,
+    #[serde(default, deserialize_with = "deserialize_lenient_port")]
     pub mixed_port: Option<u16>,
     pub allow_lan: Option<bool>,
     pub bind_address: Option<String>,
@@ -955,8 +1055,10 @@ pub struct RawConfig {
     /// listener (TCP, host `output` chain, meow-owned rules) for backward
     /// compatibility — mihomo's real-TPROXY semantic is a `listeners:`
     /// `type: tproxy` entry with `transparent: true`.
+    #[serde(default, deserialize_with = "deserialize_lenient_port")]
     pub tproxy_port: Option<u16>,
     /// mihomo's REDIRECT inbound (TCP), rules owned by the deployer.
+    #[serde(default, deserialize_with = "deserialize_lenient_port")]
     pub redir_port: Option<u16>,
     pub tproxy_sni: Option<bool>,
     pub routing_mark: Option<u32>,
