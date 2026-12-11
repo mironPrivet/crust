@@ -9,6 +9,7 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use meow_common::DnsMode;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 fn name(s: &str) -> Name {
     s.parse().unwrap()
@@ -297,4 +298,59 @@ async fn hosts_entries_stay_single_record_with_hosts_ttl() {
         rows(&wire),
         [row("myhost.test.", RecordType::A, 60, "9.9.9.9")]
     );
+}
+
+/// DNS-02 end to end: a UDP client that advertised nothing gets a reply cut
+/// to 512 bytes with TC set — on the upstream-bound query and on the
+/// cache-hit query alike — and the TCP retry returns the whole RRset
+/// untruncated (mihomo `serverHandler.ServeDNS`: `Truncate` only when UDP).
+#[tokio::test]
+async fn udp_reply_is_cut_with_tc_and_the_tcp_retry_gets_everything() {
+    use tokio::net::{TcpStream, UdpSocket};
+
+    let records: Vec<Record> = (0..60u8)
+        .map(|i| a("big.t.", 60, [10, 0, 0, i + 1]))
+        .collect();
+    let resolver = Arc::new(resolver_answering(records).await);
+    let bound = DnsServer::new(resolver, "127.0.0.1:0".parse().unwrap())
+        .bind()
+        .await
+        .unwrap();
+    let addr = bound.local_addr().unwrap();
+    let serve = tokio::spawn(bound.run());
+    let q = query("big.t.", RecordType::A, false);
+
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // 1st: resolved upstream; 2nd: served from the warm cache.
+    for round in ["upstream", "cache"] {
+        sock.send_to(&q, addr).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let m = Message::from_bytes(&buf[..len]).unwrap();
+        assert!(len <= 512, "{round}: {len} bytes");
+        assert!(m.metadata.truncation, "{round}: TC must be set");
+        assert!(
+            (1..60).contains(&m.answers.len()),
+            "{round}: {} answers",
+            m.answers.len()
+        );
+    }
+
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.write_u16(q.len() as u16).await.unwrap();
+    tcp.write_all(&q).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(3), tcp.read_u16())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut wire = vec![0u8; usize::from(n)];
+    tcp.read_exact(&mut wire).await.unwrap();
+    let m = Message::from_bytes(&wire).unwrap();
+    assert!(!m.metadata.truncation, "TCP is never truncated");
+    assert_eq!(m.answers.len(), 60);
+    assert!(wire.len() > 512);
+    serve.abort();
 }
