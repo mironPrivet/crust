@@ -1940,7 +1940,7 @@ fn parse_direct(
     use meow_trie::DomainTrie;
     use std::net::{IpAddr, SocketAddr};
 
-    let mut adapter = DirectAdapter::new();
+    let mut adapter = DirectAdapter::new().with_name(name);
 
     // Optional `connect-timeout:` (seconds) — per-proxy counterpart of the
     // global `tcp-connect-timeout:` that covers the built-in DIRECT. Hard

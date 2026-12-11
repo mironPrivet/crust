@@ -1102,7 +1102,6 @@ async fn state_with_file_providers(config: &str, providers: &[(&str, &str)]) -> 
 }
 
 /// A provider file of SOCKS5 nodes named `names`, all pointing at `server`.
-/// (`type: direct` would not do: a direct node always calls itself `DIRECT`.)
 fn socks5_nodes(names: &[&str], server: std::net::SocketAddr) -> String {
     use std::fmt::Write as _;
     let mut yaml = String::from("proxies:\n");
@@ -1429,6 +1428,52 @@ rules: ['MATCH,DIRECT']
         assert_eq!(status, StatusCode::OK, "{path}");
         assert_eq!(group["hidden"], true, "{path}");
         assert_eq!(group["icon"], "https://example.com/hk.png", "{path}");
+    }
+}
+
+/// API-01: a `type: direct` node keeps its configured name, so dashboards
+/// can list and select it (`PUT /proxies/{group} {"name":"my-direct"}`).
+#[tokio::test]
+async fn renamed_direct_proxy_keeps_its_name() {
+    let raw: RawConfig = serde_saphyr::from_str(
+        r#"
+mode: rule
+proxies:
+  - {name: my-direct, type: direct}
+proxy-groups:
+  - {name: sel, type: select, proxies: [my-direct, DIRECT]}
+  - {name: auto, type: url-test, proxies: [my-direct]}
+rules: ['MATCH,sel']
+"#,
+    )
+    .unwrap();
+    let state = test_state(raw);
+    let (status, sel) = get_json(&state, "/proxies/sel").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sel["all"], serde_json::json!(["my-direct", "DIRECT"]));
+    assert_eq!(sel["now"], "my-direct");
+    let (_, node) = get_json(&state, "/proxies/my-direct").await;
+    assert_eq!(node["name"], "my-direct");
+    assert_eq!(node["type"], "Direct");
+    let (_, builtin) = get_json(&state, "/proxies/DIRECT").await;
+    assert_eq!(builtin["name"], "DIRECT");
+
+    for (group, member, expected) in [
+        ("sel", "DIRECT", StatusCode::NO_CONTENT),
+        ("sel", "my-direct", StatusCode::NO_CONTENT),
+        ("sel", "nope", StatusCode::BAD_REQUEST),
+        ("auto", "my-direct", StatusCode::NO_CONTENT),
+    ] {
+        let resp = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::put(format!("/proxies/{group}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(format!(r#"{{"name":"{member}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected, "{group} -> {member}");
     }
 }
 
