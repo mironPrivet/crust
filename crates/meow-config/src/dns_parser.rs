@@ -1167,8 +1167,15 @@ fn parse_nameserver_entries(servers: &[String]) -> Result<Vec<NameServerEntry>, 
     servers
         .iter()
         .map(|s| {
-            NameServerEntry::parse(s)
-                .map_err(|e| anyhow::anyhow!("failed to parse nameserver '{s}': {e}"))
+            let entry = NameServerEntry::parse(s)
+                .map_err(|e| anyhow::anyhow!("failed to parse nameserver '{s}': {e}"))?;
+            for (key, value) in &entry.unapplied_params {
+                warn!(
+                    "dns nameserver '{s}': parameter '{key}={value}' is accepted like mihomo \
+                     but not applied by this resolver"
+                );
+            }
+            Ok(entry)
         })
         .collect()
 }
@@ -5311,6 +5318,21 @@ mod tests {
             circular_proxy_tags(&entries, &registry),
             vec![("udp://223.5.5.5:53".to_string(), "JP".to_string())]
         );
+    }
+
+    /// CF-02: mihomo configs write `#PROXY&ecs=...&h3=true`; the proxy name
+    /// is the bare segment, the rest are parameters, not part of the name.
+    #[test]
+    fn go_fragment_params_do_not_leak_into_proxy_name() {
+        let entries = parse_nameserver_entries(&[
+            "1.1.1.1#DIRECT&ecs=1.2.3.0/24".to_string(),
+            "https://1.1.1.1/dns-query#JP&h3=true&skip-cert-verify=true".to_string(),
+            "8.8.8.8#&disable-ipv6=true".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(entries[0].proxy.as_deref(), Some("DIRECT"));
+        assert_eq!(entries[1].proxy.as_deref(), Some("JP"));
+        assert_eq!(entries[2].proxy, None);
     }
 
     #[test]
