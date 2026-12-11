@@ -55,7 +55,7 @@ pub async fn parse_dns(
                 DnsMode::Normal,
                 hosts,
                 use_hosts,
-                crate::effective_ipv6(raw.dns.as_ref().and_then(|d| d.ipv6).or(raw.ipv6)),
+                dns_ipv6(raw),
             );
             let resolver = Arc::new(resolver);
             return Ok(DnsConfig {
@@ -419,7 +419,7 @@ pub async fn parse_dns(
                 DnsMode::Normal,
                 proxy_hosts,
                 use_hosts,
-                crate::effective_ipv6(raw.dns.as_ref().and_then(|d| d.ipv6).or(raw.ipv6)),
+                dns_ipv6(raw),
                 proxy_policy,
                 None,
                 proxy_registry,
@@ -549,7 +549,7 @@ pub async fn parse_dns(
                 DnsMode::Normal,
                 direct_hosts,
                 use_hosts,
-                crate::effective_ipv6(raw.dns.as_ref().and_then(|d| d.ipv6).or(raw.ipv6)),
+                dns_ipv6(raw),
                 direct_policy,
                 None,
                 proxy_registry,
@@ -582,7 +582,7 @@ pub async fn parse_dns(
         mode,
         hosts,
         use_hosts,
-        crate::effective_ipv6(raw.dns.as_ref().and_then(|d| d.ipv6).or(raw.ipv6)),
+        dns_ipv6(raw),
         policy,
         fallback_filter,
         proxy_registry,
@@ -605,7 +605,7 @@ pub async fn parse_dns(
             let prefix: ipnet::Ipv6Net = range.parse().map_err(|e| {
                 anyhow::anyhow!("dns.fake-ip-range6 '{range}' is not a valid IPv6 CIDR: {e}")
             })?;
-            if !crate::effective_ipv6(raw.dns.as_ref().and_then(|d| d.ipv6).or(raw.ipv6)) {
+            if !dns_ipv6(raw) {
                 warn!(
                     "dns.fake-ip-range6 is set but 'ipv6' is disabled — the \
                      pool installs yet AAAA queries never consult it"
@@ -1897,14 +1897,20 @@ fn build_fallback_filter(
 /// mihomo rejects; a mid-path `*` segment (`sub.*.x`) is stored as a
 /// literal label where mihomo treats it as a wildcard; an alias value
 /// trims only trailing dots where mihomo trims both ends (`.foo.com`
-/// differs); and mihomo seeds an implicit `localhost → 127.0.0.1` and
-/// accepts the `lan` magic value (interface addresses), neither of which
-/// exists here — `hosts: {x: lan}` is a hard error.
+/// differs); and mihomo accepts the `lan` magic value (interface
+/// addresses), which does not exist here — `hosts: {x: lan}` is a hard
+/// error. Like mihomo's `parseHosts`, the trie starts with an implicit
+/// `localhost → 127.0.0.1` (a user entry replaces it): the system hosts file's
+/// `::1` never joins it, so `localhost` AAAA answers empty.
 fn build_hosts_trie(
     hosts: Option<&RawHosts>,
     strict: bool,
 ) -> Result<DomainTrie<HostEntry>, anyhow::Error> {
     let mut trie: DomainTrie<HostEntry> = DomainTrie::new();
+    trie.insert(
+        "localhost",
+        HostEntry::Addresses(vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]),
+    );
     let Some(hosts) = hosts else {
         return Ok(trie);
     };
@@ -1991,6 +1997,16 @@ pub(crate) fn check_domain_key(field: &str, key: &str, strict: bool) -> Result<(
         warn!("{field}: '{key}' {why}; it can never match");
         Ok(())
     }
+}
+
+/// Whether the DNS resolver answers AAAA: `dns.ipv6` (falling back to the
+/// top-level `ipv6`), unless the top-level switch is explicitly off — mihomo's
+/// `ipv6 := dns.ipv6 && general.ipv6`, where only an explicit `false` at the
+/// top level can differ from the DNS value here (an unset top-level `ipv6`
+/// stays this core's own default, see [`crate::effective_ipv6`]).
+fn dns_ipv6(raw: &RawConfig) -> bool {
+    crate::effective_ipv6(raw.dns.as_ref().and_then(|d| d.ipv6).or(raw.ipv6))
+        && raw.ipv6 != Some(false)
 }
 
 fn parse_host_alias(value: &str, host: &str) -> Result<String, anyhow::Error> {
@@ -2232,9 +2248,48 @@ mod tests {
     }
 
     #[test]
-    fn build_hosts_trie_none_is_empty() {
+    fn build_hosts_trie_none_is_only_localhost() {
         let trie = build_hosts_trie(None, false).unwrap();
         assert!(trie.search("example.com").is_none());
+        // mihomo's implicit `localhost → 127.0.0.1`, v4 only.
+        match trie.search("localhost") {
+            Some(HostEntry::Addresses(ips)) => {
+                assert_eq!(ips, &vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]);
+            }
+            other => panic!("localhost not seeded: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_hosts_trie_user_entry_replaces_localhost() {
+        let raw: RawConfig = serde_saphyr::from_str("hosts:\n  localhost: 127.0.0.2\n").unwrap();
+        let trie = build_hosts_trie(raw.hosts.as_ref(), false).unwrap();
+        match trie.search("localhost") {
+            Some(HostEntry::Addresses(ips)) => {
+                assert_eq!(
+                    ips,
+                    &vec![IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))]
+                );
+            }
+            other => panic!("localhost not replaced: {other:?}"),
+        }
+    }
+
+    /// mihomo ANDs `dns.ipv6` with the top-level `ipv6`: a top-level `false`
+    /// wins over `dns.ipv6: true`.
+    #[test]
+    fn dns_ipv6_top_level_false_wins() {
+        for (yaml, want) in [
+            ("ipv6: false\ndns: {ipv6: true}\n", false),
+            ("ipv6: true\ndns: {ipv6: true}\n", true),
+            ("dns: {ipv6: true}\n", true),
+            ("dns: {ipv6: false}\n", false),
+            ("ipv6: true\n", true),
+            ("{}\n", false),
+        ] {
+            let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+            assert_eq!(dns_ipv6(&raw), want, "{yaml}");
+        }
     }
 
     #[tokio::test]
