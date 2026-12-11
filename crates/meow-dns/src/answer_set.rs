@@ -70,10 +70,10 @@ pub(crate) struct AnswerSet {
 }
 
 impl AnswerSet {
-    /// The seconds the minimum-TTL record carries: sub-second remainders
-    /// round up to 1, like the single-record path.
+    /// The seconds the minimum-TTL record carries: the upstream's own TTL,
+    /// 0 included, like the single-record path.
     pub(crate) fn ttl_secs(&self) -> u32 {
-        self.ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32
+        self.ttl.as_secs().min(u64::from(u32::MAX)) as u32
     }
 
     /// Append the answer records to `buf` (a response whose question starts

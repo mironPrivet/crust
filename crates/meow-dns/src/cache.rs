@@ -283,7 +283,7 @@ struct ReverseEntry {
 const REVERSE_CAP_MULTIPLIER: usize = 4;
 
 /// Minimum lifetime for reverse (IP → host) entries, decoupled from the DNS
-/// TTL. The forward cache must honor the real (possibly short, clamped to 10s)
+/// TTL. The forward cache must honor the real (possibly very short)
 /// TTL so clients re-resolve on schedule, but the reverse mapping has to
 /// outlive the DNS answer long enough for the inbound TCP/UDP connection that
 /// uses the resolved IP to still recover its hostname for rule matching
@@ -581,7 +581,7 @@ impl DnsCache {
     /// cached so the resolver can serve them from cache until this family's
     /// own TTL fires). `neg` records whether the empty-ips case is NODATA or
     /// NXDOMAIN so the rcode is preserved on a cache hit (RFC 2308). `ttl` is
-    /// the clamped upstream TTL.
+    /// the upstream TTL.
     pub(crate) fn merge_family(
         &self,
         domain: &str,

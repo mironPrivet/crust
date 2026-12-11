@@ -12,8 +12,8 @@ use tokio::net::TcpStream;
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{debug, error, info, warn};
 
-/// TTL stamped on regular (non-fake-IP) A/AAAA answers built by this server.
-const DEFAULT_ANSWER_TTL_SECS: u32 = 60;
+/// TTL stamped on `hosts:` answers (mihomo `withHosts` hard-codes 10 s).
+const DEFAULT_ANSWER_TTL_SECS: u32 = 10;
 
 /// Hard bound on concurrent upstream-bound query tasks (issue #515).
 /// Queries decidable from local state (hosts, fake-IP, fresh cache) are
@@ -401,9 +401,9 @@ impl DnsServer {
                 if let Some(work) = crate::answer_hook::pending(resolver, &domain, addr, ttl) {
                     crate::answer_hook::run_blocking(work, charge.clone()).await;
                 }
-                // Sub-second remainders round up to 1 — a 0-TTL answer means
-                // "never cache", which is stricter than the entry deserves.
-                let ttl_secs = ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32;
+                // The TTL is the upstream's own, 0 included ("do not cache");
+                // the resolver floors cache hits at 1 like mihomo's `updateTTL`.
+                let ttl_secs = ttl.as_secs().min(u64::from(u32::MAX)) as u32;
                 Self::build_response(id, data, flags, question_len, qtype, addr, ttl_secs)
             }
             AddressLookupResult::Set(set) => {
@@ -579,7 +579,7 @@ impl DnsServer {
                     crate::resolver::LocalLookup::Decided(lookup) => {
                         LocalAnswer::Answer(match lookup {
                             AddressLookupResult::Answer(addr, ttl) => {
-                                let ttl_secs = ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32;
+                                let ttl_secs = ttl.as_secs().min(u64::from(u32::MAX)) as u32;
                                 LocalResponse {
                                     response: Self::build_response(
                                         id,

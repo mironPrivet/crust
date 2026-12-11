@@ -293,10 +293,11 @@ async fn hosts_entries_stay_single_record_with_hosts_ttl() {
     let wire = DnsServer::handle_query(&query("myhost.test.", RecordType::A, false), &r)
         .await
         .unwrap();
-    // Unchanged by DNS-01 (multi-address hosts parity is DNS-12).
+    // Unchanged by DNS-01 (multi-address hosts parity is DNS-12); the TTL is
+    // mihomo's hard-coded 10 s (DNS-04).
     assert_eq!(
         rows(&wire),
-        [row("myhost.test.", RecordType::A, 60, "9.9.9.9")]
+        [row("myhost.test.", RecordType::A, 10, "9.9.9.9")]
     );
 }
 
@@ -353,4 +354,37 @@ async fn udp_reply_is_cut_with_tc_and_the_tcp_retry_gets_everything() {
     assert_eq!(m.answers.len(), 60);
     assert!(wire.len() > 512);
     serve.abort();
+}
+
+/// DNS-04: the served TTL is the upstream's own — no 10 s floor, no 3600 s
+/// ceiling (mihomo `putMsgToCache` / `updateTTL`). A 0 TTL stays 0 and is
+/// not cached; a small TTL is served as-is and ages on cache hits but never
+/// reads below 1 while the entry is fresh.
+#[tokio::test]
+async fn upstream_ttl_is_served_without_a_floor_or_ceiling() {
+    for (ttl, cacheable) in [(0u32, false), (1, true), (3, true), (86_400, true)] {
+        let r = resolver_answering(vec![a("t.t.", ttl, [1, 0, 0, 3])]).await;
+        let q = query("t.t.", RecordType::A, false);
+        let first = DnsServer::handle_query(&q, &r).await.unwrap();
+        assert_eq!(
+            rows(&first),
+            [row("t.t.", RecordType::A, ttl, "1.0.0.3")],
+            "ttl {ttl}: fresh answer carries the upstream TTL"
+        );
+        let LocalAnswer::Answer(LocalResponse { response, .. }) =
+            DnsServer::try_answer_local(&q, &r)
+        else {
+            // A 0-TTL answer must not have been cached.
+            assert!(!cacheable, "ttl {ttl}: a cacheable answer must hit locally");
+            continue;
+        };
+        assert!(cacheable, "ttl {ttl}: a 0 TTL must not be cached");
+        let hit = rows(&response);
+        assert_eq!(hit.len(), 1);
+        assert!(
+            hit[0].2 >= 1 && hit[0].2 <= ttl,
+            "ttl {ttl}: cache hit reads {}",
+            hit[0].2
+        );
+    }
 }

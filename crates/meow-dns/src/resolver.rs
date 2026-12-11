@@ -455,17 +455,21 @@ impl Drop for InflightGuard<'_> {
 pub const DEFAULT_FAKE_IP_TTL: Duration = Duration::from_secs(1);
 
 /// TTL stamped on answers that have no upstream TTL to honor: hosts-trie
-/// mappings. Matches the DNS server's pre-TTL-propagation default so hosts
-/// answers behave exactly as before.
-pub const HOSTS_ANSWER_TTL: Duration = Duration::from_secs(60);
+/// mappings. mihomo's `withHosts` hard-codes 10 s.
+pub const HOSTS_ANSWER_TTL: Duration = Duration::from_secs(10);
 
 /// The cache-hit form of a positive family answer: a lone plain address stays
 /// the allocation-free `Answer`; anything else is relayed as a set.
+///
+/// A hit never carries less than 1 s: mihomo's `updateTTL` clamps each aged
+/// record to `[1, original]`, so a still-fresh entry in its last second reads
+/// 1, while a *fresh* upstream answer keeps its own TTL (0 included).
 fn cached_answer(
     ips: &crate::cache::IpList,
     ttl: Duration,
     shape: Option<&Arc<crate::answer_set::AnswerShape>>,
 ) -> AddressLookupResult {
+    let ttl = ttl.max(Duration::from_secs(1));
     match (ips.as_slice(), shape) {
         ([ip], None) => AddressLookupResult::Answer(*ip, ttl),
         _ => AddressLookupResult::Set(AnswerSet {
@@ -474,12 +478,6 @@ fn cached_answer(
             shape: shape.cloned(),
         }),
     }
-}
-
-fn clamp_ttl(raw: Duration) -> Duration {
-    const MIN_TTL: Duration = Duration::from_secs(10);
-    const MAX_TTL: Duration = Duration::from_secs(3600);
-    raw.clamp(MIN_TTL, MAX_TTL)
 }
 
 /// Read the platform's configured recursive resolvers, used as bootstrap
@@ -574,23 +572,6 @@ impl FamilySet {
         // every requested family answered definitively.
         !self.has_positive() && v4_ok && v6_ok
     }
-
-    /// Clamp every carried TTL into the cache's `[MIN, MAX]` window. The client
-    /// returns raw upstream TTLs; the resolver owns the clamp policy so it is
-    /// applied exactly once, both for the answer and the cache write.
-    fn clamped(mut self) -> Self {
-        for ans in [&mut self.v4, &mut self.v6].into_iter().flatten() {
-            match ans {
-                FamilyAnswer::Answer { ttl, .. }
-                | FamilyAnswer::NoData(ttl)
-                | FamilyAnswer::NxDomain(ttl) => {
-                    *ttl = clamp_ttl(*ttl);
-                }
-                _ => {}
-            }
-        }
-        self
-    }
 }
 
 /// Grace period after receiving the first definitive negative from one
@@ -659,7 +640,7 @@ async fn query_pool_set(
             break;
         };
         let set = match result {
-            Ok(set) => set.clamped(),
+            Ok(set) => set,
             Err(error) => {
                 // Upstream failures are otherwise invisible: the pool
                 // returns `None` and the caller reports "no address" with
@@ -3303,6 +3284,22 @@ mod tests {
                         60,
                         RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
                     ));
+                } else {
+                    // A NODATA is cached for its SOA's negative TTL; without
+                    // an SOA mihomo's `putMsgToCache` stores nothing.
+                    response.add_authority(Record::from_rdata(
+                        "example.".parse().unwrap(),
+                        60,
+                        RData::SOA(SOA::new(
+                            "ns.example.".parse().unwrap(),
+                            "hostmaster.example.".parse().unwrap(),
+                            1,
+                            3600,
+                            900,
+                            1209600,
+                            60,
+                        )),
+                    ));
                 }
                 socket
                     .send_to(&response.to_bytes().unwrap(), peer)
@@ -3761,46 +3758,6 @@ mod tests {
         assert_eq!(
             restarted.reverse_lookup(ip).as_deref(),
             Some("persist.test")
-        );
-    }
-
-    #[test]
-    fn clamp_ttl_table_driven() {
-        // (label, raw TTL, expected clamped TTL) — MIN_TTL 10s, MAX_TTL 3600s.
-        let cases: [(&str, Duration, Duration); 4] = [
-            ("zero returns min", Duration::ZERO, Duration::from_secs(10)),
-            (
-                "below min returns min",
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-            (
-                "in range returns raw",
-                Duration::from_secs(120),
-                Duration::from_secs(120),
-            ),
-            (
-                "above max returns max",
-                Duration::from_secs(99_999),
-                Duration::from_secs(3600),
-            ),
-        ];
-
-        // Collect instead of asserting inline so every case runs and all
-        // mismatches are reported in one failure.
-        let mut failures: Vec<String> = Vec::new();
-        for (label, raw, expected) in cases {
-            let got = clamp_ttl(raw);
-            if got != expected {
-                failures.push(format!(
-                    "{label}: clamp_ttl({raw:?}) = {got:?}, expected {expected:?}"
-                ));
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "clamp_ttl cases failed:\n{}",
-            failures.join("\n")
         );
     }
 
