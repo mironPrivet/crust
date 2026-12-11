@@ -724,7 +724,12 @@ fn parse_udp_request(buf: &[u8]) -> Result<(Option<IpAddr>, String, u16, usize),
     if buf.len() < 4 {
         return Err("short UDP request".into());
     }
-    // RSV(2) ignored. FRAG must be 0 — we don't reassemble fragments.
+    // mihomo `DecodeUDPPacket` drops a datagram whose RSV(2) is not zero
+    // ("reserved fields should be zero") and any with FRAG != 0 — we don't
+    // reassemble fragments.
+    if buf[..2] != [0, 0] {
+        return Err("reserved fields should be zero".into());
+    }
     if buf[2] != 0 {
         return Err("fragmented UDP datagram not supported".into());
     }
@@ -1302,6 +1307,10 @@ mod tests {
     fn parse_udp_request_rejects_fragment_and_short() {
         assert!(parse_udp_request(&[0, 0, 1, ATYP_IPV4, 1, 2, 3, 4, 0, 80]).is_err());
         assert!(parse_udp_request(&[0, 0]).is_err());
+        // LS-07: a non-zero RSV is dropped like mihomo's DecodeUDPPacket.
+        assert!(parse_udp_request(&[1, 0, 0, ATYP_IPV4, 1, 2, 3, 4, 0, 80]).is_err());
+        assert!(parse_udp_request(&[0, 2, 0, ATYP_IPV4, 1, 2, 3, 4, 0, 80]).is_err());
+        assert!(parse_udp_request(&[0, 0, 0, ATYP_IPV4, 1, 2, 3, 4, 0, 80]).is_ok());
         // Control bytes and over-long names are refused (RT-02: mihomo routes
         // the rest, the #734 authority bytes are refused by the outbound).
         for bad in [&b"evil.com\0"[..], b"a\r\nb", &[b'a'; 254][..]] {
