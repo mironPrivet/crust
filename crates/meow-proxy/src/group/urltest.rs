@@ -219,10 +219,7 @@ impl UrlTestGroup {
                 *self.fastest.write() = fb.map(|p| SmolStr::from(p.name()));
                 return fb.map(Arc::clone);
             }
-            return current_proxy
-                .or(best_proxy)
-                .or(first_any)
-                .map(Arc::clone);
+            return current_proxy.or(best_proxy).or(first_any).map(Arc::clone);
         }
 
         let mut best_proxy: Option<Arc<dyn Proxy>> = None;
@@ -542,7 +539,11 @@ impl Proxy for UrlTestGroup {
     }
 
     fn current(&self) -> Option<String> {
-        self.fastest_proxy().map(|p| p.name().into())
+        // mihomo `Now()` is `fast(false)`: it re-ranks the members on every
+        // read, so `now` is right after a health check without any dial.
+        self.pick_for_dial()
+            .or_else(|| self.fastest_proxy())
+            .map(|p| p.name().into())
     }
 
     fn selection(&self) -> Option<&dyn ProxySelection> {

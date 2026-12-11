@@ -230,6 +230,9 @@ impl NodeHintSlot {
 pub struct ProxyHealth {
     alive: AtomicBool,
     history: RwLock<VecDeque<DelayHistory>>,
+    /// mihomo `Proxy.extra`: per-test-URL `{alive, history}`, created on
+    /// the first probe of that URL (alive until a probe says otherwise).
+    extra: RwLock<std::collections::BTreeMap<String, ProxyState>>,
     max_history: usize,
     hint: Arc<NodeHintSlot>,
     reactive: ReactiveHealth,
@@ -240,6 +243,7 @@ impl ProxyHealth {
         Self {
             alive: AtomicBool::new(true),
             history: RwLock::new(VecDeque::new()),
+            extra: RwLock::new(std::collections::BTreeMap::new()),
             max_history: 10,
             hint: Arc::new(NodeHintSlot::new()),
             reactive: ReactiveHealth::new(),
@@ -359,7 +363,109 @@ impl ProxyHealth {
             history.pop_front();
         }
         self.alive.store(delay > 0, Ordering::Relaxed);
+        // A probe that does not name its URL (chain revival, scripted
+        // sweeps) speaks for every URL this node was already probed with.
+        for state in self
+            .extra
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values_mut()
+        {
+            state.alive = delay > 0;
+            state.history.push(DelayHistory {
+                time: SystemTime::now(),
+                delay,
+            });
+            if state.history.len() > self.max_history {
+                state.history.remove(0);
+            }
+        }
         self.reactive.record_probe_delay(delay);
+    }
+
+    /// mihomo `Proxy.URLTest` bookkeeping for one probe of `url`:
+    /// `delay` is what the probe measured (`0` when it failed), `satisfied`
+    /// whether the response status matched the expected ranges. The
+    /// proxy-wide history gets the measured delay either way and only a
+    /// failed probe marks it dead; the per-URL state is dead and records
+    /// `0` when the status was not satisfied.
+    pub fn record_url_probe(&self, url: &str, delay: u16, ok: bool, satisfied: bool) {
+        {
+            let mut history = self
+                .history
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            history.push_back(DelayHistory {
+                time: SystemTime::now(),
+                delay: if ok { delay } else { 0 },
+            });
+            if history.len() > self.max_history {
+                history.pop_front();
+            }
+        }
+        self.alive.store(ok, Ordering::Relaxed);
+        let (alive, delay) = if ok && satisfied {
+            (true, delay)
+        } else {
+            (false, 0)
+        };
+        {
+            let mut extra = self
+                .extra
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = extra.entry(url.to_string()).or_insert_with(|| ProxyState {
+                alive: true,
+                history: Vec::new(),
+            });
+            state.alive = alive;
+            state.history.push(DelayHistory {
+                time: SystemTime::now(),
+                delay,
+            });
+            if state.history.len() > self.max_history {
+                state.history.remove(0);
+            }
+        }
+        self.reactive
+            .record_probe_delay(if ok { delay.max(1) } else { 0 });
+    }
+
+    /// `AliveForTestUrl`: the per-URL flag once `url` was probed, else the
+    /// proxy-wide one.
+    pub fn alive_for_url(&self, url: &str) -> bool {
+        self.extra
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(url)
+            .map_or_else(|| self.alive(), |s| s.alive)
+    }
+
+    /// `LastDelayForTestUrl`: the last per-URL delay, `0` (unprobed/dead)
+    /// when the URL is dead or was never probed.
+    pub fn last_delay_for_url(&self, url: &str) -> u16 {
+        self.extra
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(url)
+            .map_or_else(
+                || self.last_delay(),
+                |s| {
+                    if s.alive {
+                        s.history.last().map_or(0, |h| h.delay)
+                    } else {
+                        0
+                    }
+                },
+            )
+    }
+
+    /// `ExtraDelayHistories`: every probed URL's `{alive, history}`.
+    pub fn extra_histories(&self) -> std::collections::BTreeMap<String, ProxyState> {
+        self.extra
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn state(&self) -> ProxyState {
@@ -703,6 +809,42 @@ where
         }
     }
     seen.len()
+}
+
+#[cfg(test)]
+mod health_url_tests {
+    use super::*;
+
+    /// mihomo `URLTest`: a status outside `expected` clears only the
+    /// per-URL flag and records 0 there; the proxy-wide flag and history
+    /// keep the measured delay.
+    #[test]
+    fn unsatisfied_status_only_kills_the_url() {
+        let h = ProxyHealth::new();
+        h.record_url_probe("http://u/", 40, true, false);
+        assert!(h.alive(), "proxy-wide flag follows the transport");
+        assert_eq!(h.last_delay(), 40);
+        assert!(!h.alive_for_url("http://u/"));
+        assert_eq!(h.last_delay_for_url("http://u/"), 0);
+        let extra = h.extra_histories();
+        assert_eq!(extra["http://u/"].history.len(), 1);
+        assert_eq!(extra["http://u/"].history[0].delay, 0);
+        // An unprobed URL falls back to the proxy-wide state.
+        assert!(h.alive_for_url("http://other/"));
+        // A later satisfied probe revives the URL.
+        h.record_url_probe("http://u/", 25, true, true);
+        assert!(h.alive_for_url("http://u/"));
+        assert_eq!(h.last_delay_for_url("http://u/"), 25);
+    }
+
+    #[test]
+    fn transport_failure_kills_both() {
+        let h = ProxyHealth::new();
+        h.record_url_probe("http://u/", 0, false, false);
+        assert!(!h.alive());
+        assert!(!h.alive_for_url("http://u/"));
+        assert_eq!(h.last_delay(), 0);
+    }
 }
 
 #[cfg(test)]

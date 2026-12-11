@@ -880,7 +880,7 @@ struct ProxyInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<String>,
     /// Per-test-URL delay histories (`{url: {alive, history}}`).
-    extra: serde_json::Map<String, serde_json::Value>,
+    extra: std::collections::BTreeMap<String, meow_common::ProxyState>,
     /// Transport knobs mihomo reports on every proxy and group. Dashboards
     /// read them as plain booleans/strings, so they are always present.
     #[serde(rename = "dialer-proxy")]
@@ -958,8 +958,19 @@ impl ProxyInfo {
         Self {
             name: proxy.name().to_string(),
             proxy_type: proxy.adapter_type().to_string(),
-            alive: proxy.alive(),
-            history: proxy.delay_history(),
+            // A group's own flag and history, as mihomo's wrapper keeps them:
+            // they move only when the group itself is probed (its delay
+            // route), not with its members.
+            alive: if is_group {
+                proxy.health().alive()
+            } else {
+                proxy.alive()
+            },
+            history: if is_group {
+                proxy.health().delay_history()
+            } else {
+                proxy.delay_history()
+            },
             udp: proxy.support_udp(),
             all: members,
             now: current.filter(|_| !load_balance),
@@ -973,7 +984,7 @@ impl ProxyInfo {
                 .map(|e| if e.trim().is_empty() { "*" } else { e }.to_string()),
             empty_fallback: is_group.then_some("COMPATIBLE"),
             id: (!is_group).then(|| adapter_id(proxy.name(), &proxy.adapter_type().to_string())),
-            extra: serde_json::Map::new(),
+            extra: proxy.health().extra_histories(),
             dialer_proxy: "",
             interface: "",
             routing_mark: 0,
@@ -4636,7 +4647,7 @@ async fn probe_and_record(
     url: &str,
     expected: Option<&str>,
     timeout: Duration,
-) -> Result<u16, meow_proxy::health::UrlTestError> {
+) -> Result<meow_proxy::health::Probe, meow_proxy::health::UrlTestError> {
     meow_proxy::health::probe_and_record(proxy, url, expected, timeout).await
 }
 
@@ -4678,7 +4689,13 @@ async fn delay_response(
     // would fail a chained member closed and report a live node dead
     // (issue #533).
     match probe_and_record(proxy, url, ANY_STATUS, Duration::from_millis(timeout_ms)).await {
-        Ok(delay) => Json(DelayResp { delay }).into_response(),
+        // upstream `getProxyDelay`: a measured delay of 0 (a reply inside
+        // the first millisecond) is answered 503 like a failed probe.
+        Ok(probe) if probe.raw_ms == 0 => msg_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "An error occurred in the delay test",
+        ),
+        Ok(probe) => Json(DelayResp { delay: probe.delay }).into_response(),
         // upstream: `render.Status(r, http.StatusGatewayTimeout)` → 504.
         Err(meow_proxy::health::UrlTestError::Timeout) => {
             msg_err(StatusCode::GATEWAY_TIMEOUT, "Timeout")

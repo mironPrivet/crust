@@ -5584,6 +5584,8 @@ async fn spawn_sub_origin(body: &'static str) -> std::net::SocketAddr {
                     }
                 }
             }
+            // A probe measuring 0 ms is a 503 in mihomo; keep loopback replies above it.
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -6275,6 +6277,9 @@ mod delay_support {
         InstantStatus(u16, &'static str),
         /// Dials to the port fail as refused; the rest succeed instantly.
         RefusesPort(u16),
+        /// Succeeds with no latency at all: a probe measures 0 ms, which
+        /// mihomo's delay route answers 503.
+        SubMillisecond,
     }
 
     pub struct TestAdapter {
@@ -6420,13 +6425,23 @@ mod delay_support {
         }
         async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
             self.dial_starts.lock().unwrap().push(Instant::now());
+            // "Instant" upstreams still take 2 ms so a probe never measures
+            // 0 ms (mihomo answers 503 for that; see `SubMillisecond`).
+            if matches!(
+                &self.behavior,
+                DialBehavior::InstantOk
+                    | DialBehavior::InstantStatus(..)
+                    | DialBehavior::RefusesPort(_)
+            ) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
             match &self.behavior {
                 DialBehavior::RefusesPort(port) if metadata.dst_port == *port => {
                     Err(MeowError::Proxy("connection refused".into()))
                 }
-                DialBehavior::InstantOk | DialBehavior::RefusesPort(_) => {
-                    Ok(Box::new(CannedConn::ok()))
-                }
+                DialBehavior::InstantOk
+                | DialBehavior::SubMillisecond
+                | DialBehavior::RefusesPort(_) => Ok(Box::new(CannedConn::ok())),
                 DialBehavior::SleepThenOk(d) => {
                     tokio::time::sleep(*d).await;
                     Ok(Box::new(CannedConn::ok()))
@@ -7396,6 +7411,33 @@ async fn g3_get_proxy_delay_url_encoded_name() {
 // `expected`-param path and the "bad status → 503" contract without a
 // real socket. Upstream: `hub/route/proxies.go::getProxyDelay` + the
 // `httpHealthCheck` helper in `component/proxydialer/http.go`.
+
+/// mihomo `getProxyDelay`: a probe that measures 0 ms answers 503 even
+/// though the upstream replied (`err != nil || delay == 0`).
+#[tokio::test]
+async fn sub_millisecond_probe_answers_503_like_mihomo() {
+    let mut saw_503 = false;
+    for _ in 0..30 {
+        let adapter = TestAdapter::new("T", DialBehavior::SubMillisecond).into_proxy();
+        let state = state_with_proxies(vec![("T", adapter)]);
+        let app = create_router(state);
+        let resp = delay_req(
+            app,
+            format!("/proxies/T/delay?url={}&timeout=1000", url_q()),
+        )
+        .await;
+        if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                &bytes[..],
+                br#"{"message":"An error occurred in the delay test"}"#
+            );
+            saw_503 = true;
+            break;
+        }
+    }
+    assert!(saw_503, "a 0 ms probe must be answered 503");
+}
 
 #[tokio::test]
 async fn h_series_expected_status_table() {

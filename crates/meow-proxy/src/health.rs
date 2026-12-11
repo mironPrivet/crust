@@ -37,6 +37,19 @@ pub enum UrlTestError {
     Transport(String),
 }
 
+/// One finished probe. Like mihomo's `URLTest`, any HTTP response is a
+/// delay; `satisfied` says whether its status matched the expected ranges
+/// (a mismatch only clears the per-URL alive flag, never the call).
+#[derive(Debug, Clone, Copy)]
+pub struct Probe {
+    /// Measured ms, at least 1 (sub-millisecond probes collapse to 1 so 0
+    /// stays the "never probed / failed" sentinel in health state).
+    pub delay: u16,
+    /// The measurement before that clamp: mihomo's API answers 503 for 0.
+    pub raw_ms: u16,
+    pub satisfied: bool,
+}
+
 static UNIFIED_DELAY: AtomicBool = AtomicBool::new(false);
 
 /// mihomo `unified-delay`: when set, a probe sends a second request on the
@@ -87,6 +100,23 @@ async fn url_test_with(
     timeout: Duration,
     unified: bool,
 ) -> Result<u16, UrlTestError> {
+    let probe = url_probe_with(adapter, url, expected, timeout, unified).await?;
+    if probe.satisfied {
+        Ok(probe.delay)
+    } else {
+        Err(UrlTestError::Transport("unexpected status".into()))
+    }
+}
+
+/// [`url_test_with`] that reports an unexpected status as an unsatisfied
+/// [`Probe`] instead of an error.
+async fn url_probe_with(
+    adapter: &dyn ProxyAdapter,
+    url: &str,
+    expected: Option<&str>,
+    timeout: Duration,
+    unified: bool,
+) -> Result<Probe, UrlTestError> {
     let Some(parsed) = ParsedUrl::parse(url) else {
         return Err(UrlTestError::Transport(format!("invalid url: {url}")));
     };
@@ -120,17 +150,21 @@ async fn url_test_with(
     let deadline = tokio::time::Instant::now() + timeout;
     let fut = probe_once(adapter, metadata, parsed, ranges, unified, deadline);
     match tokio::time::timeout(timeout, fut).await {
-        Ok(Ok(second)) => {
-            let delay = second
+        Ok(Ok((second, satisfied))) => {
+            let raw_ms = second
                 .unwrap_or(start)
                 .elapsed()
                 .as_millis()
                 .min(u16::MAX as u128) as u16;
             // Collapse sub-millisecond probes to 1 so callers can treat 0 as
             // the "probe did not complete" sentinel when they choose to.
-            let delay = delay.max(1);
+            let delay = raw_ms.max(1);
             debug!("{} URL test: {}ms", adapter.name(), delay);
-            Ok(delay)
+            Ok(Probe {
+                delay,
+                raw_ms,
+                satisfied,
+            })
         }
         Ok(Err(e)) => {
             warn!("{} URL test transport error: {}", adapter.name(), e);
@@ -152,7 +186,7 @@ pub async fn probe_and_record(
     url: &str,
     expected: Option<&str>,
     timeout: Duration,
-) -> Result<u16, UrlTestError> {
+) -> Result<Probe, UrlTestError> {
     probe_and_record_with(proxy, url, expected, timeout, unified_delay()).await
 }
 
@@ -164,16 +198,18 @@ async fn probe_and_record_with(
     expected: Option<&str>,
     timeout: Duration,
     unified: bool,
-) -> Result<u16, UrlTestError> {
+) -> Result<Probe, UrlTestError> {
     let _permit = global_delay_probe_limiter()
         .acquire()
         .await
         .expect("global delay probe semaphore is never closed");
     let adapter: &dyn ProxyAdapter = proxy.as_ref();
-    let result = url_test_with(adapter, url, expected, timeout, unified).await;
+    let result = url_probe_with(adapter, url, expected, timeout, unified).await;
     match &result {
-        Ok(d) => proxy.health().record_delay(*d),
-        Err(_) => proxy.health().record_delay(0),
+        Ok(p) => proxy
+            .health()
+            .record_url_probe(url, p.delay, true, p.satisfied),
+        Err(_) => proxy.health().record_url_probe(url, 0, false, false),
     }
     result
 }
@@ -247,9 +283,9 @@ fn named_probe_future(
         match probe_and_record_with(&proxy, url.as_ref(), expected.as_deref(), timeout, unified)
             .await
         {
-            Ok(delay) => NamedProbeResult {
+            Ok(probe) => NamedProbeResult {
                 name,
-                delay,
+                delay: probe.raw_ms,
                 error: None,
             },
             Err(error) => NamedProbeResult {
@@ -602,7 +638,7 @@ async fn sweep_member(
             .acquire()
             .await
             .expect("global delay probe semaphore is never closed");
-        crate::group::watch_member_dial(url_test_with(
+        crate::group::watch_member_dial(url_probe_with(
             proxy.as_ref(),
             url,
             expected,
@@ -611,8 +647,12 @@ async fn sweep_member(
         ))
         .await
     };
+    let mut satisfied = true;
     let delay = match result {
-        Ok(delay) => delay,
+        Ok(probe) => {
+            satisfied = probe.satisfied;
+            probe.delay
+        }
         Err(error) => {
             let reason = url_test_reason(&error);
             match chain_of(fronts, &name) {
@@ -634,7 +674,9 @@ async fn sweep_member(
             }
         }
     };
-    proxy.health().record_delay(delay);
+    proxy
+        .health()
+        .record_url_probe(url, delay, delay > 0, satisfied);
     if delay > 0 {
         record_passing(&name, None);
     }
@@ -944,7 +986,7 @@ async fn probe_once(
     ranges: Vec<(u16, u16)>,
     unified: bool,
     deadline: tokio::time::Instant,
-) -> Result<Option<Instant>, String> {
+) -> Result<(Option<Instant>, bool), String> {
     let conn = adapter
         .dial_tcp(&metadata)
         .await
@@ -978,14 +1020,14 @@ async fn check_maybe_twice<S>(
     ranges: &[(u16, u16)],
     unified: bool,
     deadline: tokio::time::Instant,
-) -> Result<Option<Instant>, String>
+) -> Result<(Option<Instant>, bool), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     if !unified {
         return send_get_and_check(stream, parsed, ranges)
             .await
-            .map(|()| None);
+            .map(|satisfied| (None, satisfied));
     }
     send_request(&mut stream, parsed, "HEAD", "keep-alive").await?;
     let first = read_head(&mut stream).await?;
@@ -1016,21 +1058,17 @@ where
             Err("second request did not complete within the probe deadline".to_string())
         });
     match warm {
-        Ok(status) => check_status(status, ranges).map(|()| Some(second)),
+        Ok(status) => Ok((Some(second), check_status(status, ranges))),
         Err(e) => {
             warn!("url_test: unified-delay {e}; falling back to the first measurement");
-            check_status(first, ranges).map(|()| None)
+            Ok((None, check_status(first, ranges)))
         }
     }
 }
 
-fn check_status(status: u16, ranges: &[(u16, u16)]) -> Result<(), String> {
+fn check_status(status: u16, ranges: &[(u16, u16)]) -> bool {
     trace!(status, "url_test: received status");
-    if ranges.iter().any(|(lo, hi)| status >= *lo && status <= *hi) {
-        Ok(())
-    } else {
-        Err(format!("unexpected status {status}"))
-    }
+    ranges.iter().any(|(lo, hi)| status >= *lo && status <= *hi)
 }
 
 /// Read a response head (status line + headers) and return its status; a
@@ -1066,12 +1104,12 @@ async fn send_get_and_check<S>(
     mut stream: S,
     parsed: &ParsedUrl,
     ranges: &[(u16, u16)],
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     send_request(&mut stream, parsed, "GET", "close").await?;
-    check_status(read_status_line(&mut stream).await?, ranges)
+    Ok(check_status(read_status_line(&mut stream).await?, ranges))
 }
 
 async fn send_request<S>(
@@ -1324,7 +1362,7 @@ mod tests {
             )
             .await;
             srv.await.unwrap();
-            assert_eq!(got.is_ok(), alive, "{first} then {second}");
+            assert_eq!(got.unwrap().1, alive, "{first} then {second}");
         }
     }
 
@@ -1378,7 +1416,7 @@ mod tests {
             assert_eq!(seen.matches("HEAD ").count(), 2, "{seen}");
             assert_eq!(seen.matches("Connection: keep-alive").count(), 1);
             assert_eq!(seen.matches("Connection: close").count(), 1);
-            assert_eq!(warm.is_some(), second_answered);
+            assert_eq!(warm.0.is_some(), second_answered);
         }
     }
 
@@ -1639,7 +1677,7 @@ mod tests {
             };
             let got = send_get_and_check(client, &parsed, &r).await;
             srv.await.unwrap();
-            assert_eq!(got.is_ok(), alive, "{code} vs {spec:?}");
+            assert_eq!(got.unwrap(), alive, "{code} vs {spec:?}");
         }
     }
 

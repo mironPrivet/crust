@@ -245,14 +245,14 @@ impl Proxy for WrappedProxy {
     fn alive(&self) -> bool {
         self.adapter.health().alive()
     }
-    fn alive_for_url(&self, _url: &str) -> bool {
-        self.adapter.health().alive()
+    fn alive_for_url(&self, url: &str) -> bool {
+        self.adapter.health().alive_for_url(url)
     }
     fn last_delay(&self) -> u16 {
         self.adapter.health().last_delay()
     }
-    fn last_delay_for_url(&self, _url: &str) -> u16 {
-        self.adapter.health().last_delay()
+    fn last_delay_for_url(&self, url: &str) -> u16 {
+        self.adapter.health().last_delay_for_url(url)
     }
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.adapter.health().delay_history()

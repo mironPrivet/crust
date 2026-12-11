@@ -322,9 +322,11 @@ async fn route_inbound_tcp_drop_verdict_never_dials() {
         ..Default::default()
     };
     route_inbound_tcp(&inner, &mut s, md, &[]).await;
+    // The mock's dial fails, so the tunnel retries it like mihomo's
+    // `tunnel.retry` (10 attempts) before giving up.
     assert_eq!(
         counter.load(Ordering::SeqCst),
-        1,
+        10,
         "a routable destination must still reach GLOBAL's dial_tcp"
     );
 }
