@@ -210,42 +210,42 @@ async fn handle_socks5_inner(
         return Err(format!("unsupported SOCKS5 command: {cmd}").into());
     }
 
-    // A domain the rules would match differently from how an outbound peer
-    // parses it (`a@evil.com` misses `DOMAIN,evil.com,REJECT` yet reads as
-    // `evil.com` in a CONNECT authority) is refused before any dial
-    // (issue #734).
-    // An empty `ATYP_DOMAIN` name names nothing and is refused the same way.
-    if dst_ip.is_none() && !meow_common::is_routable_host(&host) {
-        let reply = [
-            SOCKS5_VERSION,
-            REP_GENERAL_FAILURE,
-            0x00,
-            ATYP_IPV4,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ];
-        stream.write_all(&reply).await?;
-        return Err(format!("SOCKS5 CONNECT to non-hostname {host:?}").into());
+    // mihomo does no validation of a SOCKS5 domain (`parseSocksAddr` copies
+    // the bytes; RT-02): IDN, spaces, `?`, `%`, `:`, `@`, numerics all route
+    // as names. Only what names nothing is closed — after the success reply
+    // like mihomo (a host that trims to "" makes the metadata invalid) — and
+    // control bytes / over-long names stay refused (log and request-line
+    // injection; Go panics on 254/255 bytes, LS-01). The authority hazards of
+    // issue #734 are enforced where a name is printed into an authority (the
+    // HTTP CONNECT outbound), and `inet_aton` folds on the libc dial paths.
+    if dst_ip.is_none() {
+        match gate_domain(&host) {
+            DomainGate::Route => {}
+            DomainGate::Empty => {
+                write_success_reply(stream).await?;
+                return Ok(PostHandshake::Done);
+            }
+            DomainGate::Refuse => {
+                let reply = [
+                    SOCKS5_VERSION,
+                    REP_GENERAL_FAILURE,
+                    0x00,
+                    ATYP_IPV4,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+                stream.write_all(&reply).await?;
+                return Err(format!("SOCKS5 CONNECT to unroutable name {host:?}").into());
+            }
+        }
     }
 
     // 3. Send success reply
-    let reply = [
-        SOCKS5_VERSION,
-        REP_SUCCESS,
-        0x00,
-        ATYP_IPV4,
-        0,
-        0,
-        0,
-        0, // Bind addr
-        0,
-        0, // Bind port
-    ];
-    stream.write_all(&reply).await?;
+    write_success_reply(stream).await?;
 
     // 4. Build metadata and hand off to tunnel
     route_connect(
@@ -265,6 +265,46 @@ async fn handle_socks5_inner(
     .await;
 
     Ok(PostHandshake::Done)
+}
+
+/// What the SOCKS4a/5 ingress does with a client-supplied domain.
+enum DomainGate {
+    /// Hand it to the rules and the dial, verbatim.
+    Route,
+    /// Trims to nothing (`""`, `"."`): mihomo answers success and then
+    /// closes, because the flow has no destination.
+    Empty,
+    /// Control bytes or over-long: refused.
+    Refuse,
+}
+
+fn gate_domain(host: &str) -> DomainGate {
+    if host.trim_end_matches('.').is_empty() {
+        DomainGate::Empty
+    } else if meow_common::is_ingress_host(host) {
+        DomainGate::Route
+    } else {
+        DomainGate::Refuse
+    }
+}
+
+async fn write_success_reply(
+    stream: &mut TcpStream,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let reply = [
+        SOCKS5_VERSION,
+        REP_SUCCESS,
+        0x00,
+        ATYP_IPV4,
+        0,
+        0,
+        0,
+        0, // Bind addr
+        0,
+        0, // Bind port
+    ];
+    stream.write_all(&reply).await?;
+    Ok(())
 }
 
 /// Shared tail of a SOCKS CONNECT (v4/4a/5): the handshake reply is already
@@ -458,14 +498,22 @@ async fn handle_socks4_inner(
         },
     };
 
-    if dst_ip.is_none() && !meow_common::is_routable_host(&host) {
+    let gate = if dst_ip.is_none() {
+        gate_domain(&host)
+    } else {
+        DomainGate::Route
+    };
+    if matches!(gate, DomainGate::Refuse) {
         reply[1] = SOCKS4_REJECTED;
         stream.write_all(&reply).await?;
-        return Err(format!("SOCKS4a CONNECT to non-hostname {host:?}").into());
+        return Err(format!("SOCKS4a CONNECT to unroutable name {host:?}").into());
     }
 
     reply[1] = SOCKS4_GRANTED;
     stream.write_all(&reply).await?;
+    if matches!(gate, DomainGate::Empty) {
+        return Ok(());
+    }
 
     let in_user = (!user_raw.is_empty()).then(|| user_str.into_owned());
     route_connect(

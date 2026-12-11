@@ -204,19 +204,26 @@ async fn socks5_domain_with_non_hostname_bytes_is_refused_and_undialed() {
         "control must reach the upstream"
     );
 
-    let mut bad: Vec<&[u8]> = BAD_HOSTS.iter().map(|h| h.as_bytes()).collect();
-    // `evil com` (space) is no longer refused: mihomo routes it (RT-02);
-    // an HTTP CONNECT outbound refuses whitespace in its own request line.
-    bad.extend([&b"evil.com:443"[..], b"evil.com\0", b""]);
-    for host in bad {
+    // RT-02: the SOCKS5 inbound no longer judges the name (mihomo copies the
+    // bytes): authority bytes and numeric spellings get REP=0x00 and go
+    // through the rules, but the HTTP CONNECT outbound refuses to print them
+    // into an authority, so nothing reaches the upstream (#734). Control
+    // bytes stay refused at ingress; an empty name is accepted and dropped.
+    for host in BAD_HOSTS
+        .iter()
+        .map(|h| h.as_bytes())
+        .chain([&b"evil.com:443"[..], b""])
+    {
         let reply = socks5_connect_domain(&tunnel, host).await;
         assert_eq!(
             reply[..2],
-            [5, 0x01],
-            "{:?} must get general failure",
+            [5, 0x00],
+            "{:?} is routed like mihomo",
             String::from_utf8_lossy(host)
         );
     }
+    let reply = socks5_connect_domain(&tunnel, b"evil.com\0").await;
+    assert_eq!(reply[..2], [5, 0x01], "NUL byte must be refused");
     settle().await;
     assert_eq!(
         accepts.load(Ordering::SeqCst),
@@ -801,7 +808,10 @@ async fn http_origin_form_upgrade_websocket_declined_relays() {
 
 /// RT-02 harness: `DOMAIN-SUFFIX,reject.test,REJECT` then `MATCH,proxy`
 /// (an `http` upstream mock counting accepts).
-async fn rt02_tunnel() -> (meow_tunnel::Tunnel, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+async fn rt02_tunnel() -> (
+    meow_tunnel::Tunnel,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
     let (upstream, accepts) = common::spawn_counting_http_upstream().await;
     let yaml = format!(
         "proxies:\n  - name: proxy\n    type: http\n    server: 127.0.0.1\n    port: {}\n\

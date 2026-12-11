@@ -5,9 +5,9 @@ use crate::udp::{self, NatTable};
 use meow_common::conn_note;
 use meow_common::conn_notes::ConnNotes;
 use meow_common::{
-    is_routable_host, is_valid_host, metadata_ip_literal, AdapterType, Metadata, Network, ProcessInfo,
-    ProcessLookupMode, ProcessLookupPolicy, Proxy, ProxyAdapter, Rule, TargetCheck, TargetProbe,
-    TunnelMode,
+    go_ip_literal, is_ingress_host, is_routable_host, is_valid_host, metadata_ip_literal,
+    AdapterType, Metadata, Network, ProcessInfo, ProcessLookupMode, ProcessLookupPolicy, Proxy,
+    ProxyAdapter, Rule, TargetCheck, TargetProbe, TunnelMode,
 };
 use meow_dns::Resolver;
 use meow_proxy::DirectAdapter;
@@ -400,8 +400,8 @@ impl TunnelInner {
     /// verdict (issue #618, mihomo's "fake DNS record missing").
     ///
     /// Also returns [`PreHandleVerdict::Drop`] when the flow's name is not
-    /// routable ([`is_routable_host`], the #734 authority-byte gate; mihomo
-    /// does no DNS-syntax validation): `host` as the inbound filled it, or
+    /// routable ([`is_ingress_host`]: control bytes, over-long, dots-only;
+    /// mihomo does no other validation, RT-02): `host` as the inbound filled it, or
     /// the name a fake IP maps back to (a DNS query name is raw label
     /// bytes). Such a name matches rules differently from how an
     /// authority-shaped outbound peer parses it (`a@evil.com` misses
@@ -446,13 +446,21 @@ impl TunnelInner {
         // The host is cleared even when `dst_ip` is already set — HTTP
         // `CONNECT [::1]` fills both fields, and a literal reaching
         // host-first encoders as a domain is never usable (#701).
-        if let Some(ip) = metadata_ip_literal(&metadata.host) {
+        // `netip.ParseAddr` also reads a zoned v6 literal (`::1%lo`) but never
+        // a bracketed one: a SOCKS5 domain `[::1]` stays a name (RT-02). The
+        // HTTP listeners unbracket for themselves.
+        if let Some(ip) = go_ip_literal(&metadata.host) {
             if metadata.dst_ip.is_none() {
                 metadata.dst_ip = Some(ip);
             }
             metadata.host = SmolStr::default();
+        } else if metadata.dst_ip.is_some() && metadata_ip_literal(&metadata.host).is_some() {
+            // HTTP `CONNECT [::1]` fills both fields (the listener keeps the
+            // brackets in `host`): the literal is never usable as a name
+            // (#701).
+            metadata.host = SmolStr::default();
         }
-        if !metadata.host.is_empty() && !is_routable_host(&metadata.host) {
+        if !metadata.host.is_empty() && !is_ingress_host(&metadata.host) {
             debug!(
                 "pre_handle_metadata: drop non-hostname host {:?}",
                 metadata.host
@@ -4436,12 +4444,10 @@ mod tests {
     fn non_hostname_names_are_dropped_or_ignored() {
         let tunnel = test_tunnel();
         let inner = tunnel.inner();
-        for host in [
-            "a@evil.com",
-            "user:pass@evil.com",
-            "evil.com/x",
-            "evil.com?q",
-        ] {
+        // RT-02: only control bytes / over-long names are dropped here; the
+        // authority bytes (`a@evil.com`, `evil.com/x`) route like in mihomo
+        // and are refused by the outbound that would print them (#734).
+        for host in ["a\r\nHost: x", "evil\0.com", &"a".repeat(254)] {
             let mut md = Metadata {
                 network: Network::Tcp,
                 host: host.into(),
@@ -4454,8 +4460,47 @@ mod tests {
                 "{host:?}"
             );
         }
+        for host in ["a@evil.com", "evil.com/x", "2130706433", "?", "%41.test"] {
+            let mut md = Metadata {
+                network: Network::Tcp,
+                host: host.into(),
+                dst_port: 443,
+                ..Default::default()
+            };
+            assert_eq!(
+                inner.pre_handle_metadata(&mut md),
+                PreHandleVerdict::Continue,
+                "{host:?}"
+            );
+            assert_eq!(md.host, host);
+        }
+        // A zoned v6 literal is an address, a bracketed one stays a name.
+        let mut md = Metadata {
+            network: Network::Tcp,
+            host: "::1%lo".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            inner.pre_handle_metadata(&mut md),
+            PreHandleVerdict::Continue
+        );
+        assert_eq!(md.host, "");
+        assert_eq!(md.dst_ip, Some("::1".parse().unwrap()));
+        let mut md = Metadata {
+            network: Network::Tcp,
+            host: "[::1]".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            inner.pre_handle_metadata(&mut md),
+            PreHandleVerdict::Continue
+        );
+        assert_eq!(md.host, "[::1]");
+        assert_eq!(md.dst_ip, None);
         // Hostnames and literals still pass.
-        for host in ["evil.com", "_sip._tcp.example.com", "xn--fiqs8s", "[::1]"] {
+        for host in ["evil.com", "_sip._tcp.example.com", "xn--fiqs8s"] {
             let mut md = Metadata {
                 network: Network::Tcp,
                 host: host.into(),

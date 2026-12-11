@@ -756,11 +756,11 @@ fn parse_udp_request(buf: &[u8]) -> Result<(Option<IpAddr>, String, u16, usize),
             }
             let host = std::str::from_utf8(&buf[pos..pos + dlen])
                 .map_err(|_| "non-utf8 domain".to_string())?;
-            // A name the rules match differently from how a peer parses
-            // it (`a@evil.com`, `evil.com/x`) is dropped here, before it
-            // can claim the association or spawn a session (issue #734).
-            if !meow_common::is_routable_host(host) {
-                return Err(format!("domain {host:?} is not a hostname"));
+            // mihomo routes any name (RT-02); control bytes and over-long
+            // names are dropped before they can claim the association or
+            // spawn a session.
+            if !meow_common::is_ingress_host(host) {
+                return Err(format!("domain {host:?} is not routable"));
             }
             let host = host.to_string();
             pos += dlen;
@@ -1302,13 +1302,9 @@ mod tests {
     fn parse_udp_request_rejects_fragment_and_short() {
         assert!(parse_udp_request(&[0, 0, 1, ATYP_IPV4, 1, 2, 3, 4, 0, 80]).is_err());
         assert!(parse_udp_request(&[0, 0]).is_err());
-        // Issue #734: a domain that is not a hostname is refused.
-        for bad in [
-            &b"a@evil.com"[..],
-            b"evil.com/x",
-            b"evil.com:1",
-            b"",
-        ] {
+        // Control bytes and over-long names are refused (RT-02: mihomo routes
+        // the rest, the #734 authority bytes are refused by the outbound).
+        for bad in [&b"evil.com\0"[..], b"a\r\nb", &[b'a'; 254][..]] {
             let mut dg = vec![0, 0, 0, ATYP_DOMAIN, bad.len() as u8];
             dg.extend_from_slice(bad);
             dg.extend_from_slice(&[0x01, 0xBB, b'x']);
@@ -1321,10 +1317,17 @@ mod tests {
     }
 
     /// RT-02: names mihomo routes (spaces, `..`, IDN bytes) parse; the
-    /// #734 gate is `is_routable_host`, not DNS syntax.
+    /// gate is `is_ingress_host`, not DNS syntax.
     #[test]
     fn parse_udp_request_accepts_odd_names() {
-        for ok in ["ev il", "a..b.test", "\u{43f}\u{440}.test", "*.test"] {
+        for ok in [
+            "ev il",
+            "a..b.test",
+            "\u{43f}\u{440}.test",
+            "*.test",
+            "a@evil.com",
+            "2130706433",
+        ] {
             let mut dg = vec![0, 0, 0, ATYP_DOMAIN, ok.len() as u8];
             dg.extend_from_slice(ok.as_bytes());
             dg.extend_from_slice(&[0x01, 0xBB, b'x']);

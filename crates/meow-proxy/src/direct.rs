@@ -159,6 +159,18 @@ impl DirectAdapter {
             return Ok(vec![SocketAddr::new(ip, metadata.dst_port)]);
         }
 
+        // 2b. A libc `inet_aton` spelling (`2130706433`, `0177.0.0.1`, `1.2.3`,
+        //     `0x7f000001`) is a name that fails to resolve in mihomo (its
+        //     resolver answers NXDOMAIN, Go's `isDomainName` refuses an
+        //     all-numeric label); getaddrinfo would fold it into an IP the
+        //     rules never saw as one, bypassing `IP-CIDR,...,REJECT` (#734).
+        if meow_common::is_inet_aton_spelling(metadata.host.trim_end_matches('.')) {
+            return Err(MeowError::Dns(format!(
+                "direct: no such host {}",
+                metadata.host
+            )));
+        }
+
         // 3. Resolve via meow-rs's internal resolver if available. Falls back
         //    to the OS resolver only when no resolver was injected (tests,
         //    standalone usage).
