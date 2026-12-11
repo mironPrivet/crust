@@ -27,7 +27,7 @@ pub fn install(hook: Option<Arc<dyn AnswerHook>>) {
 pub struct PendingHook {
     hook: Arc<dyn AnswerHook>,
     domain: String,
-    ip: IpAddr,
+    ips: smallvec::SmallVec<[IpAddr; 2]>,
     ttl: Duration,
 }
 
@@ -41,7 +41,9 @@ impl PendingHook {
         // not.
         let this = self;
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            this.hook.on_answer(&this.domain, this.ip, this.ttl);
+            for ip in &this.ips {
+                this.hook.on_answer(&this.domain, *ip, this.ttl);
+            }
         }))
         .is_err()
         {
@@ -54,7 +56,7 @@ impl std::fmt::Debug for PendingHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingHook")
             .field("domain", &self.domain)
-            .field("ip", &self.ip)
+            .field("ips", &self.ips)
             .field("ttl", &self.ttl)
             .finish_non_exhaustive()
     }
@@ -88,17 +90,34 @@ pub(crate) fn pending(
     ip: IpAddr,
     ttl: Duration,
 ) -> Option<PendingHook> {
+    pending_all(resolver, domain, &[ip], ttl)
+}
+
+/// [`pending`] for a multi-record answer: one `on_answer` per relayed
+/// address, so every address the client can connect to is in the firewall
+/// set. `None` when no hook is installed or every address is fake.
+pub(crate) fn pending_all(
+    resolver: &Resolver,
+    domain: &str,
+    ips: &[IpAddr],
+    ttl: Duration,
+) -> Option<PendingHook> {
     let hook = HOOK
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()?;
-    if resolver.is_fake_ip(ip) {
+    let ips: smallvec::SmallVec<[IpAddr; 2]> = ips
+        .iter()
+        .copied()
+        .filter(|ip| !resolver.is_fake_ip(*ip))
+        .collect();
+    if ips.is_empty() {
         return None;
     }
     Some(PendingHook {
         hook,
         domain: domain.into(),
-        ip,
+        ips,
         ttl,
     })
 }

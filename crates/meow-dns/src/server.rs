@@ -406,6 +406,14 @@ impl DnsServer {
                 let ttl_secs = ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32;
                 Self::build_response(id, data, flags, question_len, qtype, addr, ttl_secs)
             }
+            AddressLookupResult::Set(set) => {
+                if let Some(work) =
+                    crate::answer_hook::pending_all(resolver, &domain, &set.ips, set.ttl)
+                {
+                    crate::answer_hook::run_blocking(work, charge.clone()).await;
+                }
+                Self::build_set_response(id, data, flags, question_len, &set)
+            }
             AddressLookupResult::NoData => Self::build_noerror_empty(id, data, flags, question_len),
             AddressLookupResult::NxDomain => Self::build_nxdomain(id, data, flags, question_len),
             AddressLookupResult::Failed => Self::build_servfail(id, data, flags, question_len),
@@ -585,6 +593,18 @@ impl DnsServer {
                                     hook: crate::answer_hook::pending(resolver, &domain, addr, ttl),
                                 }
                             }
+                            AddressLookupResult::Set(set) => LocalResponse {
+                                response: Self::build_set_response(
+                                    id,
+                                    data,
+                                    flags,
+                                    question_len,
+                                    &set,
+                                ),
+                                hook: crate::answer_hook::pending_all(
+                                    resolver, &domain, &set.ips, set.ttl,
+                                ),
+                            },
                             AddressLookupResult::NoData => LocalResponse::plain(
                                 Self::build_noerror_empty(id, data, flags, question_len),
                             ),
@@ -1071,6 +1091,36 @@ impl DnsServer {
         response
     }
 
+    /// The upstream's address answer relayed intact: every record of the
+    /// RRset and the CNAME chain, in upstream order (see `answer_set`).
+    fn build_set_response(
+        id: u16,
+        query: &[u8],
+        flags: u16,
+        question_len: usize,
+        set: &crate::answer_set::AnswerSet,
+    ) -> Vec<u8> {
+        let arcount = u16::from_be_bytes([query[10], query[11]]);
+        let mut response = Vec::with_capacity(64 + set.ips.len() * 28);
+        let header_pos = response.len();
+
+        response.extend_from_slice(&id.to_be_bytes());
+        response.extend_from_slice(&Self::response_flags(flags));
+        response.extend_from_slice(&[0x00, 0x01]); // QDCOUNT = 1
+        response.extend_from_slice(&[0x00, 0x00]); // ANCOUNT (patched below)
+        response.extend_from_slice(&[0x00, 0x00]); // NSCOUNT = 0
+        response.extend_from_slice(&[0x00, 0x00]); // ARCOUNT = 0 (patched below)
+        Self::copy_question(&mut response, query, question_len);
+
+        let ancount = set.write_answers(&mut response);
+        response[header_pos + 6..header_pos + 8].copy_from_slice(&ancount.to_be_bytes());
+
+        if arcount > 0 {
+            Self::append_opt_record(&mut response, header_pos);
+        }
+        response
+    }
+
     fn build_nxdomain(id: u16, query: &[u8], flags: u16, question_len: usize) -> Vec<u8> {
         let arcount = u16::from_be_bytes([query[10], query[11]]);
         let mut response = Vec::with_capacity(512);
@@ -1358,6 +1408,7 @@ impl BoundDnsServer {
             };
             match local {
                 LocalAnswer::Answer(LocalResponse { response, hook }) => {
+                    let response = fit_udp_reply(&buf[..len], response);
                     match hook {
                         // `dns.nftset` ordering: the element must be in
                         // before this answer reaches the client. The add
@@ -1422,6 +1473,7 @@ impl BoundDnsServer {
                 .await;
                 match outcome {
                     Ok(Ok(response)) => {
+                        let response = fit_udp_reply(&data, response);
                         // Upgrade per reply; hold the strong ref only across
                         // the send so the serve loop stays the socket owner.
                         let Some(sock) = sock.upgrade() else {
@@ -1795,6 +1847,29 @@ fn fit_udp_response(query: &Message, response: &[u8]) -> Vec<u8> {
     if response.len() <= bound {
         return response.to_vec();
     }
+    truncate_to(response, bound)
+}
+
+/// mihomo `serverHandler.ServeDNS` for UDP (`msg.Truncate(RequestUDPSize)`):
+/// bound the reply to the payload the client advertised — 512 without an OPT
+/// — dropping whole records and setting TC. The common reply is under 512
+/// bytes and returns untouched without parsing the query.
+fn fit_udp_reply(query: &[u8], response: Vec<u8>) -> Vec<u8> {
+    const CLASSIC_UDP_LIMIT: usize = 512;
+    if response.len() <= CLASSIC_UDP_LIMIT {
+        return response;
+    }
+    let Ok(query) = Message::from_vec(query) else {
+        return response;
+    };
+    let bound = usize::from(query.max_payload());
+    if response.len() <= bound {
+        return response;
+    }
+    truncate_to(&response, bound)
+}
+
+fn truncate_to(response: &[u8], bound: usize) -> Vec<u8> {
     let Ok(mut msg) = Message::from_vec(response) else {
         return response.to_vec();
     };
@@ -5211,6 +5286,9 @@ mod tests {
 #[cfg(test)]
 #[path = "server_admission_tests.rs"]
 mod admission_tests;
+#[cfg(test)]
+#[path = "server_answer_set_tests.rs"]
+mod answer_set_tests;
 #[cfg(test)]
 #[path = "server_budget_tests.rs"]
 mod budget_tests;

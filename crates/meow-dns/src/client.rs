@@ -5,6 +5,7 @@
 //! `protect()` before the socket is used. This is the reason the project
 //! ships its own DNS client instead of relying on `hickory-resolver`.
 
+use crate::answer_set::{AnswerShape, RecData, ShapeRec, QNAME};
 use crate::cache::QueryFamilies;
 use crate::dynamic::DynamicUpstream;
 #[cfg(feature = "quic-dns")]
@@ -648,6 +649,9 @@ fn tls_reuse_budget(timeout: Duration, est_rtt: Duration) -> Option<Duration> {
 pub(crate) struct IpLookupResult {
     pub(crate) ips: Vec<IpAddr>,
     pub(crate) ttl: Duration,
+    /// CNAME chain / per-record TTL layout of the answer (single-family
+    /// lookups only), when it is not a plain RRset.
+    pub(crate) shape: Option<Arc<AnswerShape>>,
     /// Preserve the per-family result for the BOTH path. The aggregate IP list
     /// is sufficient for callers that only need addresses, but the resolver
     /// cache also needs to retain NXDOMAIN versus NODATA.
@@ -671,7 +675,13 @@ pub(crate) enum FamilyLookupResult {
 #[derive(Clone, Debug)]
 pub(crate) enum FamilyAnswer {
     /// NOERROR with at least one address record of this family.
-    Answer { ips: Vec<IpAddr>, ttl: Duration },
+    Answer {
+        ips: Vec<IpAddr>,
+        ttl: Duration,
+        /// The upstream's CNAME chain / per-record TTL layout, recorded only
+        /// when the answer is not a plain RRset (see `answer_set`).
+        shape: Option<Arc<AnswerShape>>,
+    },
     /// NOERROR with zero address records of this family (NODATA). Carries the
     /// upstream TTL so the cache can expire the negative on its own schedule.
     NoData(Duration),
@@ -1382,7 +1392,11 @@ impl DnsClient {
             }
             code => return Err(ClientError::Rcode(code)),
         }
-        let (ips, answer_ttl) = relevant_ip_answers(&message);
+        let Relevant {
+            ips,
+            ttl: answer_ttl,
+            shape,
+        } = relevant_ip_answers(&message);
         let ttl = if ips.is_empty() {
             // RFC 2308: NODATA uses the SOA negative TTL, not a CNAME or
             // address-answer TTL accidentally found in the response.
@@ -1393,6 +1407,7 @@ impl DnsClient {
         Ok(FamilyLookupResult::Response(IpLookupResult {
             ips,
             ttl,
+            shape,
             v4: None,
             v6: None,
         }))
@@ -1436,7 +1451,11 @@ impl DnsClient {
                 if r.ips.is_empty() {
                     FamilyAnswer::NoData(ttl)
                 } else {
-                    FamilyAnswer::Answer { ips: r.ips, ttl }
+                    FamilyAnswer::Answer {
+                        ips: r.ips,
+                        ttl,
+                        shape: r.shape,
+                    }
                 }
             }
             Ok(FamilyLookupResult::NxDomain(ttl)) => FamilyAnswer::NxDomain(ttl),
@@ -1476,7 +1495,7 @@ impl DnsClient {
                 Err(error) => return Err(error),
             };
             let (ips, ttl) = match &answer {
-                FamilyAnswer::Answer { ips, ttl } => (ips.clone(), *ttl),
+                FamilyAnswer::Answer { ips, ttl, .. } => (ips.clone(), *ttl),
                 FamilyAnswer::NoData(ttl) | FamilyAnswer::NxDomain(ttl) => (Vec::new(), *ttl),
                 FamilyAnswer::Failed => {
                     return Err(ClientError::Protocol("no response"));
@@ -1485,6 +1504,7 @@ impl DnsClient {
             return Ok(IpLookupResult {
                 ips,
                 ttl,
+                shape: None,
                 v4: Some(answer),
                 v6: None,
             });
@@ -2604,7 +2624,7 @@ fn negative_ttl(message: &Message) -> Duration {
 fn classify_family_message(message: &Message) -> FamilyAnswer {
     match message.metadata.response_code {
         ResponseCode::NoError => {
-            let (ips, ttl) = relevant_ip_answers(message);
+            let Relevant { ips, ttl, shape } = relevant_ip_answers(message);
             if ips.is_empty() {
                 // NODATA uses the SOA negative TTL even when the response
                 // contains a CNAME with its own TTL but no terminal address.
@@ -2613,6 +2633,7 @@ fn classify_family_message(message: &Message) -> FamilyAnswer {
                 FamilyAnswer::Answer {
                     ips,
                     ttl: Duration::from_secs(u64::from(ttl.unwrap_or(0))),
+                    shape,
                 }
             }
         }
@@ -2648,6 +2669,7 @@ fn merge_family_results(
         return Ok(IpLookupResult {
             ips: Vec::new(),
             ttl: *ttl,
+            shape: None,
             v4: v4.clone(),
             v6: Some(FamilyAnswer::NxDomain(*ttl)),
         });
@@ -2661,6 +2683,7 @@ fn merge_family_results(
             return Ok(IpLookupResult {
                 ips: Vec::new(),
                 ttl: *ttl,
+                shape: None,
                 v4: Some(FamilyAnswer::NxDomain(*ttl)),
                 v6: v6.clone(),
             });
@@ -2670,11 +2693,11 @@ fn merge_family_results(
     // Collect addresses with IPv4 first (prefer-IPv4 ordering).
     let mut addrs = Vec::new();
     let mut min_ttl: Option<Duration> = None;
-    if let Some(FamilyAnswer::Answer { ips, ttl }) = &v4 {
+    if let Some(FamilyAnswer::Answer { ips, ttl, .. }) = &v4 {
         addrs.extend_from_slice(ips);
         min_ttl = Some(*ttl);
     }
-    if let Some(FamilyAnswer::Answer { ips, ttl }) = &v6 {
+    if let Some(FamilyAnswer::Answer { ips, ttl, .. }) = &v6 {
         addrs.extend_from_slice(ips);
         min_ttl = Some(min_ttl.map_or(*ttl, |current| current.min(*ttl)));
     }
@@ -2687,6 +2710,7 @@ fn merge_family_results(
     Ok(IpLookupResult {
         ips: addrs,
         ttl: min_ttl.unwrap_or(Duration::ZERO),
+        shape: None,
         v4,
         v6,
     })
@@ -2698,12 +2722,24 @@ struct CnameLink {
     ambiguous: bool,
 }
 
-fn relevant_ip_answers(message: &Message) -> (Vec<IpAddr>, Option<u32>) {
+/// What the address pipeline keeps of one A/AAAA response.
+#[derive(Debug, Default, PartialEq)]
+struct Relevant {
+    /// Addresses of the queried family reachable from QNAME, upstream order.
+    ips: Vec<IpAddr>,
+    /// Minimum TTL over the relayed records (CNAME links included).
+    ttl: Option<u32>,
+    /// The chain / per-record TTL layout, only when the answer is not a plain
+    /// RRset (CNAME chain or mixed TTLs).
+    shape: Option<Arc<AnswerShape>>,
+}
+
+fn relevant_ip_answers(message: &Message) -> Relevant {
     let Some(question) = message.queries.first() else {
-        return (Vec::new(), None);
+        return Relevant::default();
     };
     if !matches!(question.query_type, RecordType::A | RecordType::AAAA) {
-        return (Vec::new(), None);
+        return Relevant::default();
     }
 
     // Index CNAME links once, then walk the single chain from QNAME. Besides
@@ -2740,26 +2776,29 @@ fn relevant_ip_answers(message: &Message) -> (Vec<IpAddr>, Option<u32>) {
         }
     }
 
+    let qname = canonical_name(&question.name);
     let mut reachable = HashSet::new();
-    let mut current = canonical_name(&question.name);
+    let mut current = qname.clone();
     let mut cname_ttl: Option<u32> = None;
     loop {
         if !reachable.insert(current.clone()) {
             // A CNAME loop has no usable terminal address.
-            return (Vec::new(), None);
+            return Relevant::default();
         }
         let Some(link) = cname_links.get(&current) else {
             break;
         };
         if link.ambiguous {
-            return (Vec::new(), None);
+            return Relevant::default();
         }
         cname_ttl = Some(cname_ttl.map_or(link.ttl, |ttl| ttl.min(link.ttl)));
         current = link.target.clone();
     }
+    let has_chain = reachable.len() > 1;
 
     let mut addrs = Vec::new();
     let mut min_ttl = cname_ttl;
+    let mut max_ttl = cname_ttl;
     for record in &message.answers {
         if record.dns_class != question.query_class
             || !reachable.contains(&canonical_name(&record.name))
@@ -2773,9 +2812,84 @@ fn relevant_ip_answers(message: &Message) -> (Vec<IpAddr>, Option<u32>) {
         if matches_query {
             addrs.extend(ip_from_record(record));
             min_ttl = Some(min_ttl.map_or(record.ttl, |ttl| ttl.min(record.ttl)));
+            max_ttl = Some(max_ttl.map_or(record.ttl, |ttl| ttl.max(record.ttl)));
         }
     }
-    (addrs, min_ttl)
+    // A plain RRset (every record owned by QNAME, one TTL) is rebuilt from the
+    // address list alone; only a chain or per-record TTLs need the layout.
+    let shape = if !addrs.is_empty() && (has_chain || min_ttl != max_ttl) {
+        build_shape(message, question, &qname, &reachable, min_ttl.unwrap_or(0))
+    } else {
+        None
+    };
+    Relevant {
+        ips: addrs,
+        ttl: min_ttl,
+        shape,
+    }
+}
+
+/// Uncompressed wire form of `name`, original case.
+fn name_wire(name: &Name) -> Box<[u8]> {
+    let mut out = Vec::with_capacity(name.len());
+    for label in name {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label);
+    }
+    out.push(0);
+    out.into()
+}
+
+/// Record the relayed records of `message` (the CNAME chain plus the queried
+/// family's addresses, in upstream order) the way mihomo hands them on: each
+/// under its own owner, each keeping its own TTL relative to the minimum.
+/// `None` when the layout cannot be expressed (name table overflow).
+fn build_shape(
+    message: &Message,
+    question: &Query,
+    qname: &Name,
+    reachable: &HashSet<Name>,
+    min_ttl: u32,
+) -> Option<Arc<AnswerShape>> {
+    let mut names: Vec<Box<[u8]>> = Vec::new();
+    let mut intern = |name: &Name| -> Option<u16> {
+        let wire = name_wire(name);
+        if let Some(i) = names.iter().position(|n| n.eq_ignore_ascii_case(&wire)) {
+            return Some(i as u16);
+        }
+        if names.len() >= usize::from(QNAME) - 1 {
+            return None;
+        }
+        names.push(wire);
+        Some((names.len() - 1) as u16)
+    };
+    let mut recs = Vec::new();
+    for record in &message.answers {
+        if record.dns_class != question.query_class {
+            continue;
+        }
+        let owner = canonical_name(&record.name);
+        if !reachable.contains(&owner) {
+            continue;
+        }
+        let data = match (&record.data, question.query_type) {
+            (RData::CNAME(target), _) => RecData::Cname(intern(&target.0)?),
+            (RData::A(a), RecordType::A) => RecData::Addr(IpAddr::V4(a.0)),
+            (RData::AAAA(a), RecordType::AAAA) => RecData::Addr(IpAddr::V6(a.0)),
+            _ => continue,
+        };
+        let owner = if owner == *qname {
+            QNAME
+        } else {
+            intern(&record.name)?
+        };
+        recs.push(ShapeRec {
+            owner,
+            data,
+            extra: record.ttl.saturating_sub(min_ttl),
+        });
+    }
+    Some(Arc::new(AnswerShape::new(names, recs)))
 }
 
 /// Convert the prefer-IPv4 A-then-AAAA result into a [`FamilySet`]. The
@@ -4003,9 +4117,10 @@ mod tests {
         message.add_answer(a_record("unrelated.example", 1, [6, 6, 6, 6]));
         message.add_answer(cname_record("victim.example", 60, "alias.example"));
 
-        let (addrs, ttl) = relevant_ip_answers(&message);
-        assert_eq!(addrs, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))]);
-        assert_eq!(ttl, Some(60));
+        let rel = relevant_ip_answers(&message);
+        assert_eq!(rel.ips, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))]);
+        assert_eq!(rel.ttl, Some(60));
+        assert!(rel.shape.is_some(), "a CNAME chain must be recorded");
     }
 
     #[test]
@@ -4017,7 +4132,7 @@ mod tests {
         ));
         message.add_answer(a_record("unrelated.example", 30, [6, 6, 6, 6]));
 
-        assert_eq!(relevant_ip_answers(&message), (Vec::new(), None));
+        assert_eq!(relevant_ip_answers(&message), Relevant::default());
     }
 
     #[test]
@@ -4031,7 +4146,7 @@ mod tests {
         message.add_answer(cname_record("alias.example", 30, "victim.example"));
         message.add_answer(a_record("alias.example", 300, [192, 0, 2, 10]));
 
-        assert_eq!(relevant_ip_answers(&message), (Vec::new(), None));
+        assert_eq!(relevant_ip_answers(&message), Relevant::default());
     }
 
     #[test]
@@ -4046,7 +4161,7 @@ mod tests {
         message.add_answer(a_record("first.example", 300, [192, 0, 2, 10]));
         message.add_answer(a_record("second.example", 300, [192, 0, 2, 11]));
 
-        assert_eq!(relevant_ip_answers(&message), (Vec::new(), None));
+        assert_eq!(relevant_ip_answers(&message), Relevant::default());
     }
 
     /// A factory that overrides only `bind_udp` with a single-family IPv4
@@ -4936,7 +5051,7 @@ mod tests {
         let ans = classify_family_message(&msg);
         assert!(matches!(
             ans,
-            FamilyAnswer::Answer { ips, ttl } if ips == vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))] && ttl == Duration::from_secs(60)
+            FamilyAnswer::Answer { ips, ttl, .. } if ips == vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))] && ttl == Duration::from_secs(60)
         ));
 
         // NoError with zero address records → NoData(SOA TTL).

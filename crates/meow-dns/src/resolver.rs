@@ -1,3 +1,4 @@
+use crate::answer_set::AnswerSet;
 use crate::cache::{DnsCache, DnsCacheSnapshotEntry, FamilyCacheHit, FamilyNeg, QueryFamilies};
 use crate::client::{prefer_errno, ClientError, DnsClient, FamilyAnswer, FamilySet};
 use crate::fakeip::{Pool, Skipper};
@@ -458,6 +459,23 @@ pub const DEFAULT_FAKE_IP_TTL: Duration = Duration::from_secs(1);
 /// answers behave exactly as before.
 pub const HOSTS_ANSWER_TTL: Duration = Duration::from_secs(60);
 
+/// The cache-hit form of a positive family answer: a lone plain address stays
+/// the allocation-free `Answer`; anything else is relayed as a set.
+fn cached_answer(
+    ips: &crate::cache::IpList,
+    ttl: Duration,
+    shape: Option<&Arc<crate::answer_set::AnswerShape>>,
+) -> AddressLookupResult {
+    match (ips.as_slice(), shape) {
+        ([ip], None) => AddressLookupResult::Answer(*ip, ttl),
+        _ => AddressLookupResult::Set(AnswerSet {
+            ips: ips.clone(),
+            ttl,
+            shape: shape.cloned(),
+        }),
+    }
+}
+
 fn clamp_ttl(raw: Duration) -> Duration {
     const MIN_TTL: Duration = Duration::from_secs(10);
     const MAX_TTL: Duration = Duration::from_secs(3600);
@@ -484,7 +502,12 @@ async fn system_nameservers() -> Vec<SocketAddr> {
 
 #[derive(Clone, Debug)]
 pub(crate) enum AddressLookupResult {
+    /// One plain address record — the allocation-free common case, and the
+    /// only shape hosts and fake-IP answers take.
     Answer(IpAddr, Duration),
+    /// The upstream's multi-record or CNAME-bearing answer, relayed intact
+    /// (mihomo `withResolver` returns the upstream message unchanged).
+    Set(AnswerSet),
     NoData,
     NxDomain,
     Failed,
@@ -1631,6 +1654,7 @@ impl Resolver {
     pub async fn lookup_ipv4_with_ttl(&self, host: &str) -> Option<(IpAddr, Duration)> {
         match self.lookup_ipv4_result(host).await {
             AddressLookupResult::Answer(ip, ttl) => Some((ip, ttl)),
+            AddressLookupResult::Set(set) => set.ips.first().map(|ip| (*ip, set.ttl)),
             AddressLookupResult::NoData
             | AddressLookupResult::NxDomain
             | AddressLookupResult::Failed => None,
@@ -1684,7 +1708,8 @@ impl Resolver {
             LocalLookup::Decided(r) => return r,
             LocalLookup::Upstream(name) => name,
         };
-        self.lookup_real_with_ttl(target, RecordType::A).await
+        let result = self.lookup_real_with_ttl(target, RecordType::A).await;
+        Self::for_hosts_alias(result, host, target)
     }
 
     pub async fn lookup_ipv6(&self, host: &str) -> Option<IpAddr> {
@@ -1695,6 +1720,7 @@ impl Resolver {
     pub async fn lookup_ipv6_with_ttl(&self, host: &str) -> Option<(IpAddr, Duration)> {
         match self.lookup_ipv6_result(host).await {
             AddressLookupResult::Answer(ip, ttl) => Some((ip, ttl)),
+            AddressLookupResult::Set(set) => set.ips.first().map(|ip| (*ip, set.ttl)),
             AddressLookupResult::NoData
             | AddressLookupResult::NxDomain
             | AddressLookupResult::Failed => None,
@@ -1754,7 +1780,26 @@ impl Resolver {
             LocalLookup::Decided(r) => return r,
             LocalLookup::Upstream(name) => name,
         };
-        self.lookup_real_with_ttl(target, RecordType::AAAA).await
+        let result = self.lookup_real_with_ttl(target, RecordType::AAAA).await;
+        Self::for_hosts_alias(result, host, target)
+    }
+
+    /// A hosts alias is resolved under its target's name, so the relayed
+    /// records' owners/CNAME links would name the target rather than the
+    /// question: the alias path keeps the addresses (under the question name)
+    /// and drops the chain layout.
+    fn for_hosts_alias(
+        result: AddressLookupResult,
+        host: &str,
+        target: &str,
+    ) -> AddressLookupResult {
+        match result {
+            AddressLookupResult::Set(mut set) if host != target => {
+                set.shape = None;
+                AddressLookupResult::Set(set)
+            }
+            other => other,
+        }
     }
 
     /// Fresh cache hit for one family — `None` when the cache cannot answer
@@ -1767,7 +1812,9 @@ impl Resolver {
             &cached.v6
         };
         match hit {
-            FamilyCacheHit::Answer(ips, ttl) => Some(AddressLookupResult::Answer(ips[0], *ttl)),
+            FamilyCacheHit::Answer(ips, ttl, shape) => {
+                Some(cached_answer(ips, *ttl, shape.as_ref()))
+            }
             FamilyCacheHit::NoData => Some(AddressLookupResult::NoData),
             FamilyCacheHit::NxDomain => Some(AddressLookupResult::NxDomain),
             FamilyCacheHit::Miss => None,
@@ -1797,8 +1844,8 @@ impl Resolver {
                 &cached.v6
             };
             match hit {
-                FamilyCacheHit::Answer(ips, ttl) => {
-                    return AddressLookupResult::Answer(ips[0], *ttl);
+                FamilyCacheHit::Answer(ips, ttl, shape) => {
+                    return cached_answer(ips, *ttl, shape.as_ref());
                 }
                 FamilyCacheHit::NoData => return AddressLookupResult::NoData,
                 FamilyCacheHit::NxDomain => return AddressLookupResult::NxDomain,
@@ -1824,7 +1871,9 @@ impl Resolver {
                     &cached.v6
                 };
                 return match hit {
-                    FamilyCacheHit::Answer(ips, ttl) => AddressLookupResult::Answer(ips[0], *ttl),
+                    FamilyCacheHit::Answer(ips, ttl, shape) => {
+                        cached_answer(ips, *ttl, shape.as_ref())
+                    }
                     FamilyCacheHit::NoData => AddressLookupResult::NoData,
                     FamilyCacheHit::NxDomain => AddressLookupResult::NxDomain,
                     FamilyCacheHit::Miss => AddressLookupResult::Failed,
@@ -1838,13 +1887,22 @@ impl Resolver {
             &set.v6
         };
         match answer {
-            Some(FamilyAnswer::Answer { ips, ttl }) => ips
-                .iter()
-                .copied()
-                .find(|ip| family.contains_ip(*ip))
-                .map_or(AddressLookupResult::NoData, |ip| {
-                    AddressLookupResult::Answer(ip, *ttl)
-                }),
+            Some(FamilyAnswer::Answer { ips, ttl, shape }) => {
+                let mut matching = ips.iter().copied().filter(|ip| family.contains_ip(*ip));
+                match (matching.next(), matching.next()) {
+                    (None, _) => AddressLookupResult::NoData,
+                    (Some(ip), None) if shape.is_none() => AddressLookupResult::Answer(ip, *ttl),
+                    _ => AddressLookupResult::Set(AnswerSet {
+                        ips: ips
+                            .iter()
+                            .copied()
+                            .filter(|ip| family.contains_ip(*ip))
+                            .collect(),
+                        ttl: *ttl,
+                        shape: shape.clone(),
+                    }),
+                }
+            }
             Some(FamilyAnswer::NoData(_)) => AddressLookupResult::NoData,
             Some(FamilyAnswer::NxDomain(_)) => AddressLookupResult::NxDomain,
             Some(FamilyAnswer::Failed) | None => AddressLookupResult::Failed,
@@ -2154,14 +2212,15 @@ impl Resolver {
         ] {
             let Some(answer) = answer else { continue };
             match answer {
-                FamilyAnswer::Answer { ips, ttl } => {
-                    self.cache.merge_family(
+                FamilyAnswer::Answer { ips, ttl, shape } => {
+                    self.cache.merge_family_shaped(
                         host,
                         family,
                         ips,
                         *ttl,
                         Some(&set.source),
                         FamilyNeg::None,
+                        shape.clone(),
                     );
                 }
                 FamilyAnswer::NoData(ttl) => {

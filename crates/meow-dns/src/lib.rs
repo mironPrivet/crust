@@ -4,6 +4,7 @@
 //! allocation, and a DNS server used by transparent proxy and TUN.
 
 pub mod answer_hook;
+pub(crate) mod answer_set;
 pub mod cache;
 pub mod client;
 pub mod dynamic;
