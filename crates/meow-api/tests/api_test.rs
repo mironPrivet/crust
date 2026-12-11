@@ -1881,6 +1881,56 @@ async fn selector_update_error_text_matches_mihomo() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
+/// API-12: an unknown route is Go's `http.NotFound` (text/plain, nosniff),
+/// and chi's mounted roots answer with a trailing slash too.
+#[tokio::test]
+async fn unknown_routes_and_trailing_slashes_follow_chi() {
+    let state = test_state(test_raw_config());
+    for path in [
+        "/nope",
+        "/version/",
+        "/Version",
+        "/cache",
+        "/dns/",
+        "/proxy",
+        "/api/version",
+    ] {
+        let (status, ct, text) = send_raw(&state, "GET", path, None, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(ct.as_deref(), Some("text/plain; charset=utf-8"), "{path}");
+        assert_eq!(text, "404 page not found\n", "{path}");
+    }
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::get("/nope")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+
+    for path in [
+        "/proxies/",
+        "/proxies/DIRECT/",
+        "/group/",
+        "/rules/",
+        "/configs/",
+        "/connections/",
+        "/providers/proxies/",
+        "/providers/rules/",
+        "/proxies/?x=1",
+    ] {
+        let (status, _, text) = send_raw(&state, "GET", path, None, "").await;
+        assert_eq!(status, StatusCode::OK, "{path}: {text}");
+    }
+    // Sub-paths of a mount are not roots: still 404.
+    for path in ["/proxies/DIRECT/delay/", "/rules/disable/", "/proxies//"] {
+        let (status, _, _) = send_raw(&state, "GET", path, None, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
 /// API-01: a `type: direct` node keeps its configured name, so dashboards
 /// can list and select it (`PUT /proxies/{group} {"name":"my-direct"}`).
 #[tokio::test]

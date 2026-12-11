@@ -747,13 +747,81 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     } else {
         router
     };
-    let app = router.with_state(state);
+    let app = router.fallback(go_not_found).with_state(state);
     // `allow_header_compat` has to see the response after the method
     // router attaches `allow`, so the routes are served behind a catch-all
     // fallback service — a `Route` endpoint carries no allow list of its
     // own, so nothing re-adds the header the shim removed (issue #974).
-    Router::new()
-        .fallback_service(middleware::map_response::<_, ()>(allow_header_compat).layer(app))
+    let app = middleware::map_response::<_, ()>(allow_header_compat).layer(app);
+    // chi mounts a sub-router on `prefix` and `prefix/`; the rewrite has to
+    // run before routing, so it wraps the whole router.
+    Router::new().fallback_service(middleware::map_request(go_trailing_slash).layer(app))
+}
+
+/// mihomo's (chi's) answer to a path no route matches: Go's
+/// `http.NotFound`.
+async fn go_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        "404 page not found\n",
+    )
+        .into_response()
+}
+
+/// Whether chi serves `path` (which ends in `/`) as the root of a mounted
+/// sub-router: `/proxies/`, `/proxies/{name}/`, `/providers/proxies/{p}/{n}/`
+/// and kin. Everything else with a trailing slash is a 404 in mihomo.
+fn go_trailing_slash_route(path: &str) -> bool {
+    let Some(trimmed) = path.strip_suffix('/') else {
+        return false;
+    };
+    let one_segment = |rest: &str| !rest.is_empty() && !rest.contains('/');
+    match trimmed {
+        "/configs" | "/proxies" | "/group" | "/rules" | "/connections" | "/providers/proxies"
+        | "/providers/rules" => true,
+        _ => {
+            if let Some(rest) = trimmed
+                .strip_prefix("/proxies/")
+                .or_else(|| trimmed.strip_prefix("/group/"))
+                .or_else(|| trimmed.strip_prefix("/providers/rules/"))
+            {
+                one_segment(rest)
+            } else if let Some(rest) = trimmed.strip_prefix("/providers/proxies/") {
+                let mut parts = rest.split('/');
+                matches!(
+                    (parts.next(), parts.next(), parts.next()),
+                    (Some(p), None, None) | (Some(p), Some(_), None) if !p.is_empty()
+                ) && !rest.ends_with('/')
+                    && rest.split('/').all(|seg| !seg.is_empty())
+            } else {
+                false
+            }
+        }
+    }
+}
+
+async fn go_trailing_slash(mut req: Request) -> Request {
+    let path = req.uri().path();
+    if !go_trailing_slash_route(path) {
+        return req;
+    }
+    let mut rewritten = path[..path.len() - 1].to_string();
+    if let Some(query) = req.uri().query() {
+        rewritten.push('?');
+        rewritten.push_str(query);
+    }
+    let mut parts = req.uri().clone().into_parts();
+    if let Ok(path_and_query) = rewritten.parse() {
+        parts.path_and_query = Some(path_and_query);
+        if let Ok(uri) = axum::http::Uri::from_parts(parts) {
+            *req.uri_mut() = uri;
+        }
+    }
+    req
 }
 
 // ── Basic endpoints ──────────────────────────────────────────────────
