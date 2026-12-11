@@ -3303,18 +3303,14 @@ fn parse_wg_reserved(
 /// the user may get different distribution behaviour than intended.
 /// Upstream also rejects (`errStrategy` in adapter/outboundgroup/loadbalance.go).
 pub(crate) fn parse_lb_strategy(strategy: Option<&str>) -> std::result::Result<LbStrategy, String> {
-    match strategy.unwrap_or("round-robin") {
+    // Go: `case "", "consistent-hashing"` — an absent `strategy:` is CH.
+    match strategy.unwrap_or("consistent-hashing") {
         "round-robin" => Ok(LbStrategy::RoundRobin),
-        // Upstream maps "" to consistent-hashing (`case "",
-        // "consistent-hashing"` in NewLoadBalance — the same arm an
-        // absent strategy falls into upstream). Our absent default stays
-        // round-robin via the unwrap_or — deliberate divergence, spec
-        // row 10.
         "" | "consistent-hashing" => Ok(LbStrategy::ConsistentHashing),
         "sticky-sessions" => Ok(LbStrategy::StickySessions),
         other => Err(format!(
             "load-balance: unknown strategy '{other}'; valid values: \
-             'round-robin' (default), 'consistent-hashing', 'sticky-sessions'. \
+             'consistent-hashing' (default), 'round-robin', 'sticky-sessions'. \
              (upstream also rejects via errStrategy — Class A ADR-0002)"
         )),
     }
@@ -7750,9 +7746,9 @@ tls: true
 
     #[test]
     fn parse_load_balance_default_strategy() {
-        // No `strategy:` field → round-robin selected.
+        // No `strategy:` field → consistent-hashing, as in Go.
         let s = parse_lb_strategy(None).unwrap();
-        assert!(matches!(s, LbStrategy::RoundRobin));
+        assert!(matches!(s, LbStrategy::ConsistentHashing));
     }
 
     #[test]
@@ -7770,7 +7766,7 @@ tls: true
     #[test]
     fn parse_load_balance_empty_strategy_is_consistent_hashing() {
         // Upstream `case "", "consistent-hashing"` — an explicit empty
-        // `strategy:` is CH, while absent/null defaults to round-robin.
+        // `strategy:` is CH, and so is an absent/null one.
         let s = parse_lb_strategy(Some("")).unwrap();
         assert!(matches!(s, LbStrategy::ConsistentHashing));
     }
@@ -8182,6 +8178,7 @@ tls: true
             name: "lb".to_string(),
             group_type: "load-balance".to_string(),
             use_providers: Some(vec!["airport".to_string()]),
+            strategy: Some("round-robin".to_string()),
             ..Default::default()
         };
         let group = parse_proxy_group(&config, &HashMap::new(), &[], &providers)

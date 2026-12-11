@@ -2819,7 +2819,7 @@ mod tests {
             ) else {
                 panic!("a malformed expected-status must fail the build")
             };
-            assert!(err.contains("expected"), "unexpected: {err}");
+            assert!(err.contains("invalid range"), "unexpected: {err}");
         }
         // …and a good spec is echoed verbatim for the probe path.
         let cfg = build_health_check_config(
