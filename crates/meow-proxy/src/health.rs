@@ -62,9 +62,9 @@ pub fn unified_delay() -> bool {
 /// success (status within `expected`), otherwise a classified error.
 ///
 /// `expected` is a comma-separated list of status-code ranges
-/// (e.g. `"200"`, `"200-299"`, `"200,204-206"`). When `None`, any 2xx
-/// status counts as success — matching upstream Go mihomo's default in
-/// `component/proxydialer/http.go::httpHealthCheck`.
+/// (e.g. `"200"`, `"200-299"`, `"200/302/400-503"`). When `None`, empty or
+/// `*`, any HTTP response counts as success — mihomo's `URLTest` with nil
+/// expected-status ranges.
 ///
 /// `https://` targets are tunneled through a client-side TLS handshake
 /// (`meow_transport::tls::TlsLayer`, BoringSSL by default) before the GET. HTTP targets go over the raw
@@ -1231,60 +1231,52 @@ impl ParsedUrl {
 /// in `meow-proxy` because the spec it validates is this crate's
 /// probe-domain syntax.
 ///
-/// Note the shared `parse_expected` default under it: an empty spec is
-/// `[200..=299]` — a deliberate divergence from upstream, where empty
-/// parses to `nil` ranges matching *any* status. It feeds the
-/// group/delay probe paths too, so changing it for providers alone
-/// would flip them all.
 pub fn validate_expected_status(spec: &str) -> Result<(), String> {
     parse_expected(Some(spec)).map(drop)
 }
 
-/// Codes and `lo-hi` ranges separated by `,` or `/` (mihomo's spelling,
-/// `200/302`), or `*` for any status.
+/// mihomo's `utils.NewUnsignedRanges[uint16]`: terms separated by `,` or
+/// `/` (at most 28), each a code or an `lo-hi` range (an inverted range is
+/// swapped, `[ ]` around a number are trimmed, values wrap to `u16` like
+/// Go's `T(val)` cast). Empty, `*` or no terms at all means "any status",
+/// which is also what an unset `expected-status` means.
 fn parse_expected(spec: Option<&str>) -> Result<Vec<(u16, u16)>, String> {
+    const ANY: (u16, u16) = (0, u16::MAX);
     let s = spec.unwrap_or("").trim();
-    if s.is_empty() {
-        return Ok(vec![(200, 299)]);
+    if s.is_empty() || s == "*" {
+        return Ok(vec![ANY]);
     }
-    if s == "*" {
-        return Ok(vec![(0, u16::MAX)]);
+    let list: Vec<&str> = s.split([',', '/']).collect();
+    if list.len() > 28 {
+        return Err("intRanges error, too many ranges to use, maximum support 28 ranges".into());
+    }
+    fn num(part: &str) -> Option<u16> {
+        let part = part.trim_matches(['[', ' ', ']']);
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u64>().ok().map(|v| v as u16)
     }
     let mut out = Vec::new();
-    for piece in s.split([',', '/']) {
+    for piece in list {
         let piece = piece.trim();
         if piece.is_empty() {
             continue;
         }
-        if piece == "*" {
-            return Err(
-                "expected: `*` (any status) must stand alone — it cannot be combined \
-                 in a list"
-                    .into(),
-            );
+        let bad = || format!("invalid range: {piece}");
+        let mut parts = piece.split('-');
+        let lo = num(parts.next().unwrap_or("")).ok_or_else(bad)?;
+        let hi = match parts.next() {
+            None => lo,
+            Some(h) => num(h).ok_or_else(bad)?,
+        };
+        if parts.next().is_some() {
+            return Err(bad());
         }
-        if let Some((lo, hi)) = piece.split_once('-') {
-            let lo: u16 = lo
-                .trim()
-                .parse()
-                .map_err(|_| format!("expected: bad range {piece:?}"))?;
-            let hi: u16 = hi
-                .trim()
-                .parse()
-                .map_err(|_| format!("expected: bad range {piece:?}"))?;
-            if lo > hi {
-                return Err(format!("expected: inverted range {piece:?}"));
-            }
-            out.push((lo, hi));
-        } else {
-            let code: u16 = piece
-                .parse()
-                .map_err(|_| format!("expected: bad code {piece:?}"))?;
-            out.push((code, code));
-        }
+        out.push((lo.min(hi), lo.max(hi)));
     }
     if out.is_empty() {
-        return Err("expected: empty".into());
+        out.push(ANY);
     }
     Ok(out)
 }
@@ -1301,7 +1293,7 @@ mod tests {
     #[tokio::test]
     async fn unified_delay_checks_the_kept_response_status() {
         let parsed = ParsedUrl::parse("http://probe.test/generate_204").unwrap();
-        let ranges = parse_expected(None).unwrap();
+        let ranges = parse_expected(Some("200-299")).unwrap();
         for (first, second, alive) in [("503", "204", true), ("204", "302", false)] {
             let (client, mut server) = tokio::io::duplex(4096);
             let srv = tokio::spawn(async move {
@@ -1542,7 +1534,7 @@ mod tests {
             Option<&'static [(u16, u16)]>,
         );
         let cases: &[Case] = &[
-            ("default: None is 2xx", None, Some(&[(200, 299)])),
+            ("default: None is any status", None, Some(&[(0, u16::MAX)])),
             (
                 "mihomo slash list",
                 Some("200/204"),
@@ -1550,16 +1542,38 @@ mod tests {
             ),
             ("mihomo any", Some("*"), Some(&[(0, u16::MAX)])),
             (
-                "default: empty string is 2xx",
+                "default: empty string is any status",
                 Some(""),
-                Some(&[(200, 299)]),
+                Some(&[(0, u16::MAX)]),
             ),
+            (
+                "go example 200/204/401-429/501-503",
+                Some("200/204/401-429/501-503"),
+                Some(&[(200, 200), (204, 204), (401, 429), (501, 503)]),
+            ),
+            (
+                "go swaps an inverted range",
+                Some("300-200"),
+                Some(&[(200, 300)]),
+            ),
+            (
+                "go trims brackets",
+                Some("[200]-[204]"),
+                Some(&[(200, 204)]),
+            ),
+            (
+                "go skips empty terms",
+                Some("200,,302"),
+                Some(&[(200, 200), (302, 302)]),
+            ),
+            ("only separators is any", Some(",/"), Some(&[(0, u16::MAX)])),
+            ("three-part range is rejected", Some("1-2-3"), None),
+            ("negative is rejected", Some("-200"), None),
             (
                 "mixed list of codes and ranges",
                 Some("200,204-206,301"),
                 Some(&[(200, 200), (204, 206), (301, 301)]),
             ),
-            ("inverted range is rejected", Some("300-200"), None),
             ("garbage is rejected", Some("abc"), None),
             ("star in a list is rejected", Some("*,200"), None),
             ("star in a slash list is rejected", Some("200/*"), None),
@@ -1599,10 +1613,40 @@ mod tests {
 
     /// `*` mixed into a list must not surface as an opaque `bad code "*"` —
     /// the error names the standalone-only rule.
+    /// No `expected-status`: any HTTP response is alive, as in Go.
+    #[tokio::test]
+    async fn unset_expected_status_accepts_any_http_response() {
+        let parsed = ParsedUrl::parse("http://probe.test/x").unwrap();
+        let ranges = parse_expected(None).unwrap();
+        for (code, spec, alive) in [
+            ("500", None, true),
+            ("302", Some("200/302/400-503"), true),
+            ("500", Some("200/302/400-503"), true),
+            ("504", Some("200/302/400-503"), false),
+            ("500", Some("*"), true),
+        ] {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let srv = tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = server.read(&mut buf).await.unwrap();
+                let resp = format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\n\r\n");
+                server.write_all(resp.as_bytes()).await.unwrap();
+            });
+            let r = if spec.is_some() {
+                parse_expected(spec).unwrap()
+            } else {
+                ranges.clone()
+            };
+            let got = send_get_and_check(client, &parsed, &r).await;
+            srv.await.unwrap();
+            assert_eq!(got.is_ok(), alive, "{code} vs {spec:?}");
+        }
+    }
+
     #[test]
-    fn expected_status_star_in_list_explains_standalone() {
+    fn expected_status_star_in_list_is_invalid_like_go() {
         let err = validate_expected_status("*,200").unwrap_err();
-        assert!(err.contains("stand alone"), "unexpected: {err}");
+        assert!(err.contains("invalid range"), "unexpected: {err}");
     }
 
     mod chain_probe {
