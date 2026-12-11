@@ -47,7 +47,7 @@ struct Configs {
 struct ConnectionTotals {
     upload_total: u64,
     download_total: u64,
-    connections: Vec<IgnoredAny>,
+    connections: Option<Vec<IgnoredAny>>,
 }
 
 #[derive(Deserialize)]
@@ -78,7 +78,7 @@ pub async fn status(ctx: &Ctx) -> anyhow::Result<()> {
             "controller": ctx.client.authority(),
             "version": version,
             "configs": configs,
-            "connections": totals.connections.len(),
+            "connections": totals.connections.as_ref().map_or(0, Vec::len),
             "uploadTotal": totals.upload_total,
             "downloadTotal": totals.download_total,
         }));
@@ -114,7 +114,7 @@ pub async fn status(ctx: &Ctx) -> anyhow::Result<()> {
     writeln!(
         text,
         "connections  {} open, {} up, {} down since start",
-        totals.connections.len(),
+        totals.connections.as_ref().map_or(0, Vec::len),
         format::bytes(totals.upload_total),
         format::bytes(totals.download_total)
     )?;

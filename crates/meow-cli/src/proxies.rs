@@ -28,7 +28,6 @@ pub struct ProxyInfo {
     pub now: Option<String>,
     /// url-test / fallback: the pinned member, `""` when automatic.
     pub fixed: Option<String>,
-    pub delay: Option<u16>,
     #[serde(rename = "provider-name")]
     pub provider_name: String,
 }
@@ -37,6 +36,12 @@ pub struct ProxyInfo {
 pub struct Delay {
     pub time: String,
     pub delay: u16,
+}
+
+/// `/group`: a list, unlike `/proxies`' name-keyed object.
+#[derive(Deserialize)]
+struct GroupList {
+    proxies: Vec<ProxyInfo>,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +64,10 @@ struct ProviderMap {
 struct ProviderMembers {
     #[serde(default)]
     proxies: Vec<Value>,
+    /// `Compatible` marks mihomo's synthetic `default` / per-group
+    /// providers, which only repeat route-table entries.
+    #[serde(default, rename = "vehicleType")]
+    vehicle_type: String,
 }
 
 #[derive(Deserialize)]
@@ -69,10 +78,12 @@ struct GroupName {
 impl ProxyInfo {
     /// `45 ms`, `down`, or `-` before any successful test.
     pub fn delay_text(&self) -> String {
-        match (self.alive, self.delay) {
+        // mihomo has no `delay` key: the last history entry is the latest
+        // test, `0` for a failed one.
+        match (self.alive, self.history.last().map(|h| h.delay)) {
             (false, _) => "down".into(),
-            (true, Some(delay)) => format!("{delay} ms"),
-            (true, None) => "-".into(),
+            (true, Some(delay)) if delay > 0 => format!("{delay} ms"),
+            (true, _) => "-".into(),
         }
     }
 
@@ -105,8 +116,8 @@ pub async fn group_list(ctx: &Ctx) -> anyhow::Result<()> {
     if ctx.json {
         return print_json(&answer);
     }
-    let groups: ProxyMap = serde_json::from_value(answer)?;
-    let mut groups: Vec<ProxyInfo> = groups.proxies.into_values().collect();
+    let groups: GroupList = serde_json::from_value(answer)?;
+    let mut groups: Vec<ProxyInfo> = groups.proxies;
     // Config order, as dashboards show it; GLOBAL and any group the config
     // list lacks go last, by name.
     let order: HashMap<String, usize> = match ctx.client.get("/api/proxy-groups").await {
@@ -456,7 +467,11 @@ async fn all_proxies(ctx: &Ctx) -> anyhow::Result<HashMap<String, ProxyInfo>> {
 async fn provider_members(ctx: &Ctx) -> anyhow::Result<Vec<Value>> {
     let providers: ProviderMap =
         serde_json::from_value(ctx.client.get("/providers/proxies").await?)?;
-    let mut providers: Vec<(String, ProviderMembers)> = providers.providers.into_iter().collect();
+    let mut providers: Vec<(String, ProviderMembers)> = providers
+        .providers
+        .into_iter()
+        .filter(|(_, provider)| provider.vehicle_type != "Compatible")
+        .collect();
     providers.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(providers
         .into_iter()

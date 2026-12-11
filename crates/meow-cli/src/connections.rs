@@ -17,7 +17,8 @@ const FULL_ID: usize = 36;
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Connections {
-    connections: Vec<Value>,
+    /// `null` when nothing is tracked, as mihomo answers.
+    connections: Option<Vec<Value>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -245,8 +246,9 @@ async fn open_id(ctx: &Ctx, id: &str) -> anyhow::Result<String> {
 /// Open connections, oldest first, each with what meow wrote for it.
 async fn open_connections(ctx: &Ctx) -> anyhow::Result<Vec<(Value, Connection)>> {
     let answer: Connections = serde_json::from_value(ctx.client.get("/connections").await?)?;
-    let mut entries = Vec::with_capacity(answer.connections.len());
-    for raw in answer.connections {
+    let connections = answer.connections.unwrap_or_default();
+    let mut entries = Vec::with_capacity(connections.len());
+    for raw in connections {
         let conn: Connection = serde_json::from_value(raw.clone())?;
         entries.push((raw, conn));
     }
