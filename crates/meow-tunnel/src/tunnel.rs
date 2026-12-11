@@ -431,6 +431,15 @@ impl TunnelInner {
     ///   `replaceDomain` clears the IP too; a snooped name and real
     ///   addresses keep their literal.
     pub fn pre_handle_metadata(&self, metadata: &mut Metadata) -> PreHandleVerdict {
+        // mihomo's SOCKS/HTTP inbounds `strings.TrimRight(host, ".")`
+        // (`adapter/inbound/util.go`): `hosts-a.test.` is looked up in
+        // `hosts:` and routed/dialed as `hosts-a.test` (RT-03b).
+        if metadata.host.len() > 1 && metadata.host.ends_with('.') {
+            let trimmed = metadata.host.trim_end_matches('.');
+            if !trimmed.is_empty() {
+                metadata.host = SmolStr::new(trimmed);
+            }
+        }
         // `fixMetadata` parity: an IP literal in `host` IS the
         // destination, not a name — fold it into `dst_ip` so a
         // domain-typed literal cannot slip past the range check below.
@@ -4395,6 +4404,34 @@ mod tests {
     /// matching or a dial — whether the inbound put it in `host`, a fake IP
     /// maps back to it (DNS query names are raw label bytes), or a sniffer
     /// produced it.
+    /// RT-03b: a trailing-dot name is routed and dialed without the dot, and
+    /// the `hosts:` lookup finds it.
+    #[test]
+    fn trailing_dot_host_is_trimmed_and_found_in_hosts() {
+        use meow_dns::HostEntry;
+        let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+        hosts.insert("hosts-a.test", vec!["10.20.30.40".parse().unwrap()].into());
+        let tunnel = Tunnel::new(Arc::new(Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        )));
+        let mut md = Metadata {
+            host: "hosts-a.test.".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert!(matches!(
+            tunnel.inner().pre_handle_metadata(&mut md),
+            PreHandleVerdict::Continue
+        ));
+        assert_eq!(md.host, "hosts-a.test");
+        assert_eq!(md.dst_ip, Some("10.20.30.40".parse().unwrap()));
+    }
+
     #[test]
     fn non_hostname_names_are_dropped_or_ignored() {
         let tunnel = test_tunnel();
