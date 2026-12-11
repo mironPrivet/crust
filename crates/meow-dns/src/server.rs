@@ -416,6 +416,9 @@ impl DnsServer {
             }
             AddressLookupResult::NoData => Self::build_noerror_empty(id, data, flags, question_len),
             AddressLookupResult::NxDomain => Self::build_nxdomain(id, data, flags, question_len),
+            AddressLookupResult::Rcode(code) => {
+                Self::build_error_rcode(id, data, flags, question_len, code)
+            }
             AddressLookupResult::Failed => Self::build_servfail(id, data, flags, question_len),
         })
     }
@@ -611,6 +614,9 @@ impl DnsServer {
                             AddressLookupResult::NxDomain => LocalResponse::plain(
                                 Self::build_nxdomain(id, data, flags, question_len),
                             ),
+                            AddressLookupResult::Rcode(code) => LocalResponse::plain(
+                                Self::build_error_rcode(id, data, flags, question_len, code),
+                            ),
                             // Local probes never yield `Failed` today (they
                             // produce `Upstream` instead); kept so a future
                             // `Decided` variant can't silently change wire
@@ -754,7 +760,6 @@ impl DnsServer {
                 let mut resp = Message::new(id, MessageType::Response, req.metadata.op_code);
                 resp.metadata.recursion_desired = req.metadata.recursion_desired;
                 resp.metadata.checking_disabled = req.metadata.checking_disabled;
-                resp.metadata.recursion_available = true;
                 resp.metadata.response_code = ResponseCode::ServFail;
                 resp.add_queries(req.queries.iter().cloned());
                 resp
@@ -1251,9 +1256,27 @@ impl DnsServer {
         response
     }
 
+    /// SERVFAIL as mihomo's `ServeDNS` builds it on a failed lookup:
+    /// `SetRcode(r, ServerFailure)` on a fresh message — QR and the echoed
+    /// RD, but no RA (and no AA).
     fn build_servfail(id: u16, query: &[u8], flags: u16, question_len: usize) -> Vec<u8> {
         let mut response = Self::build_noerror_empty(id, query, flags, question_len);
-        response[3] = (response[3] & 0xF0) | 0x02;
+        response[3] = (response[3] & 0x70) | 0x02;
+        response
+    }
+
+    /// An upstream error rcode (NOTIMP, FORMERR, ...) relayed with an empty
+    /// body: mihomo's `withResolver` does `SetRcode(r, msg.Rcode)` on the
+    /// upstream message, and these rcodes carry no records.
+    fn build_error_rcode(
+        id: u16,
+        query: &[u8],
+        flags: u16,
+        question_len: usize,
+        code: ResponseCode,
+    ) -> Vec<u8> {
+        let mut response = Self::build_noerror_empty(id, query, flags, question_len);
+        response[3] = (response[3] & 0xF0) | (code.low() & 0x0F);
         response
     }
 }
@@ -5292,3 +5315,6 @@ mod answer_set_tests;
 #[cfg(test)]
 #[path = "server_budget_tests.rs"]
 mod budget_tests;
+#[cfg(test)]
+#[path = "server_negative_tests.rs"]
+mod negative_tests;

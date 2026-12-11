@@ -6,7 +6,7 @@ use crate::response_policy::{ResponseAction, ResponseRule};
 use crate::upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerUrl};
 use dashmap::DashMap;
 use futures::stream::{FuturesUnordered, StreamExt};
-use hickory_proto::op::Message;
+use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
 use ipnet::IpNet;
 use meow_common::conn_note;
@@ -508,6 +508,8 @@ pub(crate) enum AddressLookupResult {
     Set(AnswerSet),
     NoData,
     NxDomain,
+    /// An upstream error rcode (NOTIMP, FORMERR, ...) relayed as it came.
+    Rcode(ResponseCode),
     Failed,
 }
 
@@ -563,7 +565,9 @@ impl FamilySet {
         let family_ok = |ans: &Option<FamilyAnswer>| {
             matches!(
                 ans,
-                Some(FamilyAnswer::NoData(_)) | Some(FamilyAnswer::NxDomain(_))
+                Some(FamilyAnswer::NoData(_))
+                    | Some(FamilyAnswer::NxDomain(_))
+                    | Some(FamilyAnswer::Rcode(_))
             )
         };
         let v4_ok = !want.contains(QueryFamilies::IPV4) || family_ok(&self.v4);
@@ -1638,6 +1642,7 @@ impl Resolver {
             AddressLookupResult::Set(set) => set.ips.first().map(|ip| (*ip, set.ttl)),
             AddressLookupResult::NoData
             | AddressLookupResult::NxDomain
+            | AddressLookupResult::Rcode(_)
             | AddressLookupResult::Failed => None,
         }
     }
@@ -1704,6 +1709,7 @@ impl Resolver {
             AddressLookupResult::Set(set) => set.ips.first().map(|ip| (*ip, set.ttl)),
             AddressLookupResult::NoData
             | AddressLookupResult::NxDomain
+            | AddressLookupResult::Rcode(_)
             | AddressLookupResult::Failed => None,
         }
     }
@@ -1886,6 +1892,7 @@ impl Resolver {
             }
             Some(FamilyAnswer::NoData(_)) => AddressLookupResult::NoData,
             Some(FamilyAnswer::NxDomain(_)) => AddressLookupResult::NxDomain,
+            Some(FamilyAnswer::Rcode(code)) => AddressLookupResult::Rcode(*code),
             Some(FamilyAnswer::Failed) | None => AddressLookupResult::Failed,
         }
     }
@@ -2224,7 +2231,9 @@ impl Resolver {
                         FamilyNeg::NxDomain,
                     );
                 }
-                FamilyAnswer::Failed => {}
+                // Nothing to cache: transient failures, and error rcodes
+                // (no records, so mihomo's minimal TTL is 0 and it skips them).
+                FamilyAnswer::Rcode(_) | FamilyAnswer::Failed => {}
             }
         }
     }

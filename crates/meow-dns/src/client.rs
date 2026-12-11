@@ -666,6 +666,9 @@ pub(crate) enum FamilyLookupResult {
     /// `0` when the upstream omitted the SOA (the resolver's clamp floor
     /// still gives it a short cache lifetime).
     NxDomain(Duration),
+    /// An upstream error rcode the server relays to its client unchanged
+    /// (NOTIMP, FORMERR, ...; see [`relayed_error_rcode`]).
+    Rcode(ResponseCode),
 }
 
 /// One family's answer within a [`FamilySet`]. The resolver/cache consume this
@@ -690,6 +693,10 @@ pub(crate) enum FamilyAnswer {
     /// NXDOMAIN rcode from cache for that family until its own expiry fires,
     /// damping DGA/retry-loop load (aligns with mihomo `putMsgToCache`).
     NxDomain(Duration),
+    /// The upstream answered with an error rcode mihomo passes through to the
+    /// client untouched (NOTIMP, FORMERR, ...). Not cacheable: it carries no
+    /// records, so mihomo's `putMsgToCache` (minimal TTL 0) stores nothing.
+    Rcode(ResponseCode),
     /// A network/timeout failure for this family — not a definitive answer.
     Failed,
 }
@@ -1390,7 +1397,12 @@ impl DnsClient {
                 let ttl = negative_ttl(&message);
                 return Ok(FamilyLookupResult::NxDomain(ttl));
             }
-            code => return Err(ClientError::Rcode(code)),
+            code => {
+                return match relayed_error_rcode(code) {
+                    Some(code) => Ok(FamilyLookupResult::Rcode(code)),
+                    None => Err(ClientError::Rcode(code)),
+                };
+            }
         }
         let Relevant {
             ips,
@@ -1459,6 +1471,7 @@ impl DnsClient {
                 }
             }
             Ok(FamilyLookupResult::NxDomain(ttl)) => FamilyAnswer::NxDomain(ttl),
+            Ok(FamilyLookupResult::Rcode(code)) => FamilyAnswer::Rcode(code),
             // A transport failure must propagate: folding it into
             // `FamilyAnswer::Failed` erases the errno before the
             // resolver's error bookkeeping sees it (#682). `Failed`
@@ -1497,6 +1510,7 @@ impl DnsClient {
             let (ips, ttl) = match &answer {
                 FamilyAnswer::Answer { ips, ttl, .. } => (ips.clone(), *ttl),
                 FamilyAnswer::NoData(ttl) | FamilyAnswer::NxDomain(ttl) => (Vec::new(), *ttl),
+                FamilyAnswer::Rcode(_) => (Vec::new(), Duration::ZERO),
                 FamilyAnswer::Failed => {
                     return Err(ClientError::Protocol("no response"));
                 }
@@ -2638,8 +2652,26 @@ fn classify_family_message(message: &Message) -> FamilyAnswer {
             }
         }
         ResponseCode::NXDomain => FamilyAnswer::NxDomain(negative_ttl(message)),
-        _ => FamilyAnswer::Failed,
+        code => relayed_error_rcode(code).map_or(FamilyAnswer::Failed, FamilyAnswer::Rcode),
     }
+}
+
+/// The upstream error rcodes mihomo hands to its client as they are. Its
+/// `batchExchange` turns SERVFAIL and REFUSED into an error (so the client
+/// gets a bare SERVFAIL, and another upstream may still win the race); every
+/// other rcode — NOTIMP, FORMERR, YXDOMAIN, ... — is a message like any
+/// other and `withResolver` relays it via `SetRcode(r, msg.Rcode)`. Extended
+/// rcodes (BADVERS, ...) need an OPT the relay does not forward.
+pub(crate) fn relayed_error_rcode(code: ResponseCode) -> Option<ResponseCode> {
+    (code.high() == 0
+        && !matches!(
+            code,
+            ResponseCode::NoError
+                | ResponseCode::NXDomain
+                | ResponseCode::ServFail
+                | ResponseCode::Refused
+        ))
+    .then_some(code)
 }
 
 /// Merge the concurrent A and AAAA exchange results of the dual-stack
