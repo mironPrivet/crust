@@ -764,7 +764,13 @@ async fn install_fakeip(
     }
 
     resolver.set_fakeip_skipper(build_fakeip_skipper(dns, skipper_inputs, strict)?);
+    resolver.set_fakeip_ttl(fake_ip_ttl(dns.fake_ip_ttl));
     Ok(())
+}
+
+/// mihomo `NewEnhancer`: `fake-ip-ttl` below 1 (or unset) means 1 second.
+fn fake_ip_ttl(configured: Option<i64>) -> Duration {
+    Duration::from_secs(configured.unwrap_or(1).clamp(1, i64::from(u32::MAX)) as u64)
 }
 
 /// What the fake-ip skipper needs from the surrounding config build.
@@ -4636,6 +4642,34 @@ mod tests {
         assert!(skipper_for("  fake-ip-filter: ['rule-set:nope']\n", &providers, None).is_err());
         let ips = inline_rule_providers(&[("ips", "ipcidr", vec!["10.0.0.0/8".to_string()])]);
         assert!(skipper_for("  fake-ip-filter: ['rule-set:ips']\n", &ips, None).is_err());
+    }
+
+    #[test]
+    fn fake_ip_ttl_defaults_to_one_and_honours_config() {
+        assert_eq!(fake_ip_ttl(None), Duration::from_secs(1));
+        assert_eq!(fake_ip_ttl(Some(0)), Duration::from_secs(1));
+        assert_eq!(fake_ip_ttl(Some(-4)), Duration::from_secs(1));
+        assert_eq!(fake_ip_ttl(Some(5)), Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn fake_ip_ttl_reaches_the_resolver() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-ttl: 5\n  nameserver: [1.1.1.1]\n",
+        )
+        .unwrap();
+        let cfg = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cfg.resolver.fake_ip_ttl(), Duration::from_secs(5));
     }
 
     #[test]

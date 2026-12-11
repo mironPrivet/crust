@@ -1649,6 +1649,9 @@ pub struct RawDns {
     pub fake_ip_range: Option<String>,
     /// Optional additional IPv6 fake-IP pool (mihomo `fake-ip-range6`).
     pub fake_ip_range6: Option<String>,
+    /// TTL (seconds) of synthesised fake-IP answers (mihomo `fake-ip-ttl`,
+    /// default 1, values below 1 are raised to 1).
+    pub fake_ip_ttl: Option<i64>,
     /// Fake-IP filter mode: `blacklist` (default) or `whitelist`. Controls
     /// how `fake_ip_filter` patterns are interpreted.
     pub fake_ip_filter_mode: Option<String>,
