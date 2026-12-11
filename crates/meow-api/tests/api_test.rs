@@ -1604,6 +1604,86 @@ async fn get_configs_has_mihomo_key_set() {
     );
 }
 
+async fn put_configs_raw(state: &Arc<AppState>, uri: &str, body: &str) -> (StatusCode, String) {
+    let resp = create_router(Arc::clone(state))
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// API-10: `PUT /configs` takes mihomo's body forms: `payload` is raw YAML
+/// (Clash Verge, FlClash), `path` an absolute file, `{}`/`null` reload the
+/// default config; the base64 payload crust used to require still works.
+#[tokio::test]
+async fn put_configs_accepts_mihomo_body_forms() {
+    let _globals_lane = process_globals_lane().await;
+    use base64::Engine as _;
+    let state = test_state(test_raw_config());
+    let yaml = "mode: global\nrules:\n  - MATCH,DIRECT\n";
+
+    // Raw YAML payload.
+    let body = serde_json::json!({"path": "", "payload": yaml}).to_string();
+    let (status, text) = put_configs_raw(&state, "/configs?force=true", &body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    assert_eq!(state.tunnel.mode().to_string(), "global");
+
+    // The crust extension: the same document, base64-encoded.
+    let yaml = "mode: direct\nrules:\n  - MATCH,DIRECT\n";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(yaml);
+    let body = serde_json::json!({"payload": b64}).to_string();
+    let (status, text) = put_configs_raw(&state, "/configs", &body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    assert_eq!(state.tunnel.mode().to_string(), "direct");
+
+    // `payload` wins over `path`.
+    let body = serde_json::json!({"path": "/etc/passwd", "payload": "mode: rule\nrules:\n  - MATCH,DIRECT\n"})
+        .to_string();
+    let (status, text) = put_configs_raw(&state, "/configs", &body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    assert_eq!(state.tunnel.mode().to_string(), "rule");
+
+    // `path`: relative and out-of-home are refused with mihomo's texts.
+    let (status, text) = put_configs_raw(&state, "/configs", r#"{"path":"rel.yaml"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(text, r#"{"message":"path is not a absolute path"}"#);
+    let (status, text) = put_configs_raw(&state, "/configs", r#"{"path":"/etc/passwd"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        text.contains("path is not subpath of home directory or SAFE_PATHS: /etc/passwd"),
+        "{text}"
+    );
+
+    // `{}` and `null`: mihomo reloads the default config file.
+    let backing = state.config_path.clone().unwrap();
+    std::fs::write(&backing, "mode: global\nrules:\n  - MATCH,DIRECT\n").unwrap();
+    for empty in ["{}", "null"] {
+        let (status, text) = put_configs_raw(&state, "/configs", empty).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{empty}: {text}");
+    }
+    assert_eq!(state.tunnel.mode().to_string(), "global");
+
+    // Malformed bodies: 400 {"message":"Body invalid"}.
+    for bad in ["", "{", "[]", r#"{"payload":5}"#, r#"{"path":5}"#] {
+        let (status, text) = put_configs_raw(&state, "/configs", bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(text, r#"{"message":"Body invalid"}"#, "{bad}");
+    }
+    // Go decodes the first JSON value and ignores what follows.
+    let body = r#"{"payload":"mode: rule\nrules:\n  - MATCH,DIRECT\n"} trailing"#;
+    let (status, text) = put_configs_raw(&state, "/configs", body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+}
+
 /// API-01: a `type: direct` node keeps its configured name, so dashboards
 /// can list and select it (`PUT /proxies/{group} {"name":"my-direct"}`).
 #[tokio::test]

@@ -1,7 +1,7 @@
 use axum::{
     body::Body,
     extract::ws::{Message, WebSocketUpgrade},
-    extract::{FromRequestParts, Path, Query, Request, State},
+    extract::{FromRequest, FromRequestParts, Path, Query, Request, State},
     http::{header, request::Parts, uri::Authority, Method, StatusCode, Version},
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
@@ -535,6 +535,42 @@ fn is_json_media_type(t: &str) -> bool {
                 .filter(|&n| n > 0)
                 .and_then(|n| sub.get(n..))
                 .is_some_and(|tail| tail.eq_ignore_ascii_case("+json")))
+}
+
+/// A JSON request body decoded the way mihomo's `render.DecodeJSON` does
+/// (`json.NewDecoder(r.Body).Decode`): only the first JSON value is read, so
+/// trailing bytes are ignored; a duplicate key keeps its last value; `null`
+/// leaves the target at its defaults; unknown keys are ignored. A body that
+/// is empty, malformed or of the wrong type answers
+/// `400 {"message":"Body invalid"}`, never axum's plain-text 4xx.
+pub(crate) struct GoJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for GoJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned + Default,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        decode_go_json(&bytes)
+            .map(GoJson)
+            .ok_or_else(|| msg_err(StatusCode::BAD_REQUEST, "Body invalid"))
+    }
+}
+
+fn decode_go_json<T: serde::de::DeserializeOwned + Default>(bytes: &[u8]) -> Option<T> {
+    let first = serde_json::Deserializer::from_slice(bytes)
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()?;
+    if first.is_null() {
+        return Some(T::default());
+    }
+    serde_json::from_value(first).ok()
 }
 
 pub fn create_router(state: Arc<AppState>) -> Router {
@@ -5419,43 +5455,104 @@ fn outbound_binding_adopted(
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct PutConfigsBody {
     path: Option<String>,
     payload: Option<String>,
 }
 
+/// mihomo's `ErrNotSafePath` text.
+fn not_safe_path_message(path: &str) -> String {
+    let mut allowed = vec![meow_common::resolved_home_dir().display().to_string()];
+    if let Some(extra) = std::env::var_os("SAFE_PATHS") {
+        allowed.extend(
+            std::env::split_paths(&extra)
+                .map(|p| p.display().to_string())
+                .filter(|p| !p.is_empty()),
+        );
+    }
+    format!(
+        "path is not subpath of home directory or SAFE_PATHS: {path} \n allowed paths: [{}]",
+        allowed.join(" ")
+    )
+}
+
+/// Read the config file `PUT /configs {"path": ...}` names. An empty path
+/// means the config the daemon was started from, like mihomo's default
+/// path; anything else must be absolute and inside the home directory or
+/// `SAFE_PATHS`. Error texts follow mihomo's Go errors.
+async fn read_put_configs_path(state: &AppState, path: &str) -> Result<String, String> {
+    let target: std::path::PathBuf = if path.is_empty() {
+        state
+            .config_path
+            .as_deref()
+            .map(Into::into)
+            .ok_or_else(|| "no config file to reload".to_string())?
+    } else {
+        let requested = std::path::Path::new(path);
+        if !requested.is_absolute() {
+            return Err("path is not a absolute path".to_string());
+        }
+        meow_config::resolve_home_contained(requested).map_err(|_| not_safe_path_message(path))?
+    };
+    let shown = target.display();
+    let meta = tokio::fs::metadata(&target)
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("stat {shown}: no such file or directory"),
+            std::io::ErrorKind::PermissionDenied => format!("stat {shown}: permission denied"),
+            _ => e.to_string(),
+        })?;
+    if meta.is_dir() {
+        return Err(format!("read {shown}: is a directory"));
+    }
+    let bytes = tokio::fs::read(&target)
+        .await
+        .map_err(|e| format!("read {shown}: {}", e.to_string().to_lowercase()))?;
+    if bytes.is_empty() {
+        return Err(format!("Configuration file {shown} is empty"));
+    }
+    String::from_utf8(bytes).map_err(|_| "config is not valid UTF-8".to_string())
+}
+
+/// `payload` as the config document. mihomo takes raw YAML; the base64 form
+/// is a meow extension kept for existing clients. YAML text always holds a
+/// `:`/`-`/newline/space that base64 cannot, so a payload made only of
+/// base64 characters that decodes to UTF-8 is the extension form.
+fn put_configs_payload_text(payload: &str) -> String {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    let only_base64 = !payload.is_empty()
+        && payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+    if only_base64 {
+        if let Some(text) = STANDARD
+            .decode(payload)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        {
+            return text;
+        }
+    }
+    payload.to_string()
+}
+
 async fn put_configs(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
-    Json(body): Json<PutConfigsBody>,
+    GoJson(body): GoJson<PutConfigsBody>,
 ) -> Response {
     let force = params.get("force").is_some_and(|v| v == "true");
 
-    let yaml = match (body.path, body.payload) {
-        (Some(p), _) => match tokio::fs::read_to_string(&p).await {
-            Ok(s) => s,
-            Err(e) => return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string()),
+    // mihomo: a non-empty `payload` is the document and wins over `path`;
+    // otherwise `path` (empty = the default config) is read.
+    let yaml = match body.payload.filter(|p| !p.is_empty()) {
+        Some(payload) => put_configs_payload_text(&payload),
+        None => match read_put_configs_path(&state, body.path.as_deref().unwrap_or("")).await {
+            Ok(text) => text,
+            Err(message) => return reload_rejected(StatusCode::BAD_REQUEST, &message),
         },
-        (_, Some(b64)) => {
-            use base64::engine::general_purpose::STANDARD;
-            use base64::Engine as _;
-            let Ok(bytes) = STANDARD.decode(&b64) else {
-                return reload_rejected(StatusCode::BAD_REQUEST, "payload is not valid base64");
-            };
-            match String::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(_) => {
-                    return reload_rejected(StatusCode::BAD_REQUEST, "payload is not valid UTF-8")
-                }
-            }
-        }
-        _ => {
-            return reload_rejected(
-                StatusCode::BAD_REQUEST,
-                "request body must contain 'path' or 'payload'",
-            )
-        }
     };
 
     // YAML syntax check — always 400 even with force=true (per spec).
