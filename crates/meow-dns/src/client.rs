@@ -2778,7 +2778,9 @@ struct CnameLink {
 struct Relevant {
     /// Addresses of the queried family reachable from QNAME, upstream order.
     ips: Vec<IpAddr>,
-    /// Minimum TTL over the relayed records (CNAME links included).
+    /// Minimum TTL over the whole message mihomo caches by: the relayed
+    /// answer records (CNAME links included) plus the authority and
+    /// additional records that travel with them.
     ttl: Option<u32>,
     /// The chain / per-record TTL layout, only when the answer is not a plain
     /// RRset (CNAME chain or mixed TTLs).
@@ -2866,16 +2868,40 @@ fn relevant_ip_answers(message: &Message) -> Relevant {
             max_ttl = Some(max_ttl.map_or(record.ttl, |ttl| ttl.max(record.ttl)));
         }
     }
-    // A plain RRset (every record owned by QNAME, one TTL) is rebuilt from the
-    // address list alone; only a chain or per-record TTLs need the layout.
-    let shape = if !addrs.is_empty() && (has_chain || min_ttl != max_ttl) {
-        build_shape(message, question, &qname, &reachable, min_ttl.unwrap_or(0))
+    // A plain RRset (every record owned by QNAME, one TTL, nothing else in
+    // the message, RA set) is rebuilt from the address list alone; a chain,
+    // per-record TTLs, other sections or a missing RA need the layout.
+    let extras = if addrs.is_empty() {
+        None
+    } else {
+        Sections::extras_of(message)
+    };
+    let ra = message.metadata.recursion_available;
+    let mut overall = min_ttl;
+    if let Some(extra_min) = extras.as_ref().and_then(|e| e.min_ttl()) {
+        overall = Some(overall.map_or(extra_min, |ttl| ttl.min(extra_min)));
+    }
+    let shape = if !addrs.is_empty()
+        && (has_chain || min_ttl != max_ttl || extras.is_some() || !ra)
+    {
+        let answer_min = min_ttl.unwrap_or(0);
+        let lift = answer_min.saturating_sub(overall.unwrap_or(0));
+        build_shape(
+            message,
+            question,
+            &qname,
+            &reachable,
+            answer_min,
+            ra,
+            lift,
+            extras,
+        )
     } else {
         None
     };
     Relevant {
         ips: addrs,
-        ttl: min_ttl,
+        ttl: overall,
         shape,
     }
 }
@@ -2895,12 +2921,16 @@ fn name_wire(name: &Name) -> Box<[u8]> {
 /// family's addresses, in upstream order) the way mihomo hands them on: each
 /// under its own owner, each keeping its own TTL relative to the minimum.
 /// `None` when the layout cannot be expressed (name table overflow).
+#[allow(clippy::too_many_arguments)]
 fn build_shape(
     message: &Message,
     question: &Query,
     qname: &Name,
     reachable: &HashSet<Name>,
     min_ttl: u32,
+    ra: bool,
+    lift: u32,
+    extras: Option<Arc<Sections>>,
 ) -> Option<Arc<AnswerShape>> {
     let mut names: Vec<Box<[u8]>> = Vec::new();
     let mut intern = |name: &Name| -> Option<u16> {
@@ -2940,7 +2970,7 @@ fn build_shape(
             extra: record.ttl.saturating_sub(min_ttl),
         });
     }
-    Some(Arc::new(AnswerShape::new(names, recs)))
+    Some(Arc::new(AnswerShape::new(names, recs, ra, lift, extras)))
 }
 
 /// Convert the prefer-IPv4 A-then-AAAA result into a [`FamilySet`]. The

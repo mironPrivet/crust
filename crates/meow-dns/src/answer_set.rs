@@ -44,19 +44,47 @@ pub(crate) struct ShapeRec {
 }
 
 /// The relayed records of one family's answer, in upstream order.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct AnswerShape {
     /// Distinct non-query names, uncompressed wire form.
     names: Box<[Box<[u8]>]>,
     recs: Box<[ShapeRec]>,
+    /// Whether the upstream set RA. mihomo hands its message on, so the
+    /// client sees the upstream's bit, not a constant.
+    ra: bool,
+    /// How far the answer section's minimum TTL sits above the minimum over
+    /// the whole message (answer + authority + additional), which is what
+    /// mihomo caches by. A fresh answer is written from `ttl + lift`; a cache
+    /// hit ages the answer section to its remaining lifetime.
+    lift: u32,
+    /// The authority / additional records that came with the answer, relayed
+    /// like the answer itself (only `authority` and `additional` are used).
+    extras: Option<Arc<Sections>>,
 }
 
 impl AnswerShape {
-    pub(crate) fn new(names: Vec<Box<[u8]>>, recs: Vec<ShapeRec>) -> Self {
+    pub(crate) fn new(
+        names: Vec<Box<[u8]>>,
+        recs: Vec<ShapeRec>,
+        ra: bool,
+        lift: u32,
+        extras: Option<Arc<Sections>>,
+    ) -> Self {
         Self {
             names: names.into(),
             recs: recs.into(),
+            ra,
+            lift,
+            extras,
         }
+    }
+
+    pub(crate) fn ra(&self) -> bool {
+        self.ra
+    }
+
+    pub(crate) fn extras(&self) -> Option<&Arc<Sections>> {
+        self.extras.as_ref()
     }
 }
 
@@ -69,6 +97,9 @@ pub(crate) struct AnswerSet {
     /// resolver.
     pub(crate) ttl: Duration,
     pub(crate) shape: Option<Arc<AnswerShape>>,
+    /// True for a cache hit: the other sections age to `ttl` like mihomo's
+    /// `updateTTL`; a fresh upstream answer keeps the TTLs it came with.
+    pub(crate) aged: bool,
 }
 
 impl AnswerSet {
@@ -81,7 +112,7 @@ impl AnswerSet {
     /// Append the answer records to `buf` (a response whose question starts
     /// at offset 12) and return the record count.
     pub(crate) fn write_answers(&self, buf: &mut Vec<u8>) -> u16 {
-        let ttl = self.ttl_secs();
+        let mut ttl = self.ttl_secs();
         let Some(shape) = &self.shape else {
             for ip in &self.ips {
                 buf.extend_from_slice(&[0xc0, 0x0c]);
@@ -91,6 +122,9 @@ impl AnswerSet {
             return clamp_count(self.ips.len());
         };
 
+        if !self.aged {
+            ttl = ttl.saturating_add(shape.lift);
+        }
         // Offset of the first occurrence of each name, for compression.
         let mut seen: smallvec::SmallVec<[u16; 4]> = smallvec::smallvec![0; shape.names.len()];
         for rec in &*shape.recs {
@@ -194,6 +228,7 @@ mod tests {
             .collect(),
             ttl: Duration::from_secs(60),
             shape: None,
+            aged: false,
         };
         let mut buf = Vec::new();
         assert_eq!(set.write_answers(&mut buf), 2);
@@ -224,6 +259,9 @@ mod tests {
                     extra: 40,
                 },
             ],
+            true,
+            0,
+            None,
         );
         let set = AnswerSet {
             ips: [IpAddr::V4(Ipv4Addr::new(6, 6, 6, 6))]
@@ -231,6 +269,7 @@ mod tests {
                 .collect(),
             ttl: Duration::from_secs(45),
             shape: Some(Arc::new(shape)),
+            aged: false,
         };
         let mut buf = vec![0u8; 12]; // stand-in for header+question prefix
         assert_eq!(set.write_answers(&mut buf), 3);
@@ -256,33 +295,69 @@ mod tests {
 /// the client as mihomo does: `withResolver` hands the upstream message on
 /// with only the rcode/AA touched, so the client sees the same answer,
 /// authority and additional records, each with the TTL the cache ages it to.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Sections {
     answers: Box<[Record]>,
     authority: Box<[Record]>,
     additional: Box<[Record]>,
+    /// The upstream's RA bit (see [`AnswerShape`]); `Default` leaves it off,
+    /// every constructor sets it.
+    ra: bool,
 }
 
 impl Sections {
     /// The relayable records of `message`; `None` when it has none. Hop-level
     /// TSIG/SIG records never travel (they cannot verify client-side).
     pub(crate) fn from_message(message: &Message) -> Option<Arc<Self>> {
-        let keep = |records: &[Record]| -> Box<[Record]> {
-            records
-                .iter()
-                .filter(|r| !matches!(r.record_type(), RecordType::TSIG | RecordType::SIG))
-                .cloned()
-                .collect()
-        };
         let sections = Self {
-            answers: keep(&message.answers),
-            authority: keep(&message.authorities),
-            additional: keep(&message.additionals),
+            answers: Self::keep(&message.answers),
+            authority: Self::keep(&message.authorities),
+            additional: Self::keep(&message.additionals),
+            ra: message.metadata.recursion_available,
         };
         let empty = sections.answers.is_empty()
             && sections.authority.is_empty()
             && sections.additional.is_empty();
-        (!empty).then(|| Arc::new(sections))
+        // A message without RA still has to remember that, even with nothing
+        // else to relay.
+        (!empty || !sections.ra).then(|| Arc::new(sections))
+    }
+
+    /// The authority and additional records of a positive answer (its answer
+    /// section is carried by the [`AnswerShape`] / address list); `None` when
+    /// it has neither.
+    pub(crate) fn extras_of(message: &Message) -> Option<Arc<Self>> {
+        let sections = Self {
+            answers: Box::default(),
+            authority: Self::keep(&message.authorities),
+            additional: Self::keep(&message.additionals),
+            ra: message.metadata.recursion_available,
+        };
+        (!sections.authority.is_empty() || !sections.additional.is_empty())
+            .then(|| Arc::new(sections))
+    }
+
+    fn keep(records: &[Record]) -> Box<[Record]> {
+        records
+            .iter()
+            .filter(|r| !matches!(r.record_type(), RecordType::TSIG | RecordType::SIG))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn ra(&self) -> bool {
+        self.ra
+    }
+
+    /// The smallest TTL of any record held — what mihomo's `minimalTTL` sees
+    /// beyond the answer section.
+    pub(crate) fn min_ttl(&self) -> Option<u32> {
+        self.answers
+            .iter()
+            .chain(&*self.authority)
+            .chain(&*self.additional)
+            .map(|r| r.ttl)
+            .min()
     }
 
     /// Add the records to `response`. `remaining` is `None` for an answer
@@ -319,6 +394,9 @@ impl Sections {
 /// sent alongside it, as the server relays it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Negative {
+    /// Answered from the hosts table (mihomo's `r.Copy()` path) rather than
+    /// relayed from an upstream or synthesised empty.
+    pub(crate) local: bool,
     pub(crate) sections: Option<Arc<Sections>>,
     /// Remaining whole seconds of the cache entry the answer came from;
     /// `None` for an answer straight from the upstream.
@@ -331,8 +409,24 @@ impl Negative {
         Self::default()
     }
 
+    /// A NODATA from the hosts table (the name is mapped, but not for this
+    /// family).
+    pub(crate) fn local() -> Self {
+        Self {
+            local: true,
+            ..Self::default()
+        }
+    }
+
+    /// The RA bit the client should see: the upstream's, true when the
+    /// negative was synthesised here.
+    pub(crate) fn ra(&self) -> bool {
+        self.sections.as_ref().is_none_or(|s| s.ra())
+    }
+
     pub(crate) fn fresh(sections: Option<Arc<Sections>>) -> Self {
         Self {
+            local: false,
             sections,
             remaining: None,
         }
@@ -340,6 +434,7 @@ impl Negative {
 
     pub(crate) fn cached(sections: Option<Arc<Sections>>, remaining: Duration) -> Self {
         Self {
+            local: false,
             sections,
             remaining: Some(remaining.as_secs().min(u64::from(u32::MAX)) as u32),
         }

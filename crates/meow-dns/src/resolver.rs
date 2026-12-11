@@ -476,6 +476,8 @@ fn cached_answer(
             ips: ips.clone(),
             ttl,
             shape: shape.cloned(),
+            // A cache hit: the sections age to the remaining lifetime.
+            aged: true,
         }),
     }
 }
@@ -503,6 +505,10 @@ pub(crate) enum AddressLookupResult {
     /// One plain address record — the allocation-free common case, and the
     /// only shape hosts and fake-IP answers take.
     Answer(IpAddr, Duration),
+    /// A hosts-table or fake-IP address: mihomo answers these on a copy of
+    /// the request (`withHosts` / `withFakeIP`), which dresses the reply
+    /// differently from a relayed upstream message.
+    Local(IpAddr, Duration),
     /// The upstream's multi-record or CNAME-bearing answer, relayed intact
     /// (mihomo `withResolver` returns the upstream message unchanged).
     Set(AnswerSet),
@@ -1639,7 +1645,9 @@ impl Resolver {
     /// have no upstream TTL to honor.
     pub async fn lookup_ipv4_with_ttl(&self, host: &str) -> Option<(IpAddr, Duration)> {
         match self.lookup_ipv4_result(host).await {
-            AddressLookupResult::Answer(ip, ttl) => Some((ip, ttl)),
+            AddressLookupResult::Answer(ip, ttl) | AddressLookupResult::Local(ip, ttl) => {
+                Some((ip, ttl))
+            }
             AddressLookupResult::Set(set) => set.ips.first().map(|ip| (*ip, set.ttl)),
             AddressLookupResult::NoData(_)
             | AddressLookupResult::NxDomain(_)
@@ -1660,8 +1668,8 @@ impl Resolver {
                         ips.iter()
                             .find(|ip| ip.is_ipv4())
                             .copied()
-                            .map_or(AddressLookupResult::NoData(Negative::bare()), |ip| {
-                                AddressLookupResult::Answer(ip, HOSTS_ANSWER_TTL)
+                            .map_or(AddressLookupResult::NoData(Negative::local()), |ip| {
+                                AddressLookupResult::Local(ip, HOSTS_ANSWER_TTL)
                             }),
                     );
                 }
@@ -1677,7 +1685,7 @@ impl Resolver {
         if self.mode == DnsMode::FakeIp {
             if let Some(pool) = &self.fakeip_v4 {
                 if !self.skipper_bypasses(host) {
-                    return LocalLookup::Decided(AddressLookupResult::Answer(
+                    return LocalLookup::Decided(AddressLookupResult::Local(
                         pool.lookup(host),
                         self.fakeip_ttl,
                     ));
@@ -1706,7 +1714,9 @@ impl Resolver {
     /// AAAA counterpart of [`Self::lookup_ipv4_with_ttl`] — same TTL contract.
     pub async fn lookup_ipv6_with_ttl(&self, host: &str) -> Option<(IpAddr, Duration)> {
         match self.lookup_ipv6_result(host).await {
-            AddressLookupResult::Answer(ip, ttl) => Some((ip, ttl)),
+            AddressLookupResult::Answer(ip, ttl) | AddressLookupResult::Local(ip, ttl) => {
+                Some((ip, ttl))
+            }
             AddressLookupResult::Set(set) => set.ips.first().map(|ip| (*ip, set.ttl)),
             AddressLookupResult::NoData(_)
             | AddressLookupResult::NxDomain(_)
@@ -1729,8 +1739,8 @@ impl Resolver {
                         ips.iter()
                             .find(|ip| ip.is_ipv6())
                             .copied()
-                            .map_or(AddressLookupResult::NoData(Negative::bare()), |ip| {
-                                AddressLookupResult::Answer(ip, HOSTS_ANSWER_TTL)
+                            .map_or(AddressLookupResult::NoData(Negative::local()), |ip| {
+                                AddressLookupResult::Local(ip, HOSTS_ANSWER_TTL)
                             }),
                     );
                 }
@@ -1747,7 +1757,7 @@ impl Resolver {
         if self.mode == DnsMode::FakeIp {
             if let Some(pool) = &self.fakeip_v6 {
                 if !self.skipper_bypasses(host) {
-                    return LocalLookup::Decided(AddressLookupResult::Answer(
+                    return LocalLookup::Decided(AddressLookupResult::Local(
                         pool.lookup(host),
                         self.fakeip_ttl,
                     ));
@@ -1888,6 +1898,7 @@ impl Resolver {
                             .collect(),
                         ttl: *ttl,
                         shape: shape.clone(),
+                        aged: false,
                     }),
                 }
             }
@@ -2623,6 +2634,7 @@ mod tests {
             let mut response =
                 Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
             response.metadata.response_code = response_code;
+            response.metadata.recursion_available = true;
             response.add_query(query.clone());
             if let Some(ip) = answer {
                 response.add_answer(Record::from_rdata(query.name, 60, RData::A(A(ip))));
@@ -3256,6 +3268,7 @@ mod tests {
                 let query = request.queries[0].clone();
                 let mut response =
                     Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.metadata.recursion_available = true;
                 response.add_query(query.clone());
                 response.add_answer(Record::from_rdata(
                     query.name,
@@ -3296,6 +3309,7 @@ mod tests {
                 let query = request.queries[0].clone();
                 let mut response =
                     Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.metadata.recursion_available = true;
                 response.add_query(query.clone());
                 if query.query_type == RecordType::A {
                     response.add_answer(Record::from_rdata(
