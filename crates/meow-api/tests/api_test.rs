@@ -1519,6 +1519,91 @@ rules: ['MATCH,sel']
     assert_eq!(one["message"], "Resource not found");
 }
 
+/// API-04: `GET /configs` carries mihomo's key set (`lan-allowed-ips`,
+/// `tun.stack`, `geox-url`, ...) with its null-vs-empty conventions, and
+/// nothing mihomo does not report is lost for the keys crust added.
+#[tokio::test]
+async fn get_configs_has_mihomo_key_set() {
+    let state = test_state(test_raw_config());
+    let json = get_configs_json(&state).await;
+    let go_keys = [
+        "port",
+        "socks-port",
+        "redir-port",
+        "tproxy-port",
+        "mixed-port",
+        "tun",
+        "tuic-server",
+        "ss-config",
+        "vmess-config",
+        "authentication",
+        "skip-auth-prefixes",
+        "lan-allowed-ips",
+        "lan-disallowed-ips",
+        "allow-lan",
+        "bind-address",
+        "inbound-tfo",
+        "inbound-mptcp",
+        "mode",
+        "unified-delay",
+        "log-level",
+        "ipv6",
+        "interface-name",
+        "routing-mark",
+        "geox-url",
+        "geo-auto-update",
+        "geo-update-interval",
+        "geodata-mode",
+        "geodata-loader",
+        "geosite-matcher",
+        "tcp-concurrent",
+        "find-process-mode",
+        "sniffing",
+        "global-ua",
+        "etag-support",
+        "keep-alive-idle",
+        "keep-alive-interval",
+        "disable-keep-alive",
+    ];
+    for key in go_keys {
+        assert!(json.get(key).is_some(), "missing {key}: {json}");
+    }
+    assert_eq!(json["skip-auth-prefixes"], serde_json::Value::Null);
+    assert_eq!(json["lan-disallowed-ips"], serde_json::Value::Null);
+    assert_eq!(json["authentication"], serde_json::Value::Null);
+    assert_eq!(
+        json["lan-allowed-ips"],
+        serde_json::json!(["0.0.0.0/0", "::/0"])
+    );
+    assert_eq!(json["bind-address"], "*");
+    assert_eq!(json["tun"]["stack"], "gVisor");
+    assert_eq!(
+        json["tun"]["inet4-address"],
+        serde_json::json!(["198.18.0.1/30"])
+    );
+    assert_eq!(json["tun"]["dns-hijack"], serde_json::json!(["0.0.0.0:53"]));
+    assert_eq!(json["etag-support"], true);
+    assert!(json["global-ua"]
+        .as_str()
+        .unwrap()
+        .starts_with("clash.meta/"));
+    assert!(json["geox-url"]["mmdb"]
+        .as_str()
+        .unwrap()
+        .ends_with("geoip.metadb"));
+
+    let mut raw = test_raw_config();
+    raw.authentication = Some(vec!["alice:secret".into()]);
+    raw.lan_disallowed_ips = Some(vec!["10.0.0.0/8".into()]);
+    let json = get_configs_json(&test_state(raw)).await;
+    // User names only: mihomo's `Authenticator.Users()` never has passwords.
+    assert_eq!(json["authentication"], serde_json::json!(["alice"]));
+    assert_eq!(
+        json["lan-disallowed-ips"],
+        serde_json::json!(["10.0.0.0/8"])
+    );
+}
+
 /// API-01: a `type: direct` node keeps its configured name, so dashboards
 /// can list and select it (`PUT /proxies/{group} {"name":"my-direct"}`).
 #[tokio::test]
@@ -1791,7 +1876,7 @@ async fn patch_configs_global_ua_lifecycle() {
         }
     };
 
-    // Unset: the mihomo-compatible empty string, both keys exposed. A
+    // Unset: the effective default UA and an empty fingerprint. A
     // racing writer may have left a UA installed, so clear it ourselves
     // first and read under the lane — a commit between the clear and the
     // read would swap the live global mid-assertion.
@@ -1801,7 +1886,11 @@ async fn patch_configs_global_ua_lifecycle() {
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
         if meow_common::global_ua().is_none() {
-            assert_eq!(get_ua(&state).await, ("".into(), "".into()));
+            // An unset UA reports the effective default, as mihomo does.
+            assert_eq!(
+                get_ua(&state).await,
+                (meow_common::effective_user_agent().to_string(), "".into())
+            );
             break;
         }
         attempts += 1;
@@ -1865,7 +1954,11 @@ async fn patch_configs_global_ua_lifecycle() {
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
         if meow_common::global_ua().is_none() {
-            assert_eq!(get_ua(&state).await, ("".into(), "".into()));
+            // An unset UA reports the effective default, as mihomo does.
+            assert_eq!(
+                get_ua(&state).await,
+                (meow_common::effective_user_agent().to_string(), "".into())
+            );
             break;
         }
         attempts += 1;
@@ -11055,6 +11148,19 @@ async fn get_configs_json(state: &Arc<AppState>) -> serde_json::Value {
     body_json(resp).await
 }
 
+/// The `keys` of a reported `tun` object: `GET /configs` fills mihomo's
+/// defaults (`stack`, `dns-hijack`, ...) into it, so tests of what the
+/// committed section changed look only at those keys.
+fn tun_view(tun: &serde_json::Value, keys: &[&str]) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    for key in keys {
+        if let Some(value) = tun.get(*key) {
+            out.insert((*key).to_string(), value.clone());
+        }
+    }
+    serde_json::Value::Object(out)
+}
+
 /// A GUI's TUN switch (Clash Party, zashboard, …) sends
 /// `PATCH /configs {"tun":{"enable":false}}` and never restarts the core:
 /// the patch must stop the running listener, land in the committed config
@@ -11073,7 +11179,7 @@ async fn patch_configs_tun_disable_stops_listener_and_round_trips() {
 
     let before = get_configs_json(&state).await;
     assert_eq!(
-        before["tun"],
+        tun_view(&before["tun"], &["enable", "mtu"]),
         serde_json::json!({"enable": true, "mtu": 1500})
     );
     assert_eq!(before["tun-enable"], true);
@@ -11097,7 +11203,7 @@ async fn patch_configs_tun_disable_stops_listener_and_round_trips() {
 
     let after = get_configs_json(&state).await;
     assert_eq!(
-        after["tun"],
+        tun_view(&after["tun"], &["enable", "mtu"]),
         serde_json::json!({"enable": false, "mtu": 1500})
     );
     assert_eq!(after["tun-enable"], false);
@@ -11112,11 +11218,13 @@ async fn patch_configs_tun_disable_stops_listener_and_round_trips() {
 async fn patch_configs_tun_enable_without_listener_tun_fails_and_rolls_back() {
     let _globals_lane = process_globals_lane().await;
     let state = test_state(test_raw_config());
+    let tun = get_configs_json(&state).await["tun"].clone();
     assert_eq!(
-        get_configs_json(&state).await["tun"],
+        tun_view(&tun, &["enable", "mtu"]),
         serde_json::json!({"enable": false}),
         "no tun: section still reports the switch"
     );
+    assert_eq!(tun["stack"], "gVisor", "mihomo's defaults fill the rest");
 
     // The socket policy starts at the default (enabled) posture.
     assert!(meow_common::outbound_tcp_keepalive().enabled);
@@ -11269,23 +11377,25 @@ async fn patch_configs_tun_merges_over_committed_section() {
     assert_eq!(tun.device.as_deref(), Some("utun9"));
     assert_eq!(tun.mtu, Some(1400));
     assert_eq!(tun.dns_hijack, Some(vec!["any:53".to_string()]));
+    // mihomo's `auto-route` is a bool: a mode string reports as enabled.
     assert_eq!(
-        get_configs_json(&state).await["tun"],
+        tun_view(
+            &get_configs_json(&state).await["tun"],
+            &["enable", "device", "mtu", "auto-route", "dns-hijack"]
+        ),
         serde_json::json!({
             "enable": false,
             "device": "utun9",
             "mtu": 1400,
-            "auto-route": "global",
+            "auto-route": true,
             "dns-hijack": ["any:53"],
         })
     );
 }
 
-/// `inet4-address` may be committed in mihomo's list form (#885), but
-/// `GET /configs` always reports the string form the field's contract
-/// declares — the first entry, the one `parse_tun_config` assigns the
-/// device. Echoing the committed array would break `string | null`
-/// clients; `[]` is unset and reports absent, not an empty array.
+/// `inet4-address` may be committed as a string or in mihomo's list form
+/// (#885); `GET /configs` reports mihomo's list shape (`[]netip.Prefix`)
+/// either way, and `[]`/unset reports mihomo's default address.
 #[tokio::test]
 async fn get_configs_tun_inet4_address_reports_the_string_form() {
     let mut raw = test_raw_config();
@@ -11295,22 +11405,23 @@ async fn get_configs_tun_inet4_address_reports_the_string_form() {
     let state = test_state(raw);
     assert_eq!(
         get_configs_json(&state).await["tun"]["inet4-address"],
-        serde_json::json!("10.9.0.1/30"),
-        "the list form must report its first entry as a string"
+        serde_json::json!(["10.9.0.1/30", "10.8.0.1/30"]),
+        "the list form is reported as a list"
     );
 
     let mut raw = test_raw_config();
     raw.tun = Some(serde_saphyr::from_str("enable: false\ninet4-address: []").unwrap());
     let state = test_state(raw);
     let tun = get_configs_json(&state).await["tun"].clone();
-    assert!(
-        tun.get("inet4-address").is_none(),
-        "[] is unset: the key must be absent, got {tun}"
+    assert_eq!(
+        tun["inet4-address"],
+        serde_json::json!(["198.18.0.1/30"]),
+        "[] is unset: mihomo's default address, got {tun}"
     );
 }
 
 /// PATCH accepts the list form too: the committed section keeps the
-/// spelling the client sent while `GET /configs` still reports a string.
+/// spelling the client sent while `GET /configs` reports a list.
 #[tokio::test]
 async fn patch_configs_tun_inet4_address_accepts_string_and_list_forms() {
     let _globals_lane = process_globals_lane().await;
@@ -11331,7 +11442,7 @@ async fn patch_configs_tun_inet4_address_accepts_string_and_list_forms() {
     );
     assert_eq!(
         get_configs_json(&state).await["tun"]["inet4-address"],
-        serde_json::json!("10.9.0.1/30"),
+        serde_json::json!(["10.9.0.1/30", "10.8.0.1/30"]),
     );
 
     let resp = patch_configs(
@@ -11342,7 +11453,7 @@ async fn patch_configs_tun_inet4_address_accepts_string_and_list_forms() {
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     assert_eq!(
         get_configs_json(&state).await["tun"]["inet4-address"],
-        serde_json::json!("10.7.0.1/30"),
+        serde_json::json!(["10.7.0.1/30"]),
     );
 }
 
@@ -11378,7 +11489,7 @@ async fn put_configs_tun_inet4_address_list_form_reports_the_string_form() {
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     assert_eq!(
         get_configs_json(&state).await["tun"]["inet4-address"],
-        serde_json::json!("10.9.0.1/30"),
+        serde_json::json!(["10.9.0.1/30"]),
     );
 }
 
@@ -11400,9 +11511,8 @@ async fn put_configs_force_garbage_inet4_address_never_reports_non_string() {
     for (payload, want) in [
         (put("[7]"), serde_json::Value::Null),
         (put("{a: 1}"), serde_json::Value::Null),
-        // A committed string reports verbatim — the contract is
-        // `string | absent`, not `valid CIDR | absent`.
-        (put("not-a-cidr"), serde_json::json!("not-a-cidr")),
+        // A committed string reports verbatim, as a one-entry list.
+        (put("not-a-cidr"), serde_json::json!(["not-a-cidr"])),
     ] {
         let resp = create_router(Arc::clone(&state))
             .oneshot(
@@ -11420,9 +11530,10 @@ async fn put_configs_force_garbage_inet4_address_never_reports_non_string() {
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         let tun = get_configs_json(&state).await["tun"].clone();
         if want.is_null() {
-            assert!(
-                tun.get("inet4-address").is_none(),
-                "an unreportable committed value must be absent, got {tun}"
+            assert_eq!(
+                tun["inet4-address"],
+                serde_json::json!(["198.18.0.1/30"]),
+                "an unreportable committed value falls back to the default, got {tun}"
             );
         } else {
             assert_eq!(tun["inet4-address"], want);
@@ -11493,8 +11604,8 @@ async fn patch_configs_tun_stack_commits_and_echoes() {
     );
     assert_eq!(
         get_configs_json(&state).await["tun"]["stack"],
-        "gvisor",
-        "GET /configs echoes the committed value"
+        "gVisor",
+        "GET /configs reports mihomo's canonical stack name"
     );
 
     // Turning TUN off while switching `stack` commits both keys and
@@ -11511,8 +11622,11 @@ async fn patch_configs_tun_stack_commits_and_echoes() {
     assert!(!tun.enable);
     assert_eq!(tun.stack, Some(serde_json::json!("system")));
     assert_eq!(
-        get_configs_json(&state).await["tun"],
-        serde_json::json!({"enable": false, "mtu": 1500, "stack": "system"}),
+        tun_view(
+            &get_configs_json(&state).await["tun"],
+            &["enable", "mtu", "stack"]
+        ),
+        serde_json::json!({"enable": false, "mtu": 1500, "stack": "System"}),
     );
 }
 

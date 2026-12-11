@@ -1383,6 +1383,10 @@ async fn get_configs_never_echoes_controller_tls_keys() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_string(resp).await;
     assert!(!body.contains("SECRET-KEY-MATERIAL"), "{body}");
-    assert!(!body.contains("private-key"), "{body}");
+    // mihomo's inert `tuic-server` object carries an empty `private-key`;
+    // only a non-empty value would be a leak.
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["tuic-server"]["private-key"], "", "{body}");
+    assert_eq!(body.matches("private-key").count(), 1, "{body}");
     assert!(!body.contains("external-controller-tls"), "{body}");
 }

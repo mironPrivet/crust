@@ -1305,8 +1305,41 @@ struct ConfigResponse {
     unified_delay: bool,
     /// `sniffer.enable`, under mihomo's name for it.
     sniffing: bool,
+    /// `null` when none are set (Go marshals a nil slice).
     #[serde(rename = "skip-auth-prefixes")]
-    skip_auth_prefixes: Vec<String>,
+    skip_auth_prefixes: Option<Vec<String>>,
+    /// Go-only keys below: a dashboard reads them and gets `undefined`
+    /// when they are missing. Defaults are mihomo's.
+    #[serde(rename = "lan-allowed-ips")]
+    lan_allowed_ips: Vec<String>,
+    #[serde(rename = "lan-disallowed-ips")]
+    lan_disallowed_ips: Option<Vec<String>>,
+    /// User names only, as mihomo reports them; never the passwords.
+    authentication: Option<Vec<String>>,
+    #[serde(rename = "inbound-tfo")]
+    inbound_tfo: bool,
+    #[serde(rename = "inbound-mptcp")]
+    inbound_mptcp: bool,
+    #[serde(rename = "tuic-server")]
+    tuic_server: serde_json::Value,
+    #[serde(rename = "ss-config")]
+    ss_config: String,
+    #[serde(rename = "vmess-config")]
+    vmess_config: String,
+    #[serde(rename = "geox-url")]
+    geox_url: serde_json::Value,
+    #[serde(rename = "geo-auto-update")]
+    geo_auto_update: bool,
+    #[serde(rename = "geo-update-interval")]
+    geo_update_interval: u64,
+    #[serde(rename = "geodata-mode")]
+    geodata_mode: bool,
+    #[serde(rename = "geodata-loader")]
+    geodata_loader: String,
+    #[serde(rename = "geosite-matcher")]
+    geosite_matcher: String,
+    #[serde(rename = "etag-support")]
+    etag_support: bool,
     #[serde(rename = "routing-mark")]
     routing_mark: u32,
     /// mihomo's top-level `interface-name` (issue #974) — the live global
@@ -1358,7 +1391,7 @@ struct ConfigResponse {
     /// The `tun:` section as mihomo reports it, for clients reading
     /// `tun.enable` rather than `tun-enable`: `enable` is the running
     /// state, the other keys echo the committed section.
-    tun: TunFields,
+    tun: serde_json::Value,
     /// The resolved `ntp:` section (issue #974).
     ntp: NtpFields,
 }
@@ -1382,10 +1415,8 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
         tproxy_port: raw.tproxy_port.unwrap_or(0),
         external_controller: raw.external_controller.clone(),
         allow_lan: raw.allow_lan.unwrap_or(false),
-        bind_address: raw
-            .bind_address
-            .clone()
-            .unwrap_or_else(|| "0.0.0.0".to_string()),
+        // mihomo's default is `*`.
+        bind_address: raw.bind_address.clone().unwrap_or_else(|| "*".to_string()),
         ipv6: meow_config::effective_ipv6(raw.ipv6),
         // The live setting, as mihomo reports `UnifiedDelay.Load()`.
         unified_delay: meow_proxy::health::unified_delay(),
@@ -1400,7 +1431,59 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
             || raw.tproxy_sni.unwrap_or(false),
             |s| s.enable.unwrap_or(false),
         ),
-        skip_auth_prefixes: raw.skip_auth_prefixes.clone().unwrap_or_default(),
+        skip_auth_prefixes: raw.skip_auth_prefixes.clone().filter(|p| !p.is_empty()),
+        lan_allowed_ips: raw
+            .lan_allowed_ips
+            .clone()
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| vec!["0.0.0.0/0".to_string(), "::/0".to_string()]),
+        lan_disallowed_ips: raw.lan_disallowed_ips.clone().filter(|p| !p.is_empty()),
+        authentication: raw
+            .authentication
+            .as_ref()
+            .filter(|users| !users.is_empty())
+            .map(|users| {
+                users
+                    .iter()
+                    .map(|u| {
+                        u.split_once(':')
+                            .map_or(u.as_str(), |(name, _)| name)
+                            .to_string()
+                    })
+                    .collect()
+            }),
+        inbound_tfo: false,
+        inbound_mptcp: false,
+        tuic_server: serde_json::json!({
+            "enable": false, "listen": "", "certificate": "", "private-key": "",
+            "ech-key": "", "mux-option": {"brutal": {"enabled": false}},
+        }),
+        ss_config: String::new(),
+        vmess_config: String::new(),
+        geox_url: reported_geox_url(&raw),
+        geo_auto_update: raw
+            .geodata
+            .as_ref()
+            .and_then(|g| g.auto_update)
+            .or(raw.geo_auto_update)
+            .unwrap_or(false),
+        geo_update_interval: u64::from(
+            raw.geodata
+                .as_ref()
+                .and_then(|g| g.auto_update_interval)
+                .or(raw.geo_update_interval)
+                .unwrap_or(24),
+        ),
+        geodata_mode: raw.geodata_mode.unwrap_or(false),
+        geodata_loader: raw
+            .geodata_loader
+            .clone()
+            .unwrap_or_else(|| "memconservative".to_string()),
+        geosite_matcher: raw
+            .geosite_matcher
+            .clone()
+            .unwrap_or_else(|| "succinct".to_string()),
+        etag_support: true,
         // The live mark (what outbound sockets carry), not the document's.
         routing_mark: meow_common::routing_mark(),
         // The live global interface binding likewise (issue #974).
@@ -1410,10 +1493,8 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
             .to_string(),
         // The live UA override likewise — what the next internal fetch or
         // latency probe actually sends (issue #974).
-        global_ua: meow_common::global_ua()
-            .as_deref()
-            .unwrap_or("")
-            .to_string(),
+        // mihomo reports the effective UA, default included.
+        global_ua: meow_common::effective_user_agent().to_string(),
         // Echo the committed value normalized, as the parsers resolve it:
         // `"none"`/`""`/whitespace report unset, case/space folds away.
         global_client_fingerprint: meow_config::proxy_parser::normalize_client_fingerprint(
@@ -1438,7 +1519,7 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
         store_selected: meow_config::resolve_profile(&raw).store_selected,
         store_fake_ip: meow_config::resolve_profile(&raw).store_fake_ip,
         tun_enable: tun_running,
-        tun: TunFields::reported(raw.tun.as_ref(), tun_running),
+        tun: reported_tun(raw.tun.as_ref(), tun_running),
         // The committed document always resolves — it passed admission;
         // the fallback keeps a hand-rolled test raw from failing the GET.
         ntp: meow_config::resolve_ntp(&raw).map_or(
@@ -1494,24 +1575,6 @@ struct TunFields {
 }
 
 impl TunFields {
-    /// What `GET /configs` reports for the committed section `tun` while
-    /// the listener is `running`.
-    fn reported(tun: Option<&RawTun>, running: bool) -> Self {
-        let tun = tun.cloned().unwrap_or_default();
-        Self {
-            enable: Some(running),
-            device: tun.device,
-            mtu: tun.mtu,
-            inet4_address: reported_inet4(tun.inet4_address),
-            inet6_address: tun.inet6_address,
-            auto_route: tun.auto_route,
-            outbound_interface: tun.outbound_interface,
-            dns_hijack: tun.dns_hijack,
-            udp_timeout: tun.udp_timeout,
-            stack: tun.stack,
-        }
-    }
-
     /// Merge the keys this patch carries over `tun`.
     fn merge_into(self, tun: &mut RawTun) {
         fn merge<T>(slot: &mut Option<T>, patched: Option<T>) {
@@ -1534,24 +1597,89 @@ impl TunFields {
     }
 }
 
-/// `GET /configs`'s `tun.inet4-address` is a plain CIDR string — or absent
-/// — no matter which spelling the committed `tun:` section uses: `RawTun`
-/// keeps the user's form, which may be mihomo's list (`[]netip.Prefix`).
-/// Reporting the first list entry — the one `parse_tun_config` assigns the
-/// device — restores the `string | absent` contract list-typed clients
-/// broke on; `[]` and `null` report absent, while `""` reports `""`,
-/// exactly as the `Option<String>` field behaved before.
-/// A client that echoes the report back through `PATCH /configs` commits
-/// the string spelling — the parsed address is identical, so the
-/// reconcile's parsed-`TunConfig` diff does not restart the listener.
-/// `inet6-address` keeps echoing its committed form: a raw `Value` there
-/// is its shipped contract, not a regression.
-fn reported_inet4(raw: Option<serde_json::Value>) -> Option<serde_json::Value> {
-    let first = match raw {
-        Some(serde_json::Value::Array(entries)) => entries.into_iter().next(),
-        other => other,
+/// The `tun` object `GET /configs` reports: mihomo's `LC.Tun` with its
+/// defaults (`gVisor`, hijack `0.0.0.0:53`, `198.18.0.1/30`, ...) under the
+/// committed section's values. `enable` is the running state. Address
+/// keys are lists, as in mihomo (`[]netip.Prefix`); a scalar spelling is
+/// wrapped, and an unreportable value falls back to the default.
+fn reported_tun(tun: Option<&RawTun>, running: bool) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let tun = tun.cloned().unwrap_or_default();
+    let prefixes = |raw: Option<Value>, default: &str| -> Value {
+        let list: Vec<Value> = match raw {
+            Some(Value::String(one)) => vec![Value::String(one)],
+            Some(Value::Array(many)) => many.into_iter().filter(Value::is_string).collect(),
+            _ => Vec::new(),
+        };
+        if list.is_empty() {
+            json!([default])
+        } else {
+            Value::Array(list)
+        }
     };
-    first.filter(serde_json::Value::is_string)
+    let stack = match tun
+        .stack
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("system") => "System",
+        Some("mixed") => "Mixed",
+        _ => "gVisor",
+    };
+    let auto_route = match tun.auto_route {
+        Some(RawAutoRoute::Enabled(on)) => on,
+        _ => true,
+    };
+    let mut out = json!({
+        "enable": running,
+        "device": tun.device.clone().unwrap_or_default(),
+        "stack": stack,
+        "dns-hijack": tun.dns_hijack.clone().unwrap_or_else(|| vec!["0.0.0.0:53".to_string()]),
+        "auto-route": auto_route,
+        "auto-detect-interface": tun
+            .auto_detect_interface
+            .as_ref()
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        "inet4-address": prefixes(tun.inet4_address, "198.18.0.1/30"),
+        "inet6-address": prefixes(tun.inet6_address, "fdfe:dcba:9876::1/126"),
+        "file-descriptor": 0,
+        "recvmsgx": true,
+    });
+    if let Some(mtu) = tun.mtu {
+        out["mtu"] = json!(mtu);
+    }
+    if let Some(timeout) = tun.udp_timeout {
+        out["udp-timeout"] = json!(timeout);
+    }
+    out
+}
+
+/// `geox-url` as mihomo reports it: the configured download URLs over its
+/// own defaults.
+fn reported_geox_url(raw: &RawConfig) -> serde_json::Value {
+    let geox = raw.geox_url.as_ref();
+    let urls = raw.geodata.as_ref().and_then(|g| g.url.as_ref());
+    let base = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest";
+    serde_json::json!({
+        "geo-ip": geox
+            .and_then(|g| g.geoip.clone())
+            .unwrap_or_else(|| format!("{base}/geoip.dat")),
+        "mmdb": urls
+            .and_then(|u| u.mmdb.clone())
+            .or_else(|| geox.and_then(|g| g.mmdb.clone()))
+            .unwrap_or_else(|| format!("{base}/geoip.metadb")),
+        "asn": urls
+            .and_then(|u| u.asn.clone())
+            .or_else(|| geox.and_then(|g| g.asn.clone()))
+            .unwrap_or_else(|| format!("{base}/GeoLite2-ASN.mmdb")),
+        "geo-site": urls
+            .and_then(|u| u.geosite.clone())
+            .or_else(|| geox.and_then(|g| g.geosite.clone()))
+            .unwrap_or_else(|| format!("{base}/geosite.dat")),
+    })
 }
 
 #[derive(Deserialize)]
