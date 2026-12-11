@@ -6306,7 +6306,29 @@ fn collect_geo_scan_lines(
 /// the `country.mmdb` a mihomo GUI copies into the home directory is used
 /// rather than downloaded again.
 pub fn default_geoip_path() -> PathBuf {
-    existing_or_first(&meow_config_dir(), &["Country.mmdb"])
+    geoip_path_in(&meow_config_dir())
+}
+
+/// mihomo's `constant.Path.MMDB()` (`constant/path.go`): the first file of
+/// the home directory, in sorted-name order, whose name equals
+/// `Country.mmdb`, `geoip.db` or `geoip.metadb` ignoring case. When none
+/// exists the download target is `Country.mmdb` (crust's default URL is the
+/// MetaCubeX `country.mmdb`; mihomo itself fetches `geoip.metadb`, which
+/// this reader also understands).
+fn geoip_path_in(dir: &Path) -> PathBuf {
+    const NAMES: [&str; 3] = ["Country.mmdb", "geoip.db", "geoip.metadb"];
+    let mut files: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| dir.join(name).is_file())
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .find(|name| NAMES.iter().any(|want| name.eq_ignore_ascii_case(want)))
+        .map_or_else(|| dir.join(NAMES[0]), |name| dir.join(name))
 }
 
 /// Default path for the GeoLite2-ASN MMDB. Same discovery chain as GeoIP,
@@ -6343,7 +6365,10 @@ fn existing_or_first(dir: &Path, names: &[&str]) -> PathBuf {
 /// Uses `geosite.dat` since upstream MetaCubeX stopped publishing the `.mrs`
 /// release artifact; the loader transparently accepts either format.
 pub fn default_geosite_path() -> PathBuf {
-    meow_config_dir().join("geosite.dat")
+    // mihomo's `GeoSite()` matches `GeoSite.dat` ignoring case, which is the
+    // spelling its own downloader writes — reuse that file, never fetch a
+    // second `geosite.dat` next to it.
+    existing_or_first(&meow_config_dir(), &["geosite.dat", "GeoSite.dat"])
 }
 
 /// Return the meow home directory.
@@ -16238,6 +16263,76 @@ mod default_geo_path_tests {
 
     fn touch(dir: &Path, name: &str) {
         std::fs::write(dir.join(name), b"mmdb").unwrap();
+    }
+
+    /// GEO-01: mihomo's `MMDB()` takes `Country.mmdb`, `geoip.db` or
+    /// `geoip.metadb` (any case), first in sorted order — a lone
+    /// `geoip.metadb` (what mihomo itself downloads) must be found instead
+    /// of triggering a `country.mmdb` download.
+    #[test]
+    fn geoip_discovery_follows_mihomo_mmdb_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(geoip_path_in(dir.path()), dir.path().join("Country.mmdb"));
+        touch(dir.path(), "geoip.metadb");
+        assert_eq!(geoip_path_in(dir.path()), dir.path().join("geoip.metadb"));
+        touch(dir.path(), "GeoIP.db");
+        // Sorted byte order: `GeoIP.db` < `geoip.metadb`.
+        assert_eq!(geoip_path_in(dir.path()), dir.path().join("GeoIP.db"));
+        touch(dir.path(), "country.mmdb");
+        assert_eq!(geoip_path_in(dir.path()), dir.path().join("GeoIP.db"));
+        std::fs::remove_file(dir.path().join("GeoIP.db")).unwrap();
+        assert_eq!(geoip_path_in(dir.path()), dir.path().join("country.mmdb"));
+        // Files mihomo does not consider (`geoip.dat` is the geodata-mode DAT).
+        let other = tempfile::tempdir().unwrap();
+        touch(other.path(), "geoip.dat");
+        assert_eq!(geoip_path_in(other.path()), other.path().join("Country.mmdb"));
+    }
+
+    /// GEO-01 end to end: a `Meta-geoip0` `geoip.metadb` alone in the home
+    /// directory serves `GEOIP` rules — the parser context builds from it
+    /// and the downloader has nothing to fetch.
+    #[test]
+    fn geoip_metadb_alone_serves_geoip_rules_without_download() {
+        let hex = "0000110000140000000000000000000000000000000042636e0204427573426a70abcdef4d61784d696e642e636f6de95b62696e6172795f666f726d61745f6d616a6f725f76657273696f6ea1025b62696e6172795f666f726d61745f6d696e6f725f76657273696f6ea04b6275696c645f65706f63680102014d64617461626173655f747970654b4d6574612d67656f6970304b6465736372697074696f6ee04a69705f76657273696f6ea104496c616e67756167657300044a6e6f64655f636f756e74c1014b7265636f72645f73697a65a118";
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("geoip.metadb"), bytes).unwrap();
+        let path = geoip_path_in(dir.path());
+        assert_eq!(path, dir.path().join("geoip.metadb"));
+        assert!(path.exists(), "an existing file means no download");
+        let raw: raw::RawConfig =
+            crate::parse_raw_yaml("rules:\n  - GEOIP,CN,DIRECT\n  - MATCH,DIRECT\n").unwrap();
+        let ctx = build_parser_context_at(
+            &raw,
+            &path,
+            &dir.path().join("GeoLite2-ASN.mmdb"),
+            &[],
+            None,
+            &Default::default(),
+        )
+        .expect("metadb must load");
+        let cn = ctx.geoip.expect("geoip index").ranges_for("CN");
+        assert!(cn.contains("10.1.2.3".parse().unwrap()));
+        assert!(!cn.contains("200.1.2.3".parse().unwrap()));
+    }
+
+    /// With only `GeoSite.dat` present the download target is that file, so
+    /// nothing is fetched.
+    #[test]
+    fn geosite_target_reuses_mihomo_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            existing_or_first(dir.path(), &["geosite.dat", "GeoSite.dat"]),
+            dir.path().join("geosite.dat")
+        );
+        touch(dir.path(), "GeoSite.dat");
+        assert_eq!(
+            existing_or_first(dir.path(), &["geosite.dat", "GeoSite.dat"]),
+            dir.path().join("GeoSite.dat")
+        );
     }
 
     #[test]

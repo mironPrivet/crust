@@ -310,21 +310,44 @@ impl FallbackFilter {
                     if is_lan_ip(*addr) {
                         continue;
                     }
-                    let code = reader
-                        .lookup(*addr)
-                        .ok()
-                        .and_then(|r| r.decode::<maxminddb::geoip2::Country>().ok())
-                        .flatten()
-                        .and_then(|record| record.country.iso_code);
-                    match code {
-                        Some(c) if c.eq_ignore_ascii_case(self.geoip_code.as_str()) => {}
-                        _ => return true,
+                    if !geoip_record_has_code(reader, *addr, self.geoip_code.as_str()) {
+                        return true;
                     }
                 }
             }
         }
         false
     }
+}
+
+/// Whether `addr`'s record in `reader` names `code`. Handles the three
+/// database shapes mihomo's `IPReader.LookupCode` does: MaxMind
+/// (`country.iso_code`), `sing-geoip` (the record is the code) and
+/// `Meta-geoip0` (`geoip.metadb`: a code or a list of codes).
+fn geoip_record_has_code(
+    reader: &maxminddb::Reader<Vec<u8>>,
+    addr: std::net::IpAddr,
+    code: &str,
+) -> bool {
+    let Ok(result) = reader.lookup(addr) else {
+        return false;
+    };
+    if matches!(
+        reader.metadata.database_type.as_str(),
+        "Meta-geoip0" | "sing-geoip"
+    ) {
+        if let Ok(Some(one)) = result.decode::<String>() {
+            return one.eq_ignore_ascii_case(code);
+        }
+        return matches!(
+            result.decode::<Vec<String>>(),
+            Ok(Some(many)) if many.iter().any(|c| c.eq_ignore_ascii_case(code))
+        );
+    }
+    matches!(
+        result.decode::<maxminddb::geoip2::Country>(),
+        Ok(Some(record)) if record.country.iso_code.is_some_and(|c| c.eq_ignore_ascii_case(code))
+    )
 }
 
 /// Mirrors Go mihomo `GEOIP.isLan` (`rules/common/geoip.go`): private,
