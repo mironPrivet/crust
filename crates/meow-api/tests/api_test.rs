@@ -8105,73 +8105,49 @@ fn test_state_with_hosts_entry() -> Arc<AppState> {
     })
 }
 
-/// POST /dns/query resolves a hosts-trie entry and returns the IP in the
-/// `answer` field.
-#[tokio::test]
-async fn post_dns_query_returns_known_host() {
-    let state = test_state_with_hosts_entry();
-    let app = create_router(state);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/dns/query")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(r#"{"name":"test.local"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let json = body_json(resp).await;
-    assert_eq!(json["name"], "test.local");
-    assert_eq!(json["answer"], "192.0.2.1");
-}
-
-/// POST /dns/query for an unknown name returns `answer: null`.
-#[tokio::test]
-async fn post_dns_query_unknown_name_returns_null_answer() {
-    // Keep this no-answer case upstream-free: intercepted DNS can synthesize
-    // an address even for .invalid.
-    let state = test_state_with_hosts_entry();
-    let app = create_router(state);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/dns/query")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(r#"{"name":"no-such-host.invalid"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let json = body_json(resp).await;
-    assert_eq!(json["name"], "no-such-host.invalid");
-    assert!(json["answer"].is_null());
-}
-
-/// GET /dns/query?name=test.local resolves via the hosts trie.
-#[tokio::test]
-async fn get_dns_query_returns_known_host() {
-    let state = test_state_with_hosts_entry();
-    let app = create_router(state);
-    let resp = app
-        .oneshot(
-            Request::get("/dns/query?name=test.local")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let json = body_json(resp).await;
-    assert_eq!(json["Status"], 0);
-    assert_eq!(json["Question"][0]["Name"], "test.local.");
-    assert_eq!(json["Answer"][0]["data"], "192.0.2.1");
-    // mihomo reports the TTL of the answer it relays; a hosts entry's is 10.
-    assert_eq!(json["Answer"][0]["TTL"], 10);
+fn dns_state_with_upstream(upstream_addr: std::net::SocketAddr) -> Arc<AppState> {
+    let resolver = Arc::new(Resolver::new(
+        vec![upstream_addr],
+        vec![],
+        DnsMode::Normal,
+        DomainTrie::new(),
+        true,
+        true,
+    ));
+    let tunnel = Tunnel::new(resolver);
+    let mut raw = test_raw_config();
+    raw.dns = Some(serde_saphyr::from_str("enable: true").unwrap());
+    let meow_config::RebuildResult {
+        proxies,
+        rules,
+        sub_rules,
+        ..
+    } = meow_config::rebuild_from_raw(&raw).unwrap();
+    tunnel.update_proxies(proxies, Default::default());
+    tunnel.update_rules_with_sub_rules(rules, sub_rules);
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.yaml").to_str().unwrap().to_string();
+    std::mem::forget(dir);
+    Arc::new(AppState {
+        tunnel,
+        secret: None,
+        config_path: Some(config_path),
+        raw_config: Arc::new(RwLock::new(raw)),
+        log_tx: test_log_tx(),
+        proxy_providers: Arc::new(DashMap::new()),
+        provider_dialer_registry: Default::default(),
+        ntp_reconcile: None,
+        rule_providers: Arc::new(RwLock::new(HashMap::new())),
+        rule_provider_refresh: Default::default(),
+        proxy_provider_refresh: Default::default(),
+        listeners: vec![],
+        external_ui: None,
+        traffic_feed: Default::default(),
+        dns_server: Default::default(),
+        ui_storage: Default::default(),
+        listener_gate: None,
+        cors: Default::default(),
+    })
 }
 
 /// GET /dns/query with a non-address `type` relays the upstream `Message`
@@ -8233,48 +8209,7 @@ async fn get_dns_query_txt_relays_upstream_sections_and_flags() {
             .unwrap();
     });
 
-    let resolver = Arc::new(Resolver::new(
-        vec![upstream_addr],
-        vec![],
-        DnsMode::Normal,
-        DomainTrie::new(),
-        true,
-        true,
-    ));
-    let tunnel = Tunnel::new(resolver);
-    let mut raw = test_raw_config();
-    raw.dns = Some(serde_saphyr::from_str("enable: true").unwrap());
-    let meow_config::RebuildResult {
-        proxies,
-        rules,
-        sub_rules,
-        ..
-    } = meow_config::rebuild_from_raw(&raw).unwrap();
-    tunnel.update_proxies(proxies, Default::default());
-    tunnel.update_rules_with_sub_rules(rules, sub_rules);
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.yaml").to_str().unwrap().to_string();
-    std::mem::forget(dir);
-    let state = Arc::new(AppState {
-        tunnel,
-        secret: None,
-        config_path: Some(config_path),
-        raw_config: Arc::new(RwLock::new(raw)),
-        log_tx: test_log_tx(),
-        proxy_providers: Arc::new(DashMap::new()),
-        provider_dialer_registry: Default::default(),
-        ntp_reconcile: None,
-        rule_providers: Arc::new(RwLock::new(HashMap::new())),
-        rule_provider_refresh: Default::default(),
-        proxy_provider_refresh: Default::default(),
-        listeners: vec![],
-        external_ui: None,
-        traffic_feed: Default::default(),
-        dns_server: Default::default(),
-        ui_storage: Default::default(),
-        listener_gate: None,
-        cors: Default::default(),
-    });
+    let state = dns_state_with_upstream(upstream_addr);
 
     let resp = create_router(state)
         .oneshot(
@@ -8294,7 +8229,7 @@ async fn get_dns_query_txt_relays_upstream_sections_and_flags() {
     assert_eq!(json["AD"], true, "upstream AD relayed");
     assert_eq!(json["Question"][0]["Name"], "api.test.");
     assert_eq!(json["Question"][0]["Qtype"], 16);
-    assert_eq!(json["Answer"][0]["data"], "api-relay");
+    assert_eq!(json["Answer"][0]["data"], "\"api-relay\"");
     assert_eq!(json["Answer"][0]["TTL"], 60);
     assert_eq!(
         json["Authority"][0]["type"], 6,
@@ -8326,7 +8261,7 @@ async fn get_dns_query_txt_without_upstream_returns_500() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let json = body_json(resp).await;
-    assert_eq!(json["message"], "DNS query failed");
+    assert_eq!(json["message"], "all DNS requests failed");
 }
 
 // ── DNS cache flush ───────────────────────────────────────────────
@@ -14611,4 +14546,122 @@ async fn connections_expose_client_fingerprint_and_mlkem_diagnostics() {
         .expect("plain conn present");
     assert!(plain_conn.get("clientFingerprint").is_none());
     assert!(plain_conn.get("fingerprintMlKem").is_none());
+}
+
+/// `GET /dns/query` answers an A query from the upstream's own message
+/// (Go's `queryDNS` never consults the hosts table), lists the SOA in
+/// `Authority` on NXDOMAIN, and rejects a lowercase type and a bad name
+/// with Go's status codes and texts.
+#[tokio::test]
+async fn get_dns_query_a_nxdomain_and_errors_match_go() {
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::{Name, RData, Record};
+    use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let Ok((len, peer)) = upstream.recv_from(&mut buf).await else {
+                return;
+            };
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            let qname = request.queries[0].name.clone();
+            let mut response =
+                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+            response.add_queries(request.queries.iter().cloned());
+            response.metadata.recursion_available = true;
+            response.metadata.recursion_desired = true;
+            if qname.to_utf8().starts_with("nx.") {
+                response.metadata.response_code = ResponseCode::NXDomain;
+                response.add_authority(Record::from_rdata(
+                    Name::from_ascii("up.test.").unwrap(),
+                    60,
+                    RData::SOA(hickory_proto::rr::rdata::SOA::new(
+                        Name::from_ascii("ns.up.test.").unwrap(),
+                        Name::from_ascii("h.up.test.").unwrap(),
+                        1,
+                        2,
+                        3,
+                        4,
+                        5,
+                    )),
+                ));
+            } else {
+                response.add_answer(Record::from_rdata(
+                    qname,
+                    120,
+                    RData::A(hickory_proto::rr::rdata::A::new(1, 2, 3, 4)),
+                ));
+            }
+            let _ = upstream.send_to(&response.to_bytes().unwrap(), peer).await;
+        }
+    });
+    let state = dns_state_with_upstream(upstream_addr);
+    let get = |uri: &'static str| {
+        let app = create_router(Arc::clone(&state));
+        async move {
+            let resp = app
+                .oneshot(Request::get(uri).body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            (resp.status(), body_json(resp).await)
+        }
+    };
+
+    let (status, json) = get("/dns/query?name=host-a.test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["Status"], 0);
+    assert_eq!(json["Answer"][0]["data"], "1.2.3.4");
+    assert_eq!(json["Answer"][0]["name"], "host-a.test.");
+    assert_eq!(json["Answer"][0]["type"], 1);
+    assert_eq!(json["Answer"][0]["TTL"], 120);
+    assert_eq!(json["Question"][0]["Qclass"], 1);
+    assert_eq!(json["RD"], true);
+    assert_eq!(json["RA"], true);
+
+    // Empty name: the root, still a 200.
+    let (status, json) = get("/dns/query").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["Question"][0]["Name"], ".");
+
+    // NXDOMAIN keeps the rcode and the SOA.
+    let (_, json) = get("/dns/query?name=nx.up.test").await;
+    assert_eq!(json["Status"], 3);
+    assert!(json.get("Answer").is_none());
+    assert_eq!(json["Authority"][0]["type"], 6);
+    assert_eq!(
+        json["Authority"][0]["data"],
+        "ns.up.test. h.up.test. 1 2 3 4 5"
+    );
+
+    // Names print in miekg's escaped form.
+    let (_, json) = get("/dns/query?name=a%20b.test").await;
+    assert_eq!(json["Question"][0]["Name"], "a\\ b.test.");
+
+    // Type names are case-sensitive; unknown ones are a 400.
+    let (status, json) = get("/dns/query?name=host-a.test&type=a").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json["message"], "invalid query type");
+
+    // An unpackable name is Go's 500 "bad rdata".
+    let (status, json) = get("/dns/query?name=a..b").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        json["message"],
+        "all DNS requests failed, first error: dns: bad rdata"
+    );
+
+    // POST is not a registered method: 405 with `Allow: GET`.
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::post("/dns/query?name=a.test")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(resp.headers()["allow"], "GET");
 }

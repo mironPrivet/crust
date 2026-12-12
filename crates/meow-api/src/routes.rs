@@ -648,7 +648,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
                 .delete(crate::storage::delete_storage),
         )
         .route("/dns/results", get(get_dns_results))
-        .route("/dns/query", get(dns_query_get).post(dns_query))
+        .route("/dns/query", get(dns_query_get))
         .route("/cache/dns/flush", post(flush_dns_cache))
         .route("/cache/fakeip/flush", post(flush_fakeip_cache))
         .route("/network/changed", post(network_changed))
@@ -2501,13 +2501,6 @@ async fn get_statistics(State(state): State<Arc<AppState>>) -> Json<StatisticsRe
 }
 
 #[derive(Deserialize)]
-struct DnsQueryRequest {
-    name: String,
-    #[serde(rename = "type")]
-    qtype: Option<String>,
-}
-
-#[derive(Deserialize)]
 struct DnsResultsQuery {
     search: Option<String>,
     limit: Option<usize>,
@@ -2542,21 +2535,13 @@ async fn get_dns_results(
     Json(results)
 }
 
-async fn dns_query(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<DnsQueryRequest>,
-) -> Json<serde_json::Value> {
-    let resolver = state.tunnel.resolver();
-    let result = resolver.resolve_ip(&body.name).await.ok().flatten();
-    let _ = body.qtype;
-    Json(serde_json::json!({ "name": body.name, "answer": result.map(|ip| ip.to_string()) }))
-}
-
-// upstream: hub/route/dns.go — GET alias added alongside existing POST.
-// Class B per ADR-0002: POST kept for back-compat; GET matches upstream's current form.
+/// `GET /dns/query` — mihomo's `queryDNS` (`hub/route/dns.go`). Like Go it
+/// asks the resolver's nameserver pools directly: hosts entries and fake-IP
+/// synthesis belong to the DNS server in front of the resolver, not to this
+/// route, so an answer is always the upstream's own `Message`.
 async fn dns_query_get(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<DnsQueryRequest>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
     let enabled = state
         .raw_config
@@ -2565,127 +2550,47 @@ async fn dns_query_get(
         .as_ref()
         .is_some_and(|dns| dns.enable.unwrap_or(false));
     if !enabled {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"message": "DNS section is disabled"})),
-        )
-            .into_response();
+        return msg_err(StatusCode::INTERNAL_SERVER_ERROR, "DNS section is disabled");
     }
-
-    use hickory_proto::rr::RecordType;
-    let qtype_text = params
-        .qtype
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("A")
-        .to_ascii_uppercase();
-    let Ok(record_type) = qtype_text.parse::<RecordType>() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"message": "invalid query type"})),
-        )
-            .into_response();
+    // `r.URL.Query().Get`: the first value of a repeated key.
+    let first = |key: &str| {
+        params
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
     };
-
-    let resolver = state.tunnel.resolver();
-    let fqdn = if params.name.ends_with('.') {
-        params.name.clone()
-    } else {
-        format!("{}.", params.name)
+    let name = first("name");
+    let qtype_text = Some(first("type")).filter(|t| !t.is_empty()).unwrap_or("A");
+    let Some(code) = crate::dns_query::string_to_type(qtype_text) else {
+        return msg_err(StatusCode::BAD_REQUEST, "invalid query type");
     };
-    let question = serde_json::json!({
-        "Name": fqdn,
-        "Qtype": u16::from(record_type),
-        "Qclass": 1,
-    });
-
-    let mut response = serde_json::Map::new();
-    response.insert("Status".into(), 0.into());
-    response.insert("Question".into(), serde_json::Value::Array(vec![question]));
-    response.insert("TC".into(), false.into());
-    response.insert("RD".into(), true.into());
-    response.insert("RA".into(), true.into());
-    response.insert("AD".into(), false.into());
-    response.insert("CD".into(), false.into());
-
-    if matches!(record_type, RecordType::A | RecordType::AAAA) {
-        let (ips, ttl) = resolver
-            .lookup_family_with_ttl(&params.name, matches!(record_type, RecordType::AAAA))
-            .await
-            .map_or((Vec::new(), 0), |(ips, ttl)| {
-                (ips, ttl.as_secs().min(u64::from(u32::MAX)))
-            });
-        let answers: Vec<_> = ips
-            .into_iter()
-            .map(|ip| {
-                serde_json::json!({
-                    "name": fqdn,
-                    "type": u16::from(record_type),
-                    "TTL": ttl,
-                    "data": ip.to_string(),
-                })
-            })
-            .collect();
-        if !answers.is_empty() {
-            response.insert("Answer".into(), serde_json::Value::Array(answers));
-        }
-    } else if let Some(message) = {
-        let Ok(query_name) = fqdn.parse::<hickory_proto::rr::Name>() else {
-            return (
+    let record_type = hickory_proto::rr::RecordType::from(code);
+    let query_name = match crate::dns_query::parse_query_name(name) {
+        Ok(n) => n,
+        Err(crate::dns_query::NameError::BadRdata) => {
+            return msg_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"message": "DNS query failed"})),
+                "all DNS requests failed, first error: dns: bad rdata",
             )
-                .into_response();
-        };
-        resolver
-            .forward_generic(&params.name, &query_name, record_type)
-            .await
-    } {
-        let metadata = &message.metadata;
-        response.insert("Status".into(), u16::from(metadata.response_code).into());
-        response.insert("TC".into(), metadata.truncation.into());
-        response.insert("RD".into(), metadata.recursion_desired.into());
-        response.insert("RA".into(), metadata.recursion_available.into());
-        response.insert("AD".into(), metadata.authentic_data.into());
-        response.insert("CD".into(), metadata.checking_disabled.into());
-        insert_dns_records(&mut response, "Answer", &message.answers);
-        insert_dns_records(&mut response, "Authority", &message.authorities);
-        insert_dns_records(&mut response, "Additional", &message.additionals);
-    } else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"message": "DNS query failed"})),
-        )
-            .into_response();
-    }
-
-    Json(serde_json::Value::Object(response)).into_response()
-}
-
-fn insert_dns_records(
-    target: &mut serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    records: &[hickory_proto::rr::Record],
-) {
-    if records.is_empty() {
-        return;
-    }
-    target.insert(
-        key.to_string(),
-        serde_json::Value::Array(
-            records
-                .iter()
-                .map(|record| {
-                    serde_json::json!({
-                        "name": record.name.to_string(),
-                        "type": u16::from(record.record_type()),
-                        "TTL": record.ttl,
-                        "data": record.data.to_string(),
-                    })
-                })
-                .collect(),
-        ),
-    );
+        }
+        Err(crate::dns_query::NameError::TooLong) => {
+            return msg_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "context deadline exceeded",
+            )
+        }
+    };
+    let domain = name.trim_end_matches('.');
+    let Some(message) = state
+        .tunnel
+        .resolver()
+        .forward_generic(domain, &query_name, record_type)
+        .await
+    else {
+        return msg_err(StatusCode::INTERNAL_SERVER_ERROR, "all DNS requests failed");
+    };
+    Json(crate::dns_query::render(&message, &query_name, record_type)).into_response()
 }
 
 async fn flush_dns_cache(State(state): State<Arc<AppState>>) -> StatusCode {

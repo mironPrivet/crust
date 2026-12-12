@@ -134,7 +134,7 @@ The following routes are retained and do not collide with the mihomo surface:
 - rule CRUD extensions on `/rules`, including `POST /rules/append`
   (`{"rule": "<line>"}`: one line after the config's rules; a line that
   fails to parse answers 400 naming it rather than a silent 204)
-- `GET /dns/results` and `POST /dns/query`
+- `GET /dns/results` (`POST /dns/query` is gone: mihomo answers 405)
 - `GET /listeners`: active listeners (`name`, `type`, `port`, `listen`);
   tproxy entries also report `firewall`/`udp`/`udp-timeout`, and a
   multi-address `type: anytls` or `type: vless` entry reports every bind
