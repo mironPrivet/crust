@@ -579,8 +579,8 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
     (
         "crates/meow-listener/src/socks5_udp.rs",
         "UdpSocket::bind(",
-        1,
-        "inbound SOCKS5 UDP relay socket facing the client",
+        2,
+        "inbound SOCKS5 UDP sockets facing the client: the per-association relay and the shared listener-port hub (LS-07a)",
     ),
     (
         "crates/meow-tunnel/src/app_lookup.rs",
