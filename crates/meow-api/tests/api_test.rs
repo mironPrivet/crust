@@ -13466,6 +13466,31 @@ fn put_configs_warns_on_unknown_keys() {
 
 // ─── Named `type: tun` listeners (spec §3) ─────────────────────────────
 
+/// Owner decision (CF-05..08): a repairable candidate is accepted with the
+/// same `204` Go-shaped answer a clean one gets; the repairs apply to the
+/// in-memory document only (`config repaired:` warnings go to the log, no
+/// extra header or body).
+#[tokio::test]
+async fn put_configs_accepts_a_repairable_candidate_with_the_usual_status() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let resp = put_configs_payload(
+        &state,
+        "mode: rule\nproxies:\n  - {name: ok, type: direct}\n  - {name: bad, type: nosuch}\n\
+         proxy-groups:\n  - {name: g, type: Select, proxies: [ok, bad, ghost]}\n\
+         rules:\n  - DOMAIN,a.test,nonexist\n  - FOO,bar,DIRECT\n  - MATCH,g\n",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(resp.headers().get("x-config-warnings").is_none());
+    let raw = state.raw_config.read();
+    let g = &raw.proxy_groups.as_deref().unwrap()[0];
+    assert_eq!(g.group_type, "select");
+    assert_eq!(g.proxies.as_deref().unwrap(), ["ok"]);
+    assert_eq!(raw.proxies.as_deref().unwrap().len(), 1);
+}
+
 /// PUT a base64 YAML payload into `/configs`; `query` carries `?force`
 /// & friends.
 async fn put_configs_payload(

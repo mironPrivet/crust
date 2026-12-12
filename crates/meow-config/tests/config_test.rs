@@ -4960,7 +4960,8 @@ mod ntp_resolution {
     #[test]
     fn ntp_declared_global_static_leaf_binding_decides() {
         let check = |yaml: &str| {
-            let raw = meow_config::parse_raw_yaml(yaml).unwrap();
+            // Unrepaired document: pins the mirror's verdict on the raw text.
+            let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
             let ntp = meow_config::resolve_ntp(&raw).unwrap();
             meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
         };
@@ -5473,14 +5474,11 @@ proxies:
     connect-timeout: fast
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    // An unsupported or missing type is hidden; a supported type with bad
-    // fields still binds as a dead placeholder.
+    // An unsupported or missing type is kept out of the proxy set (CF-08:
+    // rules naming it become REJECT, groups lose the member); a supported
+    // type with bad fields still binds as a dead placeholder.
     assert!(!config.proxies.contains_key("unknown-type"));
-    assert_dead_placeholder(
-        &config,
-        "missing-type",
-        meow_common::AdapterType::Unavailable,
-    );
+    assert!(!config.proxies.contains_key("missing-type"));
     assert_dead_placeholder(&config, "bad-direct", meow_common::AdapterType::Unavailable);
 }
 

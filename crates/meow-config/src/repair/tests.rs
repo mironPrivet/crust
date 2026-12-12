@@ -302,3 +302,62 @@ fn group_scalar_defects_report_the_file_line() {
     );
     assert!(log.contains("config.yaml:8:"), "{log}");
 }
+
+#[test]
+fn proxy_entries_that_cannot_work_leave_the_set_and_dependents_are_repaired() {
+    install_global_discard_subscriber();
+    let cap = WarnCapture::start();
+    let raw = crate::parse_raw_yaml_from(
+        "proxies:\n  - {name: ok, type: direct}\n  - {name: bogus, type: nosuch}\n  - {name: nt}\n  - {name: nosrv, type: ss, port: 1, cipher: aes-128-gcm, password: x}\n  - {name: noport, type: socks5, server: 1.1.1.1}\nproxy-groups:\n  - {name: g, type: select, proxies: [ok, bogus, nosrv]}\n  - {name: only-bad, type: select, proxies: [bogus, noport]}\nrules:\n  - DOMAIN,a.test,bogus\n  - DOMAIN,b.test,only-bad\n  - MATCH,ok\n",
+        Some("c.yaml"),
+    )
+    .unwrap();
+    let log = cap.take();
+    assert_eq!(proxy_names(&raw), ["ok"]);
+    assert_eq!(group_of(&raw, "g").proxies.unwrap(), ["ok"]);
+    assert_eq!(group_of(&raw, "only-bad").proxies.unwrap(), ["REJECT"]);
+    for needle in [
+        "proxy \"bogus\" (proxies[1]): unknown proxy type \"nosuch\" -> entry kept OUT",
+        "proxy \"nt\" (proxies[2]): missing/non-string `type`",
+        "proxy \"nosrv\" (proxies[3], type \"ss\"): mandatory `server` missing",
+        "proxy \"noport\" (proxies[4], type \"socks5\"): mandatory `port` missing",
+        "member \"bogus\" names no proxy, group or built-in -> dropped",
+    ] {
+        assert!(log.contains(needle), "wanted {needle}\n{log}");
+    }
+    // the rules are repaired at build time against the built set
+    let r = crate::rebuild_from_raw(&raw).expect("builds");
+    assert_eq!(r.rules[0].adapter(), "REJECT");
+}
+
+#[test]
+fn proxy_value_case_and_space_repairs() {
+    let (raw, log) = load(
+        "proxies:\n  - {name: a, type: SS, server: ' 1.2.3.4 ', port: 8388, cipher: AES-128-GCM, password: x}\n  - {name: b, type: vless, server: h, port: 443, uuid: ' 11111111-1111-1111-1111-111111111111 ', network: WS}\n",
+    );
+    let ps = raw.proxies.unwrap();
+    assert_eq!(ps[0]["type"], "ss");
+    assert_eq!(ps[0]["server"], "1.2.3.4");
+    assert_eq!(ps[0]["cipher"], "aes-128-gcm");
+    assert_eq!(ps[1]["uuid"], "11111111-1111-1111-1111-111111111111");
+    assert_eq!(ps[1]["network"], "ws");
+    assert!(log.contains("`type` \"SS\" -> \"ss\""), "{log}");
+    assert!(
+        log.contains("`cipher` \"AES-128-GCM\" -> \"aes-128-gcm\""),
+        "{log}"
+    );
+}
+
+#[test]
+fn unparseable_known_type_stays_a_fail_closed_placeholder_and_t_lists_it() {
+    // ss with a cipher nothing implements: loads (placeholder), warns.
+    install_global_discard_subscriber();
+    let cap = WarnCapture::start();
+    let raw = crate::parse_raw_yaml(
+        "proxies:\n  - {name: a, type: ss, server: 1.1.1.1, port: 1, cipher: nope, password: x}\nrules:\n  - MATCH,a\n",
+    )
+    .unwrap();
+    let r = crate::rebuild_from_raw(&raw).expect("must start");
+    assert!(!r.proxies["a"].alive(), "fail-closed placeholder");
+    assert!(cap.take().contains("failed to parse"));
+}

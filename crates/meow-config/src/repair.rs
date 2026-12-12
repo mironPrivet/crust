@@ -147,11 +147,89 @@ fn repair_proxy_names(raw: &mut RawConfig, cx: &mut Cx<'_>) {
         // never lets a broken later duplicate shadow a live earlier one).
         let unique = name.clone();
         p.insert("name".into(), serde_json::Value::String(unique.clone()));
-        repair_proxy_values(&mut p, &unique, cx);
+        match p.get("type") {
+            Some(serde_json::Value::String(t)) => {
+                let folded = t.trim().to_ascii_lowercase();
+                if !KNOWN_PROXY_TYPES.contains(&folded.as_str()) {
+                    cx.fix(format!(
+                        "proxy {unique:?} (proxies[{i}]): unknown proxy type {t:?} -> entry kept \
+                         OUT of the proxy set; groups naming it lose that member, rules naming \
+                         it become REJECT"
+                    ));
+                    continue;
+                }
+                if folded != *t {
+                    cx.fix(format!(
+                        "proxy {unique:?}: `type` {t:?} -> {folded:?} (whitespace/case normalized)"
+                    ));
+                    p.insert("type".into(), serde_json::Value::String(folded));
+                }
+            }
+            _ => {
+                cx.fix(format!(
+                    "proxy {unique:?} (proxies[{i}]): missing/non-string `type` -> entry kept OUT \
+                     of the proxy set; groups naming it lose that member, rules naming it become \
+                     REJECT"
+                ));
+                continue;
+            }
+        }
+        if !repair_proxy_values(&mut p, &unique, i, cx) {
+            continue;
+        }
         keep.push(p);
     }
     *proxies = keep;
 }
+
+/// Proxy `type` spellings crust (or Go mihomo) knows. Anything else is a
+/// typo / unknown protocol and the entry is kept out of the proxy set.
+const KNOWN_PROXY_TYPES: &[&str] = &[
+    "direct",
+    "reject",
+    "dns",
+    "rematch",
+    "ss",
+    "ssr",
+    "vmess",
+    "vless",
+    "trojan",
+    "hysteria",
+    "hysteria2",
+    "tuic",
+    "wireguard",
+    "snell",
+    "mieru",
+    "anytls",
+    "sudoku",
+    "masque",
+    "trusttunnel",
+    "ssh",
+    "socks5",
+    "http",
+];
+
+/// Types that cannot dial without a `server` and a `port`.
+const NEEDS_ENDPOINT: &[&str] = &[
+    "ss",
+    "ssr",
+    "vmess",
+    "vless",
+    "trojan",
+    "hysteria",
+    "hysteria2",
+    "tuic",
+    "wireguard",
+    "snell",
+    "mieru",
+    "anytls",
+    "sudoku",
+    "masque",
+    "trusttunnel",
+    "ssh",
+    "socks5",
+    "http",
+];
 
 const IP_VERSIONS: &[&str] = &["dual", "ipv4", "ipv6", "ipv4-prefer", "ipv6-prefer"];
 
@@ -178,9 +256,19 @@ fn trimmed_string_field(
 }
 
 /// Per-proxy value repairs shared by every protocol.
-fn repair_proxy_values(p: &mut HashMap<String, serde_json::Value>, name: &str, cx: &mut Cx<'_>) {
+/// Returns `false` when the entry cannot be made dialable (missing
+/// `server`/`port`) and must be kept out of the proxy set.
+fn repair_proxy_values(
+    p: &mut HashMap<String, serde_json::Value>,
+    name: &str,
+    index: usize,
+    cx: &mut Cx<'_>,
+) -> bool {
     let label = format!("proxy {name:?}");
     trimmed_string_field(p, "server", false, &label, cx);
+    trimmed_string_field(p, "uuid", false, &label, cx);
+    trimmed_string_field(p, "cipher", true, &label, cx);
+    trimmed_string_field(p, "network", true, &label, cx);
     // `port: ' 8388 '` (quoted, padded) -> integer.
     if let Some(serde_json::Value::String(s)) = p.get("port") {
         if let Ok(n) = s.trim().parse::<u32>() {
@@ -205,6 +293,32 @@ fn repair_proxy_values(p: &mut HashMap<String, serde_json::Value>, name: &str, c
             p.remove("ip-version");
         }
     }
+    let ty = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if NEEDS_ENDPOINT.contains(&ty) {
+        let server_missing = match p.get("server") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+            _ => false,
+        };
+        let port_missing = matches!(p.get("port"), None | Some(serde_json::Value::Null))
+            || p.get("port")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.trim().is_empty());
+        if server_missing || port_missing {
+            let what = match (server_missing, port_missing) {
+                (true, true) => "`server` and `port`",
+                (true, false) => "`server`",
+                _ => "`port`",
+            };
+            cx.fix(format!(
+                "{label} (proxies[{index}], type {ty:?}): mandatory {what} missing -> entry kept \
+                 OUT of the proxy set; groups naming it lose that member, rules naming it \
+                 become REJECT"
+            ));
+            return false;
+        }
+    }
+    true
 }
 
 const GROUP_TYPES: &[&str] = &["select", "url-test", "fallback", "load-balance", "relay"];

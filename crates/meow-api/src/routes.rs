@@ -9272,10 +9272,10 @@ mod global_route_binding_tests {
         let listener_flow = state.tunnel.inner().udp_flush_watch();
         let (status, body) = put(&state, &candidate(GLOBAL_LO, &origin, BAD_LISTENERS)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        // The dangling `listeners[].proxy` target is what refuses the
-        // candidate — the same admission family as the old shape gate,
-        // reached inside the rebuild after the fetch.
-        assert!(body.contains("listeners[tp].proxy: 'ghost'"), "{body}");
+        // Under `strict: true` the unbuildable `ghost` group refuses the
+        // candidate inside the rebuild, after the fetch (the default mode
+        // would repair it — CF-07 — and the listener target with it).
+        assert!(body.contains("'ghost'"), "{body}");
         assert_eq!(origin.take_seen(), vec![Some("lo".to_string())]);
         assert_eq!(iface(), None, "a rejected PUT must not leave a binding");
         assert!(state.tunnel.inner().nat_table.contains_key(&nat_key));
