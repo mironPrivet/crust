@@ -655,6 +655,13 @@ async fn route_inbound_tcp_scoped<C>(
                         "Failed after {} ms: {e}",
                         started.elapsed().as_millis()
                     );
+                    // mihomo's `Peek` already pulled what the client sent
+                    // while the dial retried, so its close is a FIN; bytes
+                    // still unread in the kernel would turn ours into an RST.
+                    if let Some(tcp) = inbound_tcp_view(&*conn) {
+                        let mut sink = [0u8; 4096];
+                        while matches!(tcp.try_read(&mut sink), Ok(n) if n > 0) {}
+                    }
                 }
             }
         })
@@ -671,7 +678,13 @@ async fn route_inbound_tcp_scoped<C>(
 /// stands). Name-resolution failures and capability refusals stop at once
 /// (`shouldStopRetry`); everything else, including a rejected password,
 /// is retried against the same proxy.
-async fn dial_with_retry<P: ProxyAdapter + ?Sized>(
+///
+/// Like `retry`, a failure of the last attempt still waits one more back-off
+/// before the error is returned (`s.Wait` runs after every failed attempt
+/// that is not a stop error), so a client sees the close ~0.9 s after the
+/// last dial, not at it.
+#[doc(hidden)]
+pub async fn dial_with_retry<P: ProxyAdapter + ?Sized>(
     proxy: &P,
     metadata: &Metadata,
 ) -> meow_common::Result<Box<dyn ProxyConn>> {
@@ -684,10 +697,13 @@ async fn dial_with_retry<P: ProxyAdapter + ?Sized>(
             Err(e) => e,
         };
         attempt += 1;
-        let stop = attempt >= ATTEMPTS
-            || err.is_capability_error()
-            || matches!(err, MeowError::Dns(_) | MeowError::NoProxyAvailable);
-        if stop {
+        if err.is_capability_error()
+            || matches!(err, MeowError::Dns(_) | MeowError::NoProxyAvailable)
+        {
+            return Err(err);
+        }
+        if attempt >= ATTEMPTS {
+            tokio::time::sleep(retry_backoff(attempt - 1)).await;
             return Err(err);
         }
         debug!(
@@ -840,6 +856,23 @@ mod tests {
         };
         let r = with_dial_timeout("flaky", dial_with_retry(&p, &metadata())).await;
         assert!(r.is_err());
+        assert_eq!(p.dials.load(std::sync::atomic::Ordering::SeqCst), 10);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_retries_wait_one_last_backoff_before_failing() {
+        let p = FlakyDial {
+            health: Default::default(),
+            fails: usize::MAX,
+            dials: Default::default(),
+            err: || meow_common::MeowError::Io(std::io::ErrorKind::ConnectionRefused.into()),
+        };
+        let started = tokio::time::Instant::now();
+        assert!(dial_with_retry(&p, &metadata()).await.is_err());
+        // Ten attempts, ten back-offs: the ten-th (capped at 1 s, at least
+        // 10 ms) still runs after the last failure like mihomo's `s.Wait`.
+        let waits: u128 = started.elapsed().as_millis();
+        assert!(waits >= 10 * 10, "{waits} ms");
         assert_eq!(p.dials.load(std::sync::atomic::Ordering::SeqCst), 10);
     }
 

@@ -991,3 +991,40 @@ async fn http_accepts_odd_names() {
         String::from_utf8_lossy(&response)
     );
 }
+
+/// A refused plain-HTTP dial is retried like any other (mihomo `tunnel.retry`,
+/// ten attempts with a 10 ms..1 s back-off): the 502 goes out only once the
+/// attempts are spent, never before the first back-offs have elapsed.
+#[tokio::test]
+async fn http_plain_refused_dial_answers_502_only_after_the_retries() {
+    let closed = {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let tunnel = common::direct_tunnel();
+    let request =
+        format!("GET http://127.0.0.1:{closed}/x HTTP/1.1\r\nHost: 127.0.0.1:{closed}\r\n\r\n");
+    let (server, mut client) = loopback_pair().await;
+    let src: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    tokio::spawn(async move {
+        meow_listener::http_proxy::handle_http(&tunnel, server, src, None, None, "http", 0, None)
+            .await;
+    });
+    let started = std::time::Instant::now();
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(8), client.read_to_end(&mut response))
+        .await
+        .expect("no 502 within the dial budget")
+        .unwrap();
+    assert!(
+        response.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"),
+        "{:?}",
+        String::from_utf8_lossy(&response)
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "502 after {:?}: the dial was not retried",
+        started.elapsed()
+    );
+}

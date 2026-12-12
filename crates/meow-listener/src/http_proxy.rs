@@ -504,7 +504,13 @@ async fn handle_http_inner(
 
         keep_connection = _guard
             .run_until_closed(async {
-                let dial = with_dial_timeout(proxy.name(), proxy.dial_tcp(&metadata)).await;
+                // mihomo dials through `tunnel.retry` here too: the 502 only
+                // goes out once the (up to 10) attempts are spent.
+                let dial = with_dial_timeout(
+                    proxy.name(),
+                    meow_tunnel::dial_with_retry(proxy.as_ref(), &metadata),
+                )
+                .await;
                 drop(route.take());
                 match dial {
                     Ok(mut remote) => {

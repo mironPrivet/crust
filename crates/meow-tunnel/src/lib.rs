@@ -97,7 +97,7 @@ pub use relay::{
     proxy_conn_tcp_view, tcp_view, TcpView, RELAY_BUF_SIZE,
 };
 pub use statistics::{ProxyTraffic, Statistics};
-pub use tcp::{route_inbound_tcp, ConnectionGuard};
+pub use tcp::{dial_with_retry, route_inbound_tcp, ConnectionGuard};
 pub use tunnel::{
     MatchedRule, OutboundFlush, PreHandleVerdict, ResolvedTarget, TrackedTcp, TunHandle, TunOwner,
     Tunnel, TunnelInner, UsingProxy,
