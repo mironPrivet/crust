@@ -5551,7 +5551,10 @@ rules:
 #[test]
 fn ntp_declared_check_ignores_unbindable_leaf_names() {
     let yaml = "ntp:\n  enable: true\n  dialer-proxy: G\nproxies:\n  - name: \"  \"\n    type: direct\nproxy-groups:\n  - name: G\n    type: select\n    include-all-proxies: true\n";
-    let raw = meow_config::parse_raw_yaml(yaml).unwrap();
+    // Parsed WITHOUT the in-memory repair pass (which would rename the
+    // blank leaf to `proxy-0`): this pins the unrepaired mirror contract
+    // `strict: true` documents keep.
+    let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
     let ntp = meow_config::resolve_ntp(&raw).unwrap();
     meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
         .expect_err("the mirror must not count a leaf the build never binds");
@@ -6600,6 +6603,10 @@ async fn unserved_go_listener_types_load_and_are_skipped() {
     let missing = "listeners:\n  - {name: v, type: vmess, port: 0}\n";
     let err = load_config_from_str(missing).await.err().unwrap();
     assert!(err.to_string().contains("unset fields: users"), "{err}");
+    // A duplicate listener name is repaired (`v-2`) by default; `strict`
+    // keeps the original hard error.
     let dup = "listeners:\n  - {name: v, type: vmess, port: 0, users: []}\n  - {name: v, type: mixed, port: 0}\n";
-    assert!(load_config_from_str(dup).await.is_err(), "duplicate name");
+    assert!(load_config_from_str(dup).await.is_ok(), "duplicate name is repaired");
+    let strict_dup = format!("strict: true\n{dup}");
+    assert!(load_config_from_str(&strict_dup).await.is_err(), "duplicate name");
 }

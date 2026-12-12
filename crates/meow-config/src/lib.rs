@@ -24,6 +24,7 @@ pub mod proxy_parser;
 pub mod proxy_provider;
 pub mod proxy_provider_refresh;
 pub mod raw;
+pub mod repair;
 pub mod rule_parser;
 pub mod rule_provider;
 pub mod rule_provider_refresh;
@@ -1958,7 +1959,7 @@ pub async fn load_raw_config(path: &str) -> Result<raw::RawConfig, anyhow::Error
             e.valid_up_to()
         )
     })?;
-    parse_raw_yaml(content)
+    parse_raw_yaml_from(content, Some(path))
 }
 
 pub async fn load_config_from_str(content: &str) -> Result<Config, anyhow::Error> {
@@ -2125,6 +2126,17 @@ fn yaml_ser_options() -> serde_saphyr::SerializerOptions {
 /// order, and `line {l} column {c}`/`field.path` diagnostics a
 /// `serde_json::Value` intermediate had lost (PR #827).
 pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
+    parse_raw_yaml_from(content, None)
+}
+
+/// [`parse_raw_yaml`] naming the document's origin (the config file path)
+/// so every `config repaired:` line says which file it is about. The
+/// repairs ([`repair`]) are applied to the in-memory document only — the
+/// file is never rewritten.
+pub fn parse_raw_yaml_from(
+    content: &str,
+    origin: Option<&str>,
+) -> Result<raw::RawConfig, anyhow::Error> {
     if !yaml_within_depth(content) {
         return Err(anyhow::anyhow!(
             "YAML document exceeds {MAX_YAML_DEPTH} levels of nesting"
@@ -2153,6 +2165,10 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
     if let Some(proxies) = raw.proxies.as_mut() {
         weak_decode::weak_decode_proxies(proxies);
     }
+    // Owner decision (CF-05..08): typo-level defects are repaired in memory
+    // with a `config repaired:` warning instead of refusing to start.
+    // `strict: true` opts out (the repair pass is then a no-op).
+    repair::repair_raw_config(&mut raw, origin);
     Ok(raw)
 }
 
@@ -3609,12 +3625,13 @@ fn parse_dialered_leaf(
             Err(parse_err) => {
                 let chain_err = redact_sensitive_values(chain_err.message(), raw_proxy);
                 let parse_err_display = redact_sensitive_values(parse_err.message(), raw_proxy);
+                // `-t` no longer refuses here (owner decision CF-05/08): the
+                // node is kept as a fail-closed placeholder and the defect
+                // is reported as a repair; `strict` still refuses above.
                 if crate::is_offline_validate() {
-                    return Err(static_leaf_terminal_error(
-                        index,
-                        name,
-                        raw_proxy,
-                        parse_err.message(),
+                    repair::note(&format!(
+                        "{}",
+                        static_leaf_terminal_error(index, name, raw_proxy, parse_err.message())
                     ));
                 }
                 if let Some(existing) = proxies.get(&key) {
@@ -3701,10 +3718,10 @@ fn insert_parsed_leaves(
             let msg = format!(
                 "proxies[{index}].name: static proxy entries require a non-empty string name"
             );
-            if strict || crate::is_offline_validate() {
+            if strict {
                 return Err(anyhow::anyhow!(msg));
             }
-            warn!("{msg}; skipping the entry");
+            repair::note(&format!("{msg}; skipping the entry"));
             continue;
         };
         let (proxy, placeholder_bound) = if let Some(dialer) = dialer_edges.get(&index) {
@@ -3757,11 +3774,9 @@ fn insert_parsed_leaves(
                 // contains a defective declaration.
                 Err(e) => {
                     if crate::is_offline_validate() {
-                        return Err(static_leaf_terminal_error(
-                            index,
-                            leaf_name,
-                            raw_proxy,
-                            e.message(),
+                        repair::note(&format!(
+                            "{} -> node kept as an unavailable placeholder (dials fail closed)",
+                            static_leaf_terminal_error(index, leaf_name, raw_proxy, e.message())
                         ));
                     }
                     if BUILTIN_ADAPTER_NAMES.contains(&leaf_name) {
@@ -10959,14 +10974,14 @@ mod missing_plugin_placeholder_tests {
         );
     }
 
-    /// `meow -t` rejects even the compiled-out-plugin terminal parse
-    /// failure: runtime may bind the node dead, but a validation-only pass
-    /// must not bless a document meow cannot construct. The flag is
+    /// `meow -t` repairs the compiled-out-plugin terminal parse failure
+    /// (owner decision CF-05/08): the node stays bound dead, `-t` passes
+    /// and lists the defect as a `config repaired:` entry. The flag is
     /// process-global and never reset, so the assertion runs in a child
     /// process.
     #[cfg(all(feature = "ss", not(feature = "gost-plugin")))]
     #[test]
-    fn offline_validate_rejects_the_terminal_node_failure() {
+    fn offline_validate_repairs_the_terminal_node_failure() {
         const CHILD: &str = "MEOW_OFFLINE_PLACEHOLDER_CHILD";
         if std::env::var_os(CHILD).is_some() {
             crate::set_offline_validate(true);
@@ -10978,20 +10993,21 @@ mod missing_plugin_placeholder_tests {
                  rules:\n  - MATCH,s-gost\n",
             )
             .unwrap();
-            let err = rt
-                .block_on(build_config(raw, None))
-                .err()
-                .expect("offline validate must reject the terminal node failure")
-                .to_string();
-            assert!(err.contains("s-gost"), "{err}");
-            assert!(err.contains("not compiled into this build"), "{err}");
-            assert!(!err.contains("password: p"), "{err}");
+            // Owner decision (CF-05/08): `-t` no longer refuses — the node
+            // is kept as a fail-closed placeholder and the defect is
+            // listed as a repair (exit 0). `strict: true` still refuses.
+            rt.block_on(build_config(raw, None))
+                .expect("offline validate must accept (repair) the terminal node failure");
+            let repairs = crate::repair::take_repairs().join("\n");
+            assert!(repairs.contains("s-gost"), "{repairs}");
+            assert!(repairs.contains("not compiled into this build"), "{repairs}");
+            assert!(!repairs.contains("password: p"), "{repairs}");
             return;
         }
         let exe = std::env::current_exe().unwrap();
         let status = std::process::Command::new(exe)
             .arg("--exact")
-            .arg("missing_plugin_placeholder_tests::offline_validate_rejects_the_terminal_node_failure")
+            .arg("missing_plugin_placeholder_tests::offline_validate_repairs_the_terminal_node_failure")
             .arg("--nocapture")
             .env(CHILD, "1")
             .status()
@@ -17413,7 +17429,10 @@ mod listener_surface_tests {
         assert!(err.contains("empty address"), "{err}");
 
         // Comma-separated listen like anytls; ports join the registry.
-        let raw: raw::RawConfig = crate::parse_raw_yaml(
+        // (Parsed without the repair pass: a duplicate port is repaired by
+        // dropping the later listener on the file path, the gate below is
+        // what `strict: true` and the `PUT` shape check still rely on.)
+        let raw: raw::RawConfig = serde_saphyr::from_str(
             "listeners:\n  - name: v\n    type: vless\n    port: 1080\n    listen: \"127.0.0.1,::1\"\n    certificate: \"-----BEGIN CERTIFICATE-----\\nM\\n-----END CERTIFICATE-----\"\n    private-key: \"-----BEGIN PRIVATE KEY-----\\nM\\n-----END PRIVATE KEY-----\"\n    users:\n      - username: a\n        uuid: \"71884bd4-d6a0-4e19-9895-3e1d8b469317\"\n        flow: xtls-rprx-vision\n  - name: m\n    type: mixed\n    port: 1080\n",
         )
         .unwrap();

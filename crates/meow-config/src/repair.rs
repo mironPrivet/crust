@@ -1,0 +1,492 @@
+//! In-memory config repair (owner decision, CF-05..CF-08).
+//!
+//! A config that Go mihomo accepts, or whose only defect is a typo-level
+//! mistake, must START. Wherever a safe, unambiguous repair exists the
+//! document is repaired **in memory** (the user's file is never rewritten
+//! by this module) and one `WARN` line is logged per repair, prefixed
+//! `config repaired:`. Where no unambiguous repair exists the safest
+//! (fail-closed) one is chosen and the line says so loudly.
+//!
+//! Repair kinds:
+//!
+//! - **names**: surrounding whitespace trimmed (proxy / group / listener
+//!   names, group members, `dialer-proxy`, rule targets); empty proxy name
+//!   -> `proxy-<index>`, empty group name -> `group-<index>`; duplicate
+//!   group / listener names -> `-2`, `-3`, ... suffix (duplicate proxy
+//!   names keep crust's existing last-wins binding + warning).
+//! - **proxy values**: `type`/`cipher`/`network` case folded, whitespace
+//!   around `server`/`port`/`uuid` trimmed, unknown `ip-version` removed,
+//!   unknown / missing `type` -> the entry is kept out of the proxy set.
+//! - **`dialer-proxy`**: trimmed; unknown name, self reference or a cycle
+//!   -> the reference is dropped (the proxy then dials directly).
+//! - **groups**: unknown `type` -> `select`; bad `strategy`/`url`/
+//!   `filter`/`interval`/`tolerance` -> default; cyclic member -> dropped;
+//!   missing members -> dropped; no valid member left -> single `REJECT`.
+//! - **rules**: case/whitespace/trailing-comma/flag-position fixes; an
+//!   unknown target -> `REJECT` (fail closed); unknown type, missing
+//!   payload or bad payload -> a never-matching placeholder that keeps the
+//!   rule's slot (numbering and hit counts stay stable).
+//! - **listeners / controller / dns**: duplicate port -> later entry
+//!   dropped; unparsable `external-controller`/`dns.listen` -> disabled;
+//!   `listeners[].proxy` naming nothing -> `REJECT`; `listeners[].rule`
+//!   naming no block -> cleared; malformed `authentication` entry ->
+//!   dropped; `dns` nameserver with a bad port -> dropped.
+//!
+//! `strict: true` (ADR-0002 opt-in) turns every repair back into the
+//! original refusal: [`repair_raw_config`] is then a no-op and the build
+//! keeps its hard errors.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+use tracing::warn;
+
+use crate::raw::RawConfig;
+
+/// Log of every repair emitted since the last [`take_repairs`] — the list
+/// `-t` prints. Capped so a hostile document cannot grow it unbounded.
+static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+const LOG_CAP: usize = 4096;
+
+/// Drain the repairs recorded process-wide since the last call.
+pub fn take_repairs() -> Vec<String> {
+    LOG.lock()
+        .map(|mut l| std::mem::take(&mut *l))
+        .unwrap_or_default()
+}
+
+/// Log one repair at WARN (`config repaired: <msg>`) and remember it.
+pub(crate) fn note(msg: &str) {
+    warn!("config repaired: {msg}");
+    if let Ok(mut l) = LOG.lock() {
+        if l.len() < LOG_CAP {
+            l.push(msg.to_string());
+        }
+    }
+}
+
+/// Repair collector for one pass over a document.
+pub(crate) struct Cx<'a> {
+    pub out: Vec<String>,
+    origin: Option<&'a str>,
+}
+
+impl Cx<'_> {
+    pub(crate) fn fix(&mut self, msg: String) {
+        let msg = match self.origin {
+            Some(o) => format!("{o}: {msg}"),
+            None => msg,
+        };
+        note(&msg);
+        self.out.push(msg);
+    }
+}
+
+pub(crate) const BUILTIN_TARGETS: &[&str] = &[
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "COMPATIBLE",
+    "PASS",
+    "PASS-RULE",
+    "GLOBAL",
+];
+
+/// Repair `raw` in place. Returns the repair messages (also logged at
+/// WARN). A no-op under `strict: true`.
+pub fn repair_raw_config(raw: &mut RawConfig, origin: Option<&str>) -> Vec<String> {
+    if raw.strict == Some(true) {
+        return Vec::new();
+    }
+    let mut cx = Cx {
+        out: Vec::new(),
+        origin,
+    };
+    repair_proxy_names(raw, &mut cx);
+    repair_dialer_proxies(raw, &mut cx);
+    repair_listeners(raw, &mut cx);
+    repair_auth_and_addresses(raw, &mut cx);
+    cx.out
+}
+
+fn repair_proxy_names(raw: &mut RawConfig, cx: &mut Cx<'_>) {
+    let Some(proxies) = raw.proxies.as_mut() else {
+        return;
+    };
+    let mut keep = Vec::with_capacity(proxies.len());
+    for (i, mut p) in std::mem::take(proxies).into_iter().enumerate() {
+        // name: numbers/bools stringified, whitespace trimmed, empty -> default.
+        let name_now = match p.get("name") {
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(v @ (serde_json::Value::Number(_) | serde_json::Value::Bool(_))) => {
+                Some(v.to_string())
+            }
+            _ => None,
+        };
+        let name = match name_now.as_deref().map(str::trim) {
+            Some(t) if !t.is_empty() => {
+                if Some(t) != name_now.as_deref() || !p["name"].is_string() {
+                    cx.fix(format!(
+                        "proxies[{i}]: name {:?} -> {t:?} (whitespace trimmed)",
+                        name_now.as_deref().unwrap_or("")
+                    ));
+                }
+                t.to_string()
+            }
+            _ => {
+                let d = format!("proxy-{i}");
+                cx.fix(format!(
+                    "proxies[{i}]: empty/missing name -> default name {d:?}"
+                ));
+                d
+            }
+        };
+        // Duplicate proxy names keep the existing last-wins / live-beats-
+        // placeholder handling (already accepted with a warning, and it
+        // never lets a broken later duplicate shadow a live earlier one).
+        let unique = name.clone();
+        p.insert("name".into(), serde_json::Value::String(unique.clone()));
+        repair_proxy_values(&mut p, &unique, cx);
+        keep.push(p);
+    }
+    *proxies = keep;
+}
+
+const IP_VERSIONS: &[&str] = &["dual", "ipv4", "ipv6", "ipv4-prefer", "ipv6-prefer"];
+
+fn trimmed_string_field(
+    p: &mut HashMap<String, serde_json::Value>,
+    key: &str,
+    lower: bool,
+    label: &str,
+    cx: &mut Cx<'_>,
+) {
+    let Some(serde_json::Value::String(s)) = p.get(key) else {
+        return;
+    };
+    let mut fixed = s.trim().to_string();
+    if lower {
+        fixed = fixed.to_ascii_lowercase();
+    }
+    if fixed != *s {
+        cx.fix(format!(
+            "{label}: `{key}` {s:?} -> {fixed:?} (whitespace/case normalized)"
+        ));
+        p.insert(key.to_string(), serde_json::Value::String(fixed));
+    }
+}
+
+/// Per-proxy value repairs shared by every protocol.
+fn repair_proxy_values(p: &mut HashMap<String, serde_json::Value>, name: &str, cx: &mut Cx<'_>) {
+    let label = format!("proxy {name:?}");
+    trimmed_string_field(p, "server", false, &label, cx);
+    // `port: ' 8388 '` (quoted, padded) -> integer.
+    if let Some(serde_json::Value::String(s)) = p.get("port") {
+        if let Ok(n) = s.trim().parse::<u32>() {
+            let old = s.clone();
+            cx.fix(format!("{label}: `port` {old:?} -> {n} (quoted integer)"));
+            p.insert("port".into(), serde_json::Value::from(n));
+        }
+    }
+    // ip-version: case-fold; an unknown spelling is removed (default dual).
+    if let Some(serde_json::Value::String(v)) = p.get("ip-version") {
+        let folded = v.trim().to_ascii_lowercase();
+        if IP_VERSIONS.contains(&folded.as_str()) {
+            if folded != *v {
+                cx.fix(format!("{label}: `ip-version` {v:?} -> {folded:?}"));
+                p.insert("ip-version".into(), serde_json::Value::String(folded));
+            }
+        } else {
+            cx.fix(format!(
+                "{label}: unknown `ip-version` {v:?} (expected {}) -> removed, default `dual`",
+                IP_VERSIONS.join("|")
+            ));
+            p.remove("ip-version");
+        }
+    }
+}
+
+/// Names a `dialer-proxy` / listener `proxy:` / rule target may resolve to
+/// from the document alone: proxies, groups, built-ins, `GLOBAL`.
+pub(crate) fn declared_target_names(raw: &RawConfig) -> HashSet<String> {
+    let mut names: HashSet<String> = BUILTIN_TARGETS.iter().map(|s| (*s).to_string()).collect();
+    for p in raw.proxies.as_deref().unwrap_or(&[]) {
+        if let Some(n) = p.get("name").and_then(|v| v.as_str()) {
+            names.insert(n.to_string());
+        }
+    }
+    for g in raw.proxy_groups.as_deref().unwrap_or(&[]) {
+        names.insert(g.name.clone());
+    }
+    names
+}
+
+fn repair_dialer_proxies(raw: &mut RawConfig, cx: &mut Cx<'_>) {
+    let names = declared_target_names(raw);
+    let Some(proxies) = raw.proxies.as_mut() else {
+        return;
+    };
+    // 1. trim / unknown / self.
+    for p in proxies.iter_mut() {
+        let Some(me) = p.get("name").and_then(|v| v.as_str()).map(str::to_string) else {
+            continue;
+        };
+        let Some(serde_json::Value::String(d)) = p.get("dialer-proxy") else {
+            continue;
+        };
+        let d = d.clone();
+        let t = d.trim();
+        if t.is_empty() {
+            continue; // `""` unsets the chain in mihomo
+        }
+        if t == me {
+            cx.fix(format!(
+                "proxy {me:?}: `dialer-proxy` points to itself -> removed (dials directly)"
+            ));
+            p.remove("dialer-proxy");
+        } else if !names.contains(t) {
+            cx.fix(format!(
+                "proxy {me:?}: `dialer-proxy` {t:?} names no proxy or group -> removed (dials directly)"
+            ));
+            p.remove("dialer-proxy");
+        } else if t != d {
+            cx.fix(format!(
+                "proxy {me:?}: `dialer-proxy` {d:?} -> {t:?} (whitespace trimmed)"
+            ));
+            p.insert(
+                "dialer-proxy".into(),
+                serde_json::Value::String(t.to_string()),
+            );
+        }
+    }
+    // 2. leaf -> leaf cycles: break at the edge that closes the loop.
+    let edge_of = |p: &HashMap<String, serde_json::Value>| -> Option<(String, String)> {
+        Some((
+            p.get("name")?.as_str()?.to_string(),
+            p.get("dialer-proxy")?.as_str()?.trim().to_string(),
+        ))
+        .filter(|(_, d)| !d.is_empty())
+    };
+    for start in 0..proxies.len() {
+        let mut path: Vec<String> = Vec::new();
+        let mut cur = start;
+        loop {
+            let Some((name, dialer)) = edge_of(&proxies[cur]) else {
+                break;
+            };
+            if path.contains(&dialer) || dialer == name {
+                cx.fix(format!(
+                    "proxy {name:?}: `dialer-proxy` {dialer:?} closes a cycle ({} -> {dialer}) \
+                     -> removed (dials directly)",
+                    path.join(" -> ")
+                ));
+                proxies[cur].remove("dialer-proxy");
+                break;
+            }
+            path.push(name);
+            match proxies
+                .iter()
+                .position(|p| p.get("name").and_then(|v| v.as_str()) == Some(dialer.as_str()))
+            {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+    }
+}
+
+/// Repair `value` into something `parse_optional_socket_addr` accepts, or
+/// `None` when it cannot be (the caller then disables the endpoint).
+fn repair_socket_addr(value: &str) -> Option<String> {
+    let v = value.trim();
+    let probe = v
+        .strip_prefix(':')
+        .map_or_else(|| v.to_string(), |p| format!("0.0.0.0:{p}"));
+    if probe.parse::<std::net::SocketAddr>().is_ok() {
+        return Some(v.to_string());
+    }
+    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(format!("127.0.0.1:{v}"))
+            .filter(|s| s.parse::<std::net::SocketAddr>().is_ok());
+    }
+    if let Some(port) = v.strip_prefix("localhost:") {
+        return Some(format!("127.0.0.1:{port}"))
+            .filter(|s| s.parse::<std::net::SocketAddr>().is_ok());
+    }
+    None
+}
+
+fn repair_addr_field(field: &str, slot: &mut Option<String>, cx: &mut Cx<'_>) {
+    let Some(v) = slot.clone() else { return };
+    if v.is_empty() {
+        return;
+    }
+    match repair_socket_addr(&v) {
+        Some(fixed) if fixed == v => {}
+        Some(fixed) => {
+            cx.fix(format!("{field}: {v:?} -> {fixed:?}"));
+            *slot = Some(fixed);
+        }
+        None => {
+            cx.fix(format!(
+                "{field}: {v:?} is not a socket address -> disabled (the endpoint is not started)"
+            ));
+            *slot = None;
+        }
+    }
+}
+
+fn repair_auth_and_addresses(raw: &mut RawConfig, cx: &mut Cx<'_>) {
+    if let Some(auth) = raw.authentication.take() {
+        let mut kept = Vec::with_capacity(auth.len());
+        for entry in auth {
+            if entry.trim().is_empty() {
+                kept.push(entry);
+                continue;
+            }
+            match entry.find(':') {
+                None => cx.fix(format!(
+                    "authentication: malformed entry (no ':') -> entry dropped (Go ignores it too)"
+                )),
+                Some(0) => cx.fix(
+                    "authentication: entry with an empty username -> entry dropped".to_string(),
+                ),
+                Some(_) => kept.push(entry),
+            }
+        }
+        raw.authentication = Some(kept);
+    }
+    repair_addr_field("external-controller", &mut raw.external_controller, cx);
+    if let Some(dns) = raw.dns.as_mut() {
+        repair_addr_field("dns.listen", &mut dns.listen, cx);
+        for (field, list) in [
+            ("dns.nameserver", &mut dns.nameserver),
+            ("dns.fallback", &mut dns.fallback),
+            (
+                "dns.proxy-server-nameserver",
+                &mut dns.proxy_server_nameserver,
+            ),
+            ("dns.direct-nameserver", &mut dns.direct_nameserver),
+        ] {
+            let Some(servers) = list.take() else { continue };
+            let mut kept = Vec::with_capacity(servers.len());
+            for s in servers {
+                match meow_dns::upstream::NameServerEntry::parse(&s) {
+                    Err(e) if e.to_string().contains("port") => cx.fix(format!(
+                        "{field}: entry {s:?} has an invalid port ({e}) -> entry dropped"
+                    )),
+                    _ => kept.push(s),
+                }
+            }
+            *list = Some(kept);
+        }
+    }
+}
+
+fn repair_listeners(raw: &mut RawConfig, cx: &mut Cx<'_>) {
+    // Duplicate ports: the later claimant is dropped (Go starts and the
+    // second bind fails at runtime; here the config simply never asks).
+    let mut used: HashMap<u16, String> = HashMap::new();
+    let mut claim = |port: u16, who: &str, cx: &mut Cx<'_>| -> bool {
+        if port == 0 {
+            return true;
+        }
+        if let Some(first) = used.get(&port) {
+            cx.fix(format!(
+                "{who}: port {port} is already used by {first} -> {who} dropped"
+            ));
+            return false;
+        }
+        used.insert(port, who.to_string());
+        true
+    };
+    for (key, slot) in [
+        ("mixed-port", &mut raw.mixed_port),
+        ("socks-port", &mut raw.socks_port),
+        ("port", &mut raw.port),
+        ("redir-port", &mut raw.redir_port),
+        ("tproxy-port", &mut raw.tproxy_port),
+    ] {
+        if let Some(p) = *slot {
+            if !claim(p, key, cx) {
+                *slot = None;
+            }
+        }
+    }
+    let declared = declared_target_names(raw);
+    let sub_rules: HashSet<String> = raw
+        .sub_rules
+        .as_ref()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let providers: HashSet<String> = raw
+        .proxy_providers
+        .as_ref()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let Some(listeners) = raw.listeners.as_mut() else {
+        return;
+    };
+    let mut names: HashSet<String> = HashSet::new();
+    let mut keep = Vec::with_capacity(listeners.len());
+    for mut l in std::mem::take(listeners) {
+        let t = l.name.trim().to_string();
+        if t != l.name {
+            cx.fix(format!(
+                "listener {:?}: name -> {t:?} (whitespace trimmed)",
+                l.name
+            ));
+            l.name = t.clone();
+        }
+        let mut unique = t.clone();
+        let mut n = 2;
+        while names.contains(&unique) {
+            unique = format!("{t}-{n}");
+            n += 1;
+        }
+        if unique != t {
+            cx.fix(format!("listener {t:?}: duplicate name -> {unique:?}"));
+            l.name = unique.clone();
+        }
+        names.insert(unique.clone());
+        if l.port.as_ref().map_or(0, |p| p.ports().len()) <= 1 {
+            if let Some(p) = l.single_port() {
+                if !claim(p, &format!("listener {unique:?}"), cx) {
+                    continue;
+                }
+            }
+        }
+        if let Some(p) = l.proxy.clone().filter(|s| !s.is_empty()) {
+            let tp = p.trim();
+            if !declared.contains(tp) && !providers.contains(tp) {
+                cx.fix(format!(
+                    "listener {unique:?}: `proxy` {tp:?} names no proxy or group -> REJECT \
+                     (fail closed; Go fails each connection with 'proxy not found')"
+                ));
+                l.proxy = Some("REJECT".into());
+            } else if tp != p {
+                cx.fix(format!(
+                    "listener {unique:?}: `proxy` {p:?} -> {tp:?} (whitespace trimmed)"
+                ));
+                l.proxy = Some(tp.to_string());
+            }
+        }
+        if let Some(r) = l.rule.clone().filter(|s| !s.is_empty()) {
+            let tr = r.trim();
+            if !sub_rules.contains(tr) {
+                cx.fix(format!(
+                    "listener {unique:?}: `rule` {tr:?} names no sub-rules block -> cleared \
+                     (the listener uses the main rules)"
+                ));
+                l.rule = None;
+            } else if tr != r {
+                l.rule = Some(tr.to_string());
+            }
+        }
+        keep.push(l);
+    }
+    *listeners = keep;
+}
+
+#[cfg(test)]
+mod tests;

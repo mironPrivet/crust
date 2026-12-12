@@ -9556,8 +9556,10 @@ mod listener_deps_tests {
         }
     }
 
+    /// Parsed WITHOUT the in-memory repair pass: these tests pin the
+    /// guard that still refuses what `strict: true` leaves unrepaired.
     fn raw_with(yaml: &str) -> RawConfig {
-        meow_config::parse_raw_yaml(yaml).unwrap()
+        serde_saphyr::from_str(yaml).unwrap()
     }
 
     fn proxies() -> HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> {

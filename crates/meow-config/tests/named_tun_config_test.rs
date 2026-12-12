@@ -198,7 +198,7 @@ async fn nt5_named_tun_coexists_with_disabled_top_level() {
 #[tokio::test]
 async fn nt6_name_collides_with_socket_listener() {
     let err = err_of(
-        "listeners:\n  - name: dup\n    type: socks\n    port: 1080\n  - name: dup\n    type: tun\n",
+        "strict: true\nlisteners:\n  - name: dup\n    type: socks\n    port: 1080\n  - name: dup\n    type: tun\n",
     )
     .await;
     assert!(err.contains("dup"), "unexpected error: {err}");
@@ -223,7 +223,8 @@ async fn nt7_proxy_and_rule_land_as_route_override() {
 
 #[tokio::test]
 async fn nt7_undefined_sub_rules_reference_is_a_hard_error() {
-    let err = err_of(&tun_yaml("    rule: missing\n")).await;
+    // Default mode repairs it (rule cleared); `strict` keeps the hard error.
+    let err = err_of(&format!("strict: true\n{}", tun_yaml("    rule: missing\n"))).await;
     assert!(
         err.contains("undefined sub-rules"),
         "unexpected error: {err}"

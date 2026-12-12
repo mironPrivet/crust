@@ -1,0 +1,163 @@
+//! Table-driven repair tests: input yaml -> repaired value + the captured
+//! `config repaired:` warning.
+
+use crate::test_support::{install_global_discard_subscriber, WarnCapture};
+
+fn load(yaml: &str) -> (crate::raw::RawConfig, String) {
+    install_global_discard_subscriber();
+    let cap = WarnCapture::start();
+    let raw = crate::parse_raw_yaml_from(yaml, Some("/etc/crust/config.yaml")).unwrap();
+    (raw, cap.take())
+}
+
+fn proxy_names(raw: &crate::raw::RawConfig) -> Vec<String> {
+    raw.proxies
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|p| p["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn proxy_name_repairs() {
+    // (yaml, expected names, warning needle)
+    let cases: &[(&str, &[&str], &str)] = &[
+        (
+            "proxies:\n  - {name: '', type: direct}\n",
+            &["proxy-0"],
+            "empty/missing name -> default name \"proxy-0\"",
+        ),
+        (
+            "proxies:\n  - {type: direct}\n",
+            &["proxy-0"],
+            "proxies[0]: empty/missing name",
+        ),
+        (
+            "proxies:\n  - {name: '  a  ', type: direct}\n",
+            &["a"],
+            "name \"  a  \" -> \"a\"",
+        ),
+    ];
+    for (yaml, want, needle) in cases {
+        let (raw, log) = load(yaml);
+        assert_eq!(proxy_names(&raw), *want, "{yaml}");
+        assert!(log.contains("config repaired:"), "{yaml}: {log}");
+        assert!(log.contains(needle), "{yaml}: {log}");
+        assert!(log.contains("/etc/crust/config.yaml"), "origin: {log}");
+    }
+}
+
+#[test]
+fn proxy_value_repairs() {
+    let (raw, log) = load(
+        "proxies:\n  - {name: a, type: direct, ip-version: bogus}\n  - {name: b, type: socks5, server: ' 1.2.3.4 ', port: ' 1080 ', ip-version: IPv4}\n",
+    );
+    let ps = raw.proxies.unwrap();
+    assert!(!ps[0].contains_key("ip-version"));
+    assert_eq!(ps[1]["server"], "1.2.3.4");
+    assert_eq!(ps[1]["port"], 1080);
+    assert_eq!(ps[1]["ip-version"], "ipv4");
+    assert!(log.contains("unknown `ip-version` \"bogus\""), "{log}");
+    assert!(log.contains("`port` \" 1080 \" -> 1080"), "{log}");
+}
+
+#[test]
+fn dialer_proxy_repairs() {
+    let cases: &[(&str, bool, &str)] = &[
+        // unknown -> dropped
+        (
+            "proxies:\n  - {name: d, type: direct, dialer-proxy: nope}\n",
+            false,
+            "names no proxy or group",
+        ),
+        // self -> dropped
+        (
+            "proxies:\n  - {name: d, type: direct, dialer-proxy: d}\n",
+            false,
+            "points to itself",
+        ),
+        // untrimmed -> trimmed and kept
+        (
+            "proxies:\n  - {name: f, type: direct}\n  - {name: d, type: direct, dialer-proxy: ' f '}\n",
+            true,
+            "`dialer-proxy` \" f \" -> \"f\"",
+        ),
+    ];
+    for (yaml, kept, needle) in cases {
+        let (raw, log) = load(yaml);
+        let d = raw
+            .proxies
+            .as_deref()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "d")
+            .unwrap();
+        assert_eq!(d.contains_key("dialer-proxy"), *kept, "{yaml}");
+        assert!(log.contains(needle), "{yaml}: {log}");
+    }
+    // cycle: exactly one edge is cut, the other survives
+    let (raw, log) = load(
+        "proxies:\n  - {name: d, type: direct, dialer-proxy: e}\n  - {name: e, type: direct, dialer-proxy: d}\n",
+    );
+    let edges = raw
+        .proxies
+        .as_deref()
+        .unwrap()
+        .iter()
+        .filter(|p| p.contains_key("dialer-proxy"))
+        .count();
+    assert_eq!(edges, 1);
+    assert!(log.contains("closes a cycle"), "{log}");
+}
+
+#[test]
+fn address_and_auth_repairs() {
+    let (raw, log) =
+        load("external-controller: nonsense\nauthentication: ['nocolon', ':p', 'u:p']\n");
+    assert_eq!(raw.external_controller, None);
+    assert_eq!(raw.authentication.as_deref().unwrap(), ["u:p"]);
+    assert!(log.contains("external-controller: \"nonsense\""), "{log}");
+    assert!(log.contains("malformed entry"), "{log}");
+    assert!(log.contains("empty username"), "{log}");
+
+    let (raw, log) = load("external-controller: ' 127.0.0.1:9090 '\ndns:\n  listen: nonsense\n");
+    assert_eq!(raw.external_controller.as_deref(), Some("127.0.0.1:9090"));
+    assert_eq!(raw.dns.unwrap().listen, None);
+    assert!(log.contains("dns.listen"), "{log}");
+
+    let (raw, log) = load("dns:\n  enable: true\n  nameserver: ['1.1.1.1:99999', '8.8.8.8']\n");
+    assert_eq!(raw.dns.unwrap().nameserver.unwrap(), ["8.8.8.8"]);
+    assert!(log.contains("invalid port"), "{log}");
+}
+
+#[test]
+fn listener_repairs() {
+    let (raw, log) = load("mixed-port: 17890\nsocks-port: 17890\n");
+    assert_eq!((raw.mixed_port, raw.socks_port), (Some(17890), None));
+    assert!(
+        log.contains("socks-port: port 17890 is already used by mixed-port"),
+        "{log}"
+    );
+
+    let (raw, log) = load(
+        "listeners:\n  - {name: l1, type: mixed, port: 0, proxy: nonexistent, rule: nonexistent}\n",
+    );
+    let l = &raw.listeners.unwrap()[0];
+    assert_eq!(l.proxy.as_deref(), Some("REJECT"));
+    assert_eq!(l.rule, None);
+    assert!(log.contains("-> REJECT"), "{log}");
+    assert!(log.contains("names no sub-rules block"), "{log}");
+}
+
+#[test]
+fn strict_mode_keeps_refusals() {
+    install_global_discard_subscriber();
+    let cap = WarnCapture::start();
+    let raw = crate::parse_raw_yaml(
+        "strict: true\nproxies:\n  - {name: '', type: direct}\nexternal-controller: nonsense\n",
+    )
+    .unwrap();
+    assert_eq!(proxy_names(&raw), [""]);
+    assert!(!cap.take().contains("config repaired:"));
+}

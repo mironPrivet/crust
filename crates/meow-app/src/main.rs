@@ -621,6 +621,19 @@ fn run_application_inner(
                 feature = "listener-vless"
             ))]
             ensure_listener_construction_valid(&config)?;
+            // Owner decision (CF-05..08): a repairable config passes `-t`
+            // with exit 0; the in-memory repairs are listed so the
+            // operator can fix the file. The file itself is never rewritten.
+            let repairs = meow_config::repair::take_repairs();
+            if !repairs.is_empty() {
+                eprintln!(
+                    "{} config repair(s) applied in memory (the file is unchanged):",
+                    repairs.len()
+                );
+                for r in &repairs {
+                    eprintln!("config repaired: {r}");
+                }
+            }
             if args.config_string.is_some() {
                 info!("Configuration test passed (--config-string)");
             } else {
