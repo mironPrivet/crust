@@ -506,8 +506,7 @@ fn go_mounted(segs: &[&str]) -> bool {
 /// under a mihomo path follows mihomo's table.
 fn crust_extension(method: &Method, segs: &[&str]) -> bool {
     match (method.as_str(), segs) {
-        ("DELETE", ["rules", _])
-        | ("POST", ["rules", "append" | "reorder"]) => true,
+        ("DELETE", ["rules", _]) | ("POST", ["rules", "append" | "reorder"]) => true,
         ("GET", ["connections", _] | ["dns", "results"]) => true,
         ("GET", ["proxies", _, "chain-health"]) => true,
         ("GET", ["providers", "proxies", _, _, "healthcheck"]) => true,
@@ -1490,8 +1489,9 @@ struct RuleInfo<'a> {
 }
 
 /// mihomo's `RuleExtra` (`hub/route/rules.go`): dashboards draw the
-/// enable switch and hit statistics from it. Misses are not counted
-/// (see `meow_tunnel::rule_stats`), so they stay zero / the epoch.
+/// enable switch and hit/miss statistics from it. Misses are derived to
+/// match upstream's per-evaluation count without evaluating every rule
+/// (see `meow_tunnel::rule_stats`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RuleExtra<'a> {
@@ -1501,7 +1501,7 @@ struct RuleExtra<'a> {
     /// instead of allocating per rule.
     hit_at: std::borrow::Cow<'a, str>,
     miss_count: u64,
-    miss_at: &'a str,
+    miss_at: std::borrow::Cow<'a, str>,
 }
 
 #[derive(Serialize)]
@@ -1515,12 +1515,14 @@ async fn get_rules(State(state): State<Arc<AppState>>) -> Response {
     let route = state.tunnel.route_snapshot();
     // Go prints `time.Unix(0, 0)` in the local zone; one string per call.
     let local_epoch = local_rfc3339(0).unwrap_or_else(|| EPOCH_RFC3339.to_string());
+    let misses = route.rule_stats.misses();
     let result: Vec<RuleInfo> = route
         .rules
         .iter()
         .enumerate()
         .map(|(index, r)| {
             let stat = route.rule_stats.view(index);
+            let miss = misses.get(index).copied().unwrap_or_default();
             RuleInfo {
                 index,
                 rule_type: r.rule_type().mihomo_name(),
@@ -1543,8 +1545,11 @@ async fn get_rules(State(state): State<Arc<AppState>>) -> Response {
                         std::borrow::Cow::Borrowed(local_epoch.as_str()),
                         std::borrow::Cow::Owned,
                     ),
-                    miss_count: 0,
-                    miss_at: &local_epoch,
+                    miss_count: miss.misses,
+                    miss_at: unix_rfc3339(u64::from(miss.miss_at)).map_or(
+                        std::borrow::Cow::Borrowed(local_epoch.as_str()),
+                        std::borrow::Cow::Owned,
+                    ),
                 },
             }
         })
@@ -7796,11 +7801,7 @@ fn compatible_providers(state: &AppState) -> Vec<CompatibleProvider> {
             .filter_map(|n| route.proxies.get(n.as_str()).cloned())
             .collect()
     };
-    let mut out = vec![(
-        "default".to_string(),
-        String::new(),
-        pick(&default_names),
-    )];
+    let mut out = vec![("default".to_string(), String::new(), pick(&default_names))];
     for group in &groups {
         if group.name == "GLOBAL" && !has_global {
             continue;

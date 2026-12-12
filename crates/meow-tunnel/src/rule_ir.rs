@@ -409,6 +409,7 @@ fn check_target(probe: &dyn TargetProbe, m: &CompiledMatchResult<'_>) -> TargetC
 /// gets its own wording so the log cannot conflate the two skips.
 fn note_pass_skip(probe: &dyn TargetProbe, m: &CompiledMatchResult<'_>) {
     if probe.rule_enabled(m.rule_index) {
+        probe.skipped_match(m.rule_index);
         debug!("{} match Pass rule", m.adapter_name);
     } else {
         debug!(
@@ -780,7 +781,10 @@ impl CompiledRuleSet {
                     return Some(m);
                 }
                 TargetCheck::Pass => note_pass_skip(probe, &m),
-                TargetCheck::Missing => on_missing(m),
+                TargetCheck::Missing => {
+                    probe.skipped_match(m.rule_index);
+                    on_missing(m);
+                }
             }
             tail_start += 1;
         }
@@ -925,7 +929,10 @@ impl CompiledRuleSet {
                             break 'scan LazyMatchOutcome::Matched(m);
                         }
                         TargetCheck::Pass => note_pass_skip(probe, &m),
-                        TargetCheck::Missing => on_missing(m),
+                        TargetCheck::Missing => {
+                            probe.skipped_match(m.rule_index);
+                            on_missing(m);
+                        }
                     }
                     tail_start += 1;
                 }
@@ -1200,7 +1207,10 @@ impl CompiledRuleSet {
                     // match loop's `continue GetRules` upstream. Distinct
                     // from `Missing`: never warned, never buffered.
                     TargetCheck::Pass => note_pass_skip(probe, &m),
-                    TargetCheck::Missing => on_missing(m),
+                    TargetCheck::Missing => {
+                        probe.skipped_match(m.rule_index);
+                        on_missing(m);
+                    }
                 }
             }
         }

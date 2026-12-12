@@ -12,6 +12,7 @@ use meow_common::{
 use meow_dns::Resolver;
 use meow_proxy::DirectAdapter;
 use parking_lot::{Mutex, RwLock};
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1056,6 +1057,7 @@ impl TunnelInner {
                     allow_ip,
                     process_mode,
                     &mut ip_attempted,
+                    hits,
                 )
                 .await;
             let Some(candidate) = candidate else {
@@ -1131,6 +1133,10 @@ impl TunnelInner {
     /// match commits — [`Self::rule_route`] consumes it; a plain match
     /// leaves it `None`. `ip_attempted` lives with the caller so a failed
     /// resolve is cached across rematch passes too.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one flow's scan state; `hits` joined the existing per-flow arguments"
+    )]
     async fn match_rule_route<'a>(
         &self,
         route: &'a Arc<RouteTable>,
@@ -1139,6 +1145,7 @@ impl TunnelInner {
         allow_ip: bool,
         process_mode: ProcessLookupMode,
         ip_attempted: &mut bool,
+        hits: &mut DecisionHits,
     ) -> (Option<CompiledMatchResult<'a>>, Option<RematchCandidate>) {
         // A prior pass of this flow — or its UDP route probe — may already
         // hold the one lookup's outcome: apply a hit to the match-only
@@ -1166,16 +1173,31 @@ impl TunnelInner {
             // Bind the outcome first: the probe's `&Cell` would otherwise
             // live as a match scrutinee temporary across the enrichment
             // awaits below, and `&Cell` is not `Send`.
-            let outcome = scan.compiled.match_rules_lazy_view(
-                input,
-                early_view.as_ref().map(|(floor, view)| (*floor, view)),
-                scan.rules,
-                &Self::target_probe(route, input, scan.stats, scan.fail_closed_udp, &rematch),
-                gate,
-            );
+            // The rules this pass matched and walked past (`/rules`
+            // bookkeeping): only the terminal pass's list is kept — an
+            // enrichment re-scan re-walks the same prefix.
+            let skipped = std::cell::RefCell::new(SmallVec::<[usize; 2]>::new());
+            let outcome = {
+                let mut probe =
+                    Self::target_probe(route, input, scan.stats, scan.fail_closed_udp, &rematch);
+                probe.skipped = Some(&skipped);
+                scan.compiled.match_rules_lazy_view(
+                    input,
+                    early_view.as_ref().map(|(floor, view)| (*floor, view)),
+                    scan.rules,
+                    &probe,
+                    gate,
+                )
+            };
             match outcome {
-                LazyMatchOutcome::Matched(m) => return (Some(m), rematch.take()),
-                LazyMatchOutcome::NoMatch => return (None, rematch.take()),
+                LazyMatchOutcome::Matched(m) => {
+                    hits.skipped.extend(skipped.take());
+                    return (Some(m), rematch.take());
+                }
+                LazyMatchOutcome::NoMatch => {
+                    hits.skipped.extend(skipped.take());
+                    return (None, rematch.take());
+                }
                 LazyMatchOutcome::NeedsEnrichment {
                     needs_ip,
                     needs_process,
@@ -1335,6 +1357,7 @@ impl TunnelInner {
             stats,
             fail_closed_udp,
             rematch,
+            skipped: None,
         }
     }
 
@@ -1448,6 +1471,9 @@ impl TunnelInner {
                 // under the tail's "Final" name. There is no rule
                 // slot to charge: no `record_hit` index applies.
                 hits.outcome = Some(("Final", "DIRECT"));
+                // Upstream walked the whole top-level list: every enabled
+                // rule missed. A block scan has no `/rules` surface.
+                hits.no_match = hit_stats.is_some();
                 if record_hit {
                     hits.record(route, &self.stats);
                 }
@@ -1638,7 +1664,14 @@ struct DecisionHits {
     /// Top-level rule slots each committed pass chose — transition picks
     /// included. `sub-rules` block matches add nothing: a block-local
     /// index must not alias the top-level /rules counters.
-    slots: Vec<usize>,
+    slots: SmallVec<[usize; 2]>,
+    /// Enabled top-level rules that matched on the committing passes but
+    /// were walked past (PASS / absent / UDP-incapable target): hits
+    /// upstream, never misses.
+    skipped: SmallVec<[usize; 2]>,
+    /// The scan of the top-level list ended without an accepted match
+    /// (implicit DIRECT): every enabled rule missed.
+    no_match: bool,
     /// The terminal outcome's `rule_match` bucket — absent on the
     /// mode-dispatch early outs, which tally nothing.
     outcome: Option<(&'static str, &'static str)>,
@@ -1649,8 +1682,14 @@ impl DecisionHits {
     /// /rules counters, the outcome to the aggregate. Draining makes a
     /// second call a no-op, so the inline and deferred sites share it.
     fn record(&mut self, route: &RouteTable, stats: &Statistics) {
+        for index in self.skipped.drain(..) {
+            route.rule_stats.record_skipped_hit(index);
+        }
         for index in self.slots.drain(..) {
             route.rule_stats.record_hit(index);
+        }
+        if std::mem::take(&mut self.no_match) {
+            route.rule_stats.record_no_match();
         }
         if let Some((rule_type, action)) = self.outcome.take() {
             stats.rule_match.increment(rule_type, action);
@@ -1718,6 +1757,9 @@ struct RouteTargetProbe<'a> {
     /// The rematch leaf a matched target unwrapped to — stashed so the
     /// caller can commit its re-entry after the scan returns it.
     rematch: &'a std::cell::Cell<Option<RematchCandidate>>,
+    /// Top-level rules this pass matched and walked past; the caller keeps
+    /// the terminal pass's list (an enrichment re-scan starts it afresh).
+    skipped: Option<&'a std::cell::RefCell<SmallVec<[usize; 2]>>>,
 }
 
 /// `true` when `adapter` dials through a DIRECT/COMPATIBLE hop for
@@ -1818,6 +1860,14 @@ impl RouteTargetProbe<'_> {
 }
 
 impl TargetProbe for RouteTargetProbe<'_> {
+    fn skipped_match(&self, rule_index: usize) {
+        if self.stats.is_some() {
+            if let Some(log) = self.skipped {
+                log.borrow_mut().push(rule_index);
+            }
+        }
+    }
+
     fn rule_enabled(&self, rule_index: usize) -> bool {
         // A `sub-rules` block carries no disable table — every block rule
         // scans enabled (spec: blocks never inherit the top-level
@@ -5890,6 +5940,34 @@ sub-rules:
                 "the committed main-list slot counts one hit"
             );
             assert_eq!(route.rule_stats.view(1).hits, 0, "MATCH was never reached");
+        }
+
+        /// `/rules` miss accounting follows the upstream wrapper: every
+        /// enabled rule walked past is a miss, a PASS-skipped match is a
+        /// hit, and an exhausted scan misses everything.
+        #[tokio::test]
+        async fn miss_counts_follow_the_upstream_walk() {
+            let tunnel = rematch_tunnel(
+                r#"
+rules:
+  - DOMAIN,a.test,REJECT
+  - DOMAIN,b.test,PASS
+  - DOMAIN-SUFFIX,test,REJECT
+  - DOMAIN,never.test,REJECT
+"#,
+            );
+            // a.test: rule 0 accepts.
+            routed(&tunnel, "a.test").await;
+            // b.test: rule 0 misses, rule 1 hits but is PASS, rule 2 accepts.
+            routed(&tunnel, "b.test").await;
+            // x.org: nothing matches, the whole list misses.
+            let (adapter, _) = routed(&tunnel, "x.org").await;
+            assert_eq!(adapter, "DIRECT");
+            let route = tunnel.inner().route();
+            let miss: Vec<u64> = route.rule_stats.misses().iter().map(|m| m.misses).collect();
+            let hit: Vec<u64> = (0..4).map(|i| route.rule_stats.view(i).hits).collect();
+            assert_eq!(hit, vec![1, 1, 1, 0]);
+            assert_eq!(miss, vec![2, 1, 1, 1]);
         }
 
         /// A rematch-selected block that exhausts still commits the
