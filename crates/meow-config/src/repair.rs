@@ -50,9 +50,13 @@ const LOG_CAP: usize = 4096;
 
 /// Drain the repairs recorded process-wide since the last call.
 pub fn take_repairs() -> Vec<String> {
+    let mut seen = HashSet::new();
     LOG.lock()
         .map(|mut l| std::mem::take(&mut *l))
         .unwrap_or_default()
+        .into_iter()
+        .filter(|m| seen.insert(m.clone()))
+        .collect()
 }
 
 /// Log one repair at WARN (`config repaired: <msg>`) and remember it.

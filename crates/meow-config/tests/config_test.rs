@@ -1382,7 +1382,10 @@ dns:
   nameserver:
     - quic://dns.adguard.com
 "#;
-    match load_config_from_str(yaml).await {
+    // Default mode: the entry is dropped with a `config repaired:` warning
+    // on a build without the feature (CF-05); `strict` keeps the refusal
+    // that names the feature.
+    match load_config_from_str(&format!("strict: true\n{yaml}")).await {
         Ok(_) if cfg!(feature = "dns-quic") => {}
         Ok(_) => panic!("this entry must be refused without the dns-quic feature"),
         Err(err) if cfg!(feature = "dns-quic") => panic!("{err}"),

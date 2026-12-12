@@ -68,7 +68,9 @@ pub(crate) fn parse_rules_full_with_targets(
                 line, index, "rules", targets, &parse, mentions,
             ) {
                 Ok(Some(rule)) => {
-                    if let Some(reason) = domain_payload_defect(rule.as_ref()) {
+                    if let Some(reason) =
+                        domain_payload_defect(rule.as_ref()).filter(|_| !rule.never_matches())
+                    {
                         warn!("rules: '{}' has {reason}", line.trim());
                     }
                     rules.push(rule);
@@ -475,7 +477,8 @@ mod tests {
             let warns = cap.take();
             assert_eq!(rules.len(), 1, "{line}: lenient mode must keep the rule");
             assert!(
-                warns.contains("dead domain payload") && warns.contains(line),
+                (warns.contains("dead domain payload") || warns.contains("missing payload"))
+                    && warns.contains(line),
                 "{line}: the dead payload must be surfaced, got: {warns}"
             );
             let err = parse_rules(&raw, &ctx, true)
@@ -513,7 +516,10 @@ mod tests {
             assert_eq!(rules.len(), 1, "{line}: lenient mode must keep the slot");
             // CF-06: the match-all is NOT kept live — it becomes a
             // never-matching placeholder with a loud repair warning.
-            assert!(rules[0].never_matches(), "{line}: must not stay a match-all");
+            assert!(
+                rules[0].never_matches(),
+                "{line}: must not stay a match-all"
+            );
             assert!(
                 warns.contains("config repaired:")
                     && warns.contains("missing payload")
@@ -542,7 +548,10 @@ mod tests {
         let rules = parse_rules(&raw, &ctx, false).expect("lenient mode keeps the slot");
         let warns = cap.take();
         assert_eq!(rules.len(), 1, "lenient mode must keep the slot");
-        assert!(rules[0].never_matches(), "an empty needle must not match all");
+        assert!(
+            rules[0].never_matches(),
+            "an empty needle must not match all"
+        );
         assert!(
             warns.contains("config repaired:")
                 && warns.contains("missing payload")

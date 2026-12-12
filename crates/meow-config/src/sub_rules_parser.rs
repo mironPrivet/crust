@@ -99,7 +99,9 @@ fn parse_sub_rules_inner(
                     line, index, &scope, targets, &parse, mentions,
                 ) {
                     Ok(Some(rule)) => {
-                        if let Some(reason) = domain_payload_defect(rule.as_ref()) {
+                        if let Some(reason) =
+                            domain_payload_defect(rule.as_ref()).filter(|_| !rule.never_matches())
+                        {
                             warn!("sub-rules '{block_name}': '{}' has {reason}", line.trim());
                         }
                         rules.push(rule);
