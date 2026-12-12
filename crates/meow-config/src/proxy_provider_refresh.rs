@@ -295,6 +295,7 @@ async fn health_check_loop(
 ) {
     let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut first = true;
     loop {
         // Resolve this iteration's generation *before* the wait: the
         // sleep listens on that provider's member-commit Notify, so a
@@ -327,9 +328,28 @@ async fn health_check_loop(
         // generation parked on may swap out mid-sleep; the probe below
         // still runs on it — harmless — and the next iteration rebinds.
         tokio::select! {
-            _ = ticker.tick() => {}
-            _ = provider.members_changed().notified() => {}
+            _ = ticker.tick() => {
+                // The first tick is immediate and the construction-time
+                // payload commit left a stored permit: one sweep answers
+                // both, as mihomo's single check-on-load does (a leftover
+                // permit would probe every member a second time at once).
+                if first {
+                    let _ = tokio::time::timeout(
+                        Duration::ZERO,
+                        provider.members_changed().notified(),
+                    )
+                    .await;
+                }
+            }
+            _ = provider.members_changed().notified() => {
+                // Same sweep, the other way round: the commit woke us
+                // before the immediate first tick, so drop that tick.
+                if first {
+                    let _ = tokio::time::timeout(Duration::ZERO, ticker.tick()).await;
+                }
+            }
         }
+        first = false;
         let members: Vec<_> = provider
             .proxies()
             .into_iter()
@@ -594,6 +614,58 @@ mod tests {
             Some(want),
             "the tick must have refreshed the file provider"
         );
+    }
+
+    /// The load-time sweep runs once: the immediate first tick and the
+    /// stored permit of the construction-time payload commit are one check
+    /// in mihomo, not two (the second would double every member's history).
+    #[tokio::test]
+    async fn health_check_loop_first_sweep_runs_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let raw = RawProxyProvider {
+            provider_type: "inline".to_string(),
+            payload: Some(vec![serde_json::json!({"name": "d", "type": "direct"})]),
+            url: None,
+            path: None,
+            health_check: Some(crate::raw::RawHealthCheck {
+                enable: Some(true),
+                url: Some(format!("http://127.0.0.1:{port}/")),
+                interval: Some(3600),
+                timeout: None,
+                expected_status: None,
+                lazy: None,
+                extra: Default::default(),
+            }),
+            ..raw_provider(None)
+        };
+        let provider = Arc::new(
+            ProxyProvider::new("inl", &raw, Some(dir.path()), true, false, Default::default())
+                .expect("inline provider must build"),
+        );
+        provider.refresh().await.expect("inline payload loads");
+        assert_eq!(provider.proxies().len(), 1);
+        let reg = Arc::new(DashMap::new());
+        reg.insert("inl".to_string(), provider);
+        let sup = ProxyProviderRefreshSupervisor::default();
+        sup.reconcile(&reg, Some(&HashMap::from([("inl".to_string(), raw_provider(None))])));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let member = Arc::clone(&reg.get("inl").unwrap().proxies()[0]);
+        assert_eq!(member.delay_history().len(), 1, "one load-time sweep");
     }
 
     /// A provider with `health-check` gets its own probe loop at the
