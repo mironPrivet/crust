@@ -9398,25 +9398,17 @@ mod global_route_binding_tests {
         )
     }
 
-    /// Rejected after the rebuild (and so after its fetch) by a
-    /// `listeners:` admission check — but not the document-shape one:
-    /// `resolve_named_listeners` now runs before the global-route
-    /// preinstall, so a malformed entry (the old `udp: true` + managed
-    /// firewall) is refused before the binding ever installs and this
-    /// test could no longer observe it. `proxy: ghost` is document-shape
-    /// *valid* because a group declares the name, yet the group itself
-    /// keeps the lenient warn-drop contract (`type: bogus` builds in no
-    /// feature build, and `strict: false` pins the lenient path a strict
-    /// document would turn into a pre-fetch bail), so the rebuilt map has
-    /// no `ghost` and `validate_listener_proxy_targets` refuses it after
-    /// the rule-provider prefetch. A completely undeclared name cannot
-    /// exercise this path: PUT's shape gate rejects it before the
-    /// preinstall and before any fetch. The only later listeners gate,
-    /// `ensure_listeners_supported`, is unreachable here: tests get the
-    /// permissive `listener_gate`.
-    const BAD_LISTENERS: &str = "strict: true\n\
-         proxy-groups:\n  - name: ghost\n    type: bogus\n\
-         listeners:\n  - name: tp\n    type: mixed\n    port: 7895\n    proxy: ghost\n";
+    /// Rejected after the rule-provider fetch, and still refused under the
+    /// CF-07 repair+warn semantics. `strict: true` is no longer usable for
+    /// this: it turns the document-level defect into a pre-fetch bail, so
+    /// the fetch (and the preinstalled binding it runs under) would never
+    /// be observed. And the former `ghost` listener/group defect is now
+    /// repaired (`type: bogus` -> `select`, dangling target -> `REJECT`)
+    /// and the candidate accepted. A malformed `REMATCH-NAME` predicate
+    /// (empty alternative) is the unrepairable kind: it fails the load in
+    /// both modes (issue #974) and is only found when `sub-rules:` are
+    /// parsed, which the rebuild does after the rule-providers have loaded.
+    const BAD_LISTENERS: &str = "sub-rules:\n  blk:\n    - REMATCH-NAME,a//b,REJECT\n";
 
     const GLOBAL_LO: &str =
         "tun:\n  enable: true\n  auto-route: global\n  outbound-interface: lo\n";
@@ -9536,10 +9528,9 @@ mod global_route_binding_tests {
         let listener_flow = state.tunnel.inner().udp_flush_watch();
         let (status, body) = put(&state, &candidate(GLOBAL_LO, &origin, BAD_LISTENERS)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        // Under `strict: true` the unbuildable `ghost` group refuses the
-        // candidate inside the rebuild, after the fetch (the default mode
-        // would repair it — CF-07 — and the listener target with it).
-        assert!(body.contains("'ghost'"), "{body}");
+        // The malformed REMATCH-NAME predicate is refused inside the
+        // rebuild, after the fetch, in the default (repairing) mode.
+        assert!(body.contains("REMATCH-NAME"), "{body}");
         assert_eq!(origin.take_seen(), vec![Some("lo".to_string())]);
         assert_eq!(iface(), None, "a rejected PUT must not leave a binding");
         assert!(state.tunnel.inner().nat_table.contains_key(&nat_key));
