@@ -128,7 +128,12 @@ fn address_and_auth_repairs() {
 
     let (raw, log) = load("dns:\n  enable: true\n  nameserver: ['1.1.1.1:99999', '8.8.8.8']\n");
     assert_eq!(raw.dns.unwrap().nameserver.unwrap(), ["8.8.8.8"]);
-    assert!(log.contains("invalid port"), "{log}");
+    assert!(log.contains("not a usable nameserver"), "{log}");
+    assert!(log.contains("invalid port in nameserver"), "{log}");
+
+    let (raw, log) = load("dns:\n  enable: true\n  nameserver: ['ftp://1.1.1.1', '8.8.8.8']\n");
+    assert_eq!(raw.dns.unwrap().nameserver.unwrap(), ["8.8.8.8"]);
+    assert!(log.contains("ftp://1.1.1.1"), "{log}");
 }
 
 #[test]

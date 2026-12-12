@@ -762,10 +762,10 @@ fn repair_auth_and_addresses(raw: &mut RawConfig, cx: &mut Cx<'_>) {
             let mut kept = Vec::with_capacity(servers.len());
             for s in servers {
                 match meow_dns::upstream::NameServerEntry::parse(&s) {
-                    Err(e) if e.to_string().contains("port") => cx.fix(format!(
-                        "{field}: entry {s:?} has an invalid port ({e}) -> entry dropped"
+                    Err(e) => cx.fix(format!(
+                        "{field}: entry {s:?} is not a usable nameserver ({e}) -> entry dropped"
                     )),
-                    _ => kept.push(s),
+                    Ok(_) => kept.push(s),
                 }
             }
             *list = Some(kept);
