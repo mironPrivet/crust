@@ -700,12 +700,15 @@ fn scalar_coercions_match_the_direct_path() {
         err.contains("invalid boolean (expects true/false, or yes/no/on/off)"),
         "quoted non-bool must fail strict booleans, got: {err}"
     );
-    for doc in ["port: -5\n", "port: 70000\n", "port: 1_0_0_x\n"] {
-        assert!(
-            meow_config::parse_raw_yaml(doc).is_err(),
-            "{doc:?} must be an invalid u16"
-        );
+    // Out-of-range inbound ports (`-5`, `70000`) load as unset like Go
+    // (CF-04); only text that is not a number at all still errors.
+    for doc in ["port: -5\n", "port: 70000\n"] {
+        assert_eq!(meow_config::parse_raw_yaml(doc).unwrap().port, None, "{doc:?}");
     }
+    assert!(
+        meow_config::parse_raw_yaml("port: 1_0_0_x\n").is_err(),
+        "non-numeric port text must still be rejected"
+    );
 }
 
 /// Review finding 1 (non-finite collapse): under the `serde_json::Value`
