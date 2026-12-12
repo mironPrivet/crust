@@ -38,8 +38,13 @@ struct Configs {
     tproxy_port: u16,
     #[serde(rename = "allow-lan")]
     allow_lan: bool,
-    #[serde(rename = "tun-enable")]
-    tun_enable: bool,
+    tun: Tun,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Tun {
+    enable: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -106,7 +111,7 @@ pub async fn status(ctx: &Ctx) -> anyhow::Result<()> {
     )?;
     writeln!(text, "mode         {}", configs.mode)?;
     writeln!(text, "log level    {}", configs.log_level)?;
-    writeln!(text, "tun          {}", on_off(configs.tun_enable))?;
+    writeln!(text, "tun          {}", on_off(configs.tun.enable))?;
     if !ports.is_empty() {
         writeln!(text, "ports        {}", ports.join(", "))?;
     }
@@ -144,9 +149,9 @@ pub async fn tun(ctx: &Ctx, state: Option<Switch>) -> anyhow::Result<()> {
     }
     let configs = configs(ctx).await?;
     if ctx.json {
-        return print_json(&json!({ "tun-enable": configs.tun_enable }));
+        return print_json(&json!({ "tun-enable": configs.tun.enable }));
     }
-    print(&format!("{}\n", on_off(configs.tun_enable)))
+    print(&format!("{}\n", on_off(configs.tun.enable)))
 }
 
 pub async fn rules(ctx: &Ctx, filter: Option<&str>) -> anyhow::Result<()> {

@@ -272,10 +272,18 @@ pub async fn proxy_list(ctx: &Ctx, filter: Option<&str>) -> anyhow::Result<()> {
 }
 
 pub async fn proxy_show(ctx: &Ctx, name: &str) -> anyhow::Result<()> {
-    let answer = ctx
-        .client
-        .get(&format!("/proxies/{}", encode(name)))
-        .await?;
+    // A provider member is not a route-table entry (mihomo answers 404 for
+    // it): look it up under its provider.
+    let answer = match ctx.client.get(&format!("/proxies/{}", encode(name))).await {
+        Ok(answer) => answer,
+        Err(e) if refused_with(&e) == Some(StatusCode::NOT_FOUND) => {
+            match provider_member(ctx, name).await? {
+                Some((_, member)) => member,
+                None => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
     ctx.show(answer, |proxy: ProxyInfo| {
         let mut text = String::new();
         writeln!(text, "{}", proxy.name)?;
@@ -309,8 +317,27 @@ pub async fn proxy_show(ctx: &Ctx, name: &str) -> anyhow::Result<()> {
 
 pub async fn proxy_test(ctx: &Ctx, name: &str, probe: &Probe) -> anyhow::Result<()> {
     let timeout = probe.probe_timeout.to_string();
+    // Route-table proxies and groups test under `/proxies`; a provider
+    // member only under its provider.
+    let in_route = match ctx.client.get(&format!("/proxies/{}", encode(name))).await {
+        Ok(_) => true,
+        Err(e) if refused_with(&e) == Some(StatusCode::NOT_FOUND) => false,
+        Err(e) => return Err(e),
+    };
+    let base = if in_route {
+        format!("/proxies/{}/delay", encode(name))
+    } else {
+        match provider_member(ctx, name).await? {
+            Some((provider, _)) => format!(
+                "/providers/proxies/{}/{}/healthcheck",
+                encode(&provider),
+                encode(name)
+            ),
+            None => format!("/proxies/{}/delay", encode(name)),
+        }
+    };
     let path = with_query(
-        &format!("/proxies/{}/delay", encode(name)),
+        &base,
         &[("url", Some(&probe.url)), ("timeout", Some(&timeout))],
     );
     let client = ctx.client.waiting_at_least(
@@ -461,6 +488,26 @@ async fn all_proxies(ctx: &Ctx) -> anyhow::Result<HashMap<String, ProxyInfo>> {
         proxies.entry(proxy.name.clone()).or_insert(proxy);
     }
     Ok(proxies)
+}
+
+/// The provider and body of the provider member called `name`.
+async fn provider_member(ctx: &Ctx, name: &str) -> anyhow::Result<Option<(String, Value)>> {
+    let providers: ProviderMap =
+        serde_json::from_value(ctx.client.get("/providers/proxies").await?)?;
+    let mut providers: Vec<(String, ProviderMembers)> = providers
+        .providers
+        .into_iter()
+        .filter(|(_, provider)| provider.vehicle_type != "Compatible")
+        .collect();
+    providers.sort_by(|a, b| a.0.cmp(&b.0));
+    for (provider_name, provider) in providers {
+        for member in provider.proxies {
+            if member.get("name").and_then(Value::as_str) == Some(name) {
+                return Ok(Some((provider_name, member)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Proxy-provider members, providers by name, members in provider order.

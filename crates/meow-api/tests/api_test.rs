@@ -1213,19 +1213,17 @@ async fn provider_members_carry_provider_name() {
         serde_json::json!(["home", "hk-01", "jp-01"])
     );
 
-    // A provider node resolves on `/proxies/{name}` too, naming its provider.
+    // A provider node is not a route-table entry: mihomo's
+    // `/proxies/{name}` answers 404 for it.
     let (status, node) = get_json(&state, "/proxies/hk-01").await;
-    assert_eq!(status, StatusCode::OK, "{node}");
-    assert_eq!(node["name"], "hk-01");
-    assert_eq!(node["provider-name"], "airport");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{node}");
     let (_, home) = get_json(&state, "/proxies/home").await;
     assert_eq!(home["provider-name"], "");
 }
 
-/// `GET /proxies/{name}/delay` used to 404 for a provider node, so a client
-/// probing each member of a `use:` group there saw every provider node as
-/// down. It now probes the provider's own adapter, the same one
-/// `/providers/proxies/{provider}/{name}/healthcheck` probes.
+/// A provider node is probed under its provider, as mihomo has it —
+/// `/proxies/{name}/delay` is a 404 for it. The probe goes to the
+/// provider's own adapter.
 #[tokio::test]
 async fn provider_member_delay_resolves_through_proxies_route() {
     let nodes = socks5_nodes(&["hk-01"], spawn_socks5_relay().await);
@@ -1236,6 +1234,12 @@ async fn provider_member_delay_resolves_through_proxies_route() {
     let (status, body) = get_json(
         &state,
         &format!("/proxies/hk-01/delay?url={url}&timeout=5000"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = get_json(
+        &state,
+        &format!("/providers/proxies/airport/hk-01/healthcheck?url={url}&timeout=5000"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1299,9 +1303,12 @@ rules: ['MATCH,PROXY']
     let (status, twin) = get_json(&state, "/proxies/twin").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(twin["provider-name"], "", "the inline proxy wins");
-    let (status, shared) = get_json(&state, "/proxies/shared").await;
+    // Provider nodes are not route-table entries.
+    let (status, _) = get_json(&state, "/proxies/shared").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, shared) = get_json(&state, "/providers/proxies/alpha/shared").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(shared["provider-name"], "alpha", "first provider by name");
+    assert_eq!(shared["provider-name"], "alpha");
     let (status, beta) = get_json(&state, "/providers/proxies/beta/shared").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(beta["provider-name"], "beta");
@@ -2202,6 +2209,7 @@ async fn patch_configs_global_ua_lifecycle() {
     };
     let get_ua = |state: &Arc<AppState>| {
         let app = create_router(Arc::clone(state));
+        let state = Arc::clone(state);
         async move {
             let json = body_json(
                 app.oneshot(
@@ -2213,9 +2221,21 @@ async fn patch_configs_global_ua_lifecycle() {
                 .unwrap(),
             )
             .await;
+            let crust = body_json(
+                create_router(state)
+                    .oneshot(
+                        Request::get("/crust/configs")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert!(json.get("global-client-fingerprint").is_none());
             (
                 json["global-ua"].as_str().unwrap().to_string(),
-                json["global-client-fingerprint"]
+                crust["global-client-fingerprint"]
                     .as_str()
                     .unwrap()
                     .to_string(),
@@ -2745,7 +2765,18 @@ async fn put_configs_commits_global_ua_and_client_fingerprint() {
             )
             .await;
             assert_eq!(json["global-ua"], "mihomo/v1.18.0");
-            assert_eq!(json["global-client-fingerprint"], "chrome");
+            let crust = body_json(
+                create_router(Arc::clone(&state))
+                    .oneshot(
+                        Request::get("/crust/configs")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(crust["global-client-fingerprint"], "chrome");
             break;
         }
         attempts += 1;
@@ -2932,21 +2963,20 @@ async fn put_configs_roundtrips_top_level_knobs() {
             .unwrap()
         }
     };
-    let get = || {
+    let get_at = |uri: &'static str| {
         let app = create_router(Arc::clone(&state));
         async move {
             body_json(
-                app.oneshot(
-                    Request::get("/configs")
-                        .body(axum::body::Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap(),
+                app.oneshot(Request::get(uri).body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap(),
             )
             .await
         }
     };
+    let get = || get_at("/configs");
+    // crust-only keys sit on their own endpoint; `/configs` carries mihomo's.
+    let get_crust = || get_at("/crust/configs");
 
     // GET reports keep-alive from the live process global. The lane
     // `process_globals_lane` keeps every config-committing sibling out
@@ -2975,10 +3005,12 @@ async fn put_configs_roundtrips_top_level_knobs() {
         assert_eq!(json["keep-alive-idle"], 45);
         assert_eq!(json["keep-alive-interval"], 5);
         assert_eq!(json["disable-keep-alive"], true);
-        assert_eq!(json["store-selected"], false);
-        assert_eq!(json["store-fake-ip"], true);
+        assert!(json.get("store-selected").is_none());
+        let crust = get_crust().await;
+        assert_eq!(crust["store-selected"], false);
+        assert_eq!(crust["store-fake-ip"], true);
     }
-    let json = get().await;
+    let json = get_crust().await;
     assert_eq!(
         json["ntp"],
         serde_json::json!({
@@ -3025,7 +3057,7 @@ async fn put_configs_roundtrips_top_level_knobs() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    let json = get().await;
+    let json = get_crust().await;
     assert_eq!(json["ntp"]["enable"], true, "PATCH must not touch ntp:");
     assert_eq!(
         json["store-selected"], false,
@@ -9039,7 +9071,9 @@ async fn put_configs_requires_restart_to_change_the_controller_secret() {
             "mode: global\nsecret: new-yaml-value\n",
             StatusCode::BAD_REQUEST,
         ),
-        ("/configs", "mode: global\n", StatusCode::BAD_REQUEST),
+        // A document that omits `secret` keeps the running one (mihomo
+        // never reads it on reload) — the usual dashboard payload.
+        ("/configs", "mode: global\n", StatusCode::NO_CONTENT),
         (
             "/configs",
             "mode: direct\nsecret: original-yaml-value\n",
@@ -9067,6 +9101,9 @@ async fn put_configs_requires_restart_to_change_the_controller_secret() {
                 "changing the controller secret requires a restart"
             );
             assert_eq!(state.raw_config.read().mode.as_deref(), Some("rule"));
+        }
+        if uri == "/configs" && candidate == "mode: global\n" {
+            assert_eq!(state.raw_config.read().mode.as_deref(), Some("global"));
         }
         assert_eq!(
             state.raw_config.read().secret.as_deref(),
@@ -11583,7 +11620,8 @@ async fn patch_configs_tun_disable_stops_listener_and_round_trips() {
         tun_view(&before["tun"], &["enable", "mtu"]),
         serde_json::json!({"enable": true, "mtu": 1500})
     );
-    assert_eq!(before["tun-enable"], true);
+    assert_eq!(before["tun"]["enable"], true);
+    assert!(before.get("tun-enable").is_none());
 
     // Re-sending the current state is a no-op: the listener keeps running.
     let resp = patch_configs(&state, serde_json::json!({"tun": {"enable": true}})).await;
@@ -11607,7 +11645,7 @@ async fn patch_configs_tun_disable_stops_listener_and_round_trips() {
         tun_view(&after["tun"], &["enable", "mtu"]),
         serde_json::json!({"enable": false, "mtu": 1500})
     );
-    assert_eq!(after["tun-enable"], false);
+    assert_eq!(after["tun"]["enable"], false);
 }
 
 /// Without the `listener-tun` feature a `tun` patch turning TUN on fails
@@ -13614,15 +13652,26 @@ async fn put_configs_tun_disable_plus_named_tun_staged_ok() {
     );
 }
 
-/// `GET /configs` `tun-enable` reports the top-level section's device
+/// `GET /configs` `tun.enable` reports the top-level section's device
 /// only — a live named device does not read as `tun.enable`.
 #[tokio::test]
 async fn get_configs_tun_enable_ignores_named_tun() {
     let state = test_state(test_raw_config());
     install_named_tun(&state, "edge-tun").await;
     let json = get_configs_json(&state).await;
-    assert_eq!(json["tun-enable"], serde_json::json!(false));
     assert_eq!(json["tun"]["enable"], serde_json::json!(false));
+    let crust = body_json(
+        create_router(Arc::clone(&state))
+            .oneshot(
+                Request::get("/crust/configs")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(crust["tun-enable"], serde_json::json!(false));
 }
 
 /// A resolver rebuild that would move the fake-IP pool while a named
@@ -14799,4 +14848,67 @@ async fn go_route_table_405_404_and_auth_order() {
         call("GET", "/proxies/%ZZ", true).await.0,
         StatusCode::BAD_REQUEST
     );
+}
+
+/// `GET /configs` carries mihomo's key set exactly: the keys crust adds
+/// (`external-controller`, `store-*`, `tun-enable`, `ntp`,
+/// `global-client-fingerprint`) are served from `GET /crust/configs`, and
+/// an unset keep-alive reads `0` like mihomo's.
+#[tokio::test]
+async fn get_configs_has_only_mihomo_keys() {
+    let state = test_state_default();
+    let json = get_configs_json(&state).await;
+    let keys: std::collections::BTreeSet<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for extra in [
+        "external-controller",
+        "global-client-fingerprint",
+        "store-selected",
+        "store-fake-ip",
+        "tun-enable",
+        "ntp",
+    ] {
+        assert!(!keys.contains(extra), "{extra} must not be on /configs");
+    }
+    assert_eq!(json["keep-alive-idle"], 0);
+    assert_eq!(json["keep-alive-interval"], 0);
+    let crust = body_json(
+        create_router(Arc::clone(&state))
+            .oneshot(
+                Request::get("/crust/configs")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    for key in ["store-selected", "store-fake-ip", "tun-enable", "ntp"] {
+        assert!(crust.get(key).is_some(), "{key} missing on /crust/configs");
+    }
+}
+
+/// `GET /rules` reports `size` only for GEOIP/GEOSITE rules; the rest read
+/// `-1`.
+#[tokio::test]
+async fn get_rules_size_is_minus_one_outside_geo_rules() {
+    let state = test_state_default();
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::get("/rules")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let json = body_json(resp).await;
+    for rule in json["rules"].as_array().unwrap() {
+        if !matches!(rule["type"].as_str(), Some("GeoIP" | "GeoSite")) {
+            assert_eq!(rule["size"], -1, "{rule}");
+        }
+    }
 }

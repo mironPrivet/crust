@@ -921,6 +921,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/configs",
             get(get_configs).put(put_configs).patch(update_configs),
         )
+        // mihomo's `/configs` key set only; what crust adds sits here.
+        .route("/crust/configs", get(get_crust_configs))
         .route("/metrics", get(get_metrics))
         .route(
             "/traffic",
@@ -1319,14 +1321,12 @@ async fn get_proxies(State(state): State<Arc<AppState>>) -> Json<ProxiesResponse
     Json(ProxiesResponse { proxies: result })
 }
 
-/// The proxy a `GET /proxies/{name}[/delay]` path names, with the
+/// The proxy a `chain-health` path names (crust-only), with the
 /// proxy-provider it came from (`""` for a route-table entry).
 ///
-/// Route-table keys come first: inline proxies, groups and built-ins, the
-/// set mihomo answers there. A miss falls back to the proxy-providers'
-/// members, where mihomo answers 404: a client that probes each member of
-/// a `use:` group through this route would otherwise see every provider
-/// node as down. Providers are searched in name order, the order
+/// Route-table keys come first: inline proxies, groups and built-ins. A
+/// miss falls back to the proxy-providers' members, which mihomo's own
+/// `/proxies/{name}` routes do not (they answer 404). Providers are searched in name order, the order
 /// `include-all` lists them in, so when two providers ship the same name
 /// the first one answers; `/providers/proxies/{provider}/{name}` reaches
 /// either.
@@ -1358,10 +1358,12 @@ fn find_proxy(
 async fn get_proxy(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
     let route = state.tunnel.route_snapshot();
     // mihomo answers an unknown name with `{"message": ...}`, not an empty body.
-    let Some((proxy, provider)) = find_proxy(&state, &route.proxies, &name) else {
+    // mihomo's `findProxyByName` reads the route table alone: a provider
+    // member is a 404 here and lives under `/providers/proxies/{p}/{n}`.
+    let Some(proxy) = route.proxies.get(name.as_str()) else {
         return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
-    Json(ProxyInfo::from_proxy(&proxy, &provider)).into_response()
+    Json(ProxyInfo::from_proxy(proxy, "")).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -1497,7 +1499,16 @@ async fn get_rules(State(state): State<Arc<AppState>>) -> Response {
                 rule_type: r.rule_type().mihomo_name(),
                 payload: r.payload(),
                 proxy: r.adapter(),
-                size: r.size(),
+                // `GetRecodeSize` is read for GEOIP and GEOSITE only; every
+                // other rule (RULE-SET, IP-ASN, SRC-GEOIP, …) reports -1.
+                size: if matches!(
+                    r.rule_type(),
+                    meow_common::RuleType::GeoIp | meow_common::RuleType::GeoSite
+                ) {
+                    r.size()
+                } else {
+                    -1
+                },
                 extra: RuleExtra {
                     disabled: stat.disabled,
                     hit_count: stat.hits,
@@ -1831,6 +1842,38 @@ impl From<meow_config::NtpConfig> for NtpFields {
     }
 }
 
+/// `GET /crust/configs` (meow extension): the `GET /configs` keys mihomo
+/// has no counterpart for. They live apart so a Clash dashboard sees
+/// exactly mihomo's key set on `/configs`.
+#[derive(Serialize)]
+struct CrustConfigResponse {
+    #[serde(
+        rename = "external-controller",
+        skip_serializing_if = "Option::is_none"
+    )]
+    external_controller: Option<String>,
+    /// mihomo's top-level `global-client-fingerprint` (issue #974) — the
+    /// committed document's value ("" when unset). PUT-only: adapters bake
+    /// it at parse, so it cannot hot-swap.
+    #[serde(rename = "global-client-fingerprint")]
+    global_client_fingerprint: String,
+    /// The effective `profile:` flags — resolved over the committed
+    /// document (`profile.store-fake-ip` > `dns.store-fake-ip` > false),
+    /// matching how mihomo reports them flat on `GET /configs`
+    /// (issue #974).
+    #[serde(rename = "store-selected")]
+    store_selected: bool,
+    #[serde(rename = "store-fake-ip")]
+    store_fake_ip: bool,
+    /// Whether the TUN listener is currently running (issue #326).
+    /// Mirrors `tun.enable` from the raw config and reflects actual
+    /// runtime state so nyanpasu can correctly render its toggle.
+    #[serde(rename = "tun-enable")]
+    tun_enable: bool,
+    /// The resolved `ntp:` section (issue #974).
+    ntp: NtpFields,
+}
+
 #[derive(Serialize)]
 struct ConfigResponse {
     mode: String,
@@ -1848,11 +1891,6 @@ struct ConfigResponse {
     redir_port: u16,
     #[serde(rename = "tproxy-port")]
     tproxy_port: u16,
-    #[serde(
-        rename = "external-controller",
-        skip_serializing_if = "Option::is_none"
-    )]
-    external_controller: Option<String>,
     #[serde(rename = "allow-lan")]
     allow_lan: bool,
     #[serde(rename = "bind-address")]
@@ -1909,11 +1947,6 @@ struct ConfigResponse {
     /// `clash.meta/<version>`).
     #[serde(rename = "global-ua")]
     global_ua: String,
-    /// mihomo's top-level `global-client-fingerprint` (issue #974) — the
-    /// committed document's value ("" when unset). PUT-only: adapters bake
-    /// it at parse, so it cannot hot-swap.
-    #[serde(rename = "global-client-fingerprint")]
-    global_client_fingerprint: String,
     /// mihomo's `tcp-concurrent` — the live dial policy (always reported:
     /// the process-global the next candidate selection reads, not the
     /// document's).
@@ -1933,35 +1966,58 @@ struct ConfigResponse {
     keep_alive_interval: u64,
     #[serde(rename = "disable-keep-alive")]
     disable_keep_alive: bool,
-    /// The effective `profile:` flags — resolved over the committed
-    /// document (`profile.store-fake-ip` > `dns.store-fake-ip` > false),
-    /// matching how mihomo reports them flat on `GET /configs`
-    /// (issue #974).
-    #[serde(rename = "store-selected")]
-    store_selected: bool,
-    #[serde(rename = "store-fake-ip")]
-    store_fake_ip: bool,
-    /// Whether the TUN listener is currently running (issue #326).
-    /// Mirrors `tun.enable` from the raw config and reflects actual
-    /// runtime state so nyanpasu can correctly render its toggle.
-    #[serde(rename = "tun-enable")]
-    tun_enable: bool,
     /// The `tun:` section as mihomo reports it, for clients reading
     /// `tun.enable` rather than `tun-enable`: `enable` is the running
     /// state, the other keys echo the committed section.
     tun: serde_json::Value,
-    /// The resolved `ntp:` section (issue #974).
-    ntp: NtpFields,
+}
+
+fn tun_is_running(state: &AppState) -> bool {
+    // `tun.enable` reports the top-level section's device only — a running
+    // named `type: tun` listener is not `tun.enable` (its lifecycle
+    // belongs to startup, not this toggle).
+    matches!(
+        state.tunnel.tun_owner(),
+        Some(meow_tunnel::TunOwner::TopLevel)
+    )
+}
+
+/// `GET /crust/configs` — the keys crust reports that mihomo's `/configs`
+/// has no counterpart for (see [`CrustConfigResponse`]).
+async fn get_crust_configs(State(state): State<Arc<AppState>>) -> Json<CrustConfigResponse> {
+    let raw = state.raw_config.read();
+    Json(CrustConfigResponse {
+        external_controller: raw.external_controller.clone(),
+        // Echo the committed value normalized, as the parsers resolve it:
+        // `"none"`/`""`/whitespace report unset, case/space folds away.
+        global_client_fingerprint: meow_config::proxy_parser::normalize_client_fingerprint(
+            raw.global_client_fingerprint.as_deref(),
+        )
+        .unwrap_or_default(),
+        // Effective profile flags — the resolved pair, so `GET` reports
+        // what selection/fake-IP persistence actually does, not the
+        // spelling the operator happened to use.
+        store_selected: meow_config::resolve_profile(&raw).store_selected,
+        store_fake_ip: meow_config::resolve_profile(&raw).store_fake_ip,
+        tun_enable: tun_is_running(&state),
+        // The committed document always resolves — it passed admission;
+        // the fallback keeps a hand-rolled test raw from failing the GET.
+        ntp: meow_config::resolve_ntp(&raw).map_or(
+            NtpFields {
+                enable: false,
+                server: "time.apple.com".to_string(),
+                port: 123,
+                interval: 30,
+                dialer_proxy: None,
+                write_to_system: false,
+            },
+            NtpFields::from,
+        ),
+    })
 }
 
 async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse> {
-    // `tun-enable`/`tun.enable` report the top-level section's device
-    // only — a running named `type: tun` listener is not `tun.enable`
-    // (its lifecycle belongs to startup, not this toggle).
-    let tun_running = matches!(
-        state.tunnel.tun_owner(),
-        Some(meow_tunnel::TunOwner::TopLevel)
-    );
+    let tun_running = tun_is_running(&state);
     let raw = state.raw_config.read();
     Json(ConfigResponse {
         mode: state.tunnel.mode().to_string(),
@@ -1971,7 +2027,6 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
         http_port: raw.port.unwrap_or(0),
         redir_port: raw.redir_port.unwrap_or(0),
         tproxy_port: raw.tproxy_port.unwrap_or(0),
-        external_controller: raw.external_controller.clone(),
         allow_lan: raw.allow_lan.unwrap_or(false),
         // mihomo's default is `*`.
         bind_address: raw.bind_address.clone().unwrap_or_else(|| "*".to_string()),
@@ -2053,12 +2108,6 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
         // latency probe actually sends (issue #974).
         // mihomo reports the effective UA, default included.
         global_ua: meow_common::effective_user_agent().to_string(),
-        // Echo the committed value normalized, as the parsers resolve it:
-        // `"none"`/`""`/whitespace report unset, case/space folds away.
-        global_client_fingerprint: meow_config::proxy_parser::normalize_client_fingerprint(
-            raw.global_client_fingerprint.as_deref(),
-        )
-        .unwrap_or_default(),
         // The live dial policy likewise — what the next candidate run
         // observes; a PATCH can flip it without a committed-document
         // round-trip (like `unified-delay` above).
@@ -2068,29 +2117,20 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
         find_process_mode: state.tunnel.process_lookup_mode().to_string(),
         // The live outbound keepalive posture — same live-vs-document
         // reporting as `tcp-concurrent` (issue #974).
-        keep_alive_idle: meow_common::outbound_tcp_keepalive().idle.as_secs(),
-        keep_alive_interval: meow_common::outbound_tcp_keepalive().interval.as_secs(),
+        // mihomo reports the configured number, `0` when the document sets
+        // none (its dialer then applies the OS-level default itself).
+        keep_alive_idle: if raw.keep_alive_idle.is_some() {
+            meow_common::outbound_tcp_keepalive().idle.as_secs()
+        } else {
+            0
+        },
+        keep_alive_interval: if raw.keep_alive_interval.is_some() {
+            meow_common::outbound_tcp_keepalive().interval.as_secs()
+        } else {
+            0
+        },
         disable_keep_alive: !meow_common::outbound_tcp_keepalive().enabled,
-        // Effective profile flags — the resolved pair, so `GET` reports
-        // what selection/fake-IP persistence actually does, not the
-        // spelling the operator happened to use.
-        store_selected: meow_config::resolve_profile(&raw).store_selected,
-        store_fake_ip: meow_config::resolve_profile(&raw).store_fake_ip,
-        tun_enable: tun_running,
         tun: reported_tun(raw.tun.as_ref(), tun_running),
-        // The committed document always resolves — it passed admission;
-        // the fallback keeps a hand-rolled test raw from failing the GET.
-        ntp: meow_config::resolve_ntp(&raw).map_or(
-            NtpFields {
-                enable: false,
-                server: "time.apple.com".to_string(),
-                port: 123,
-                interval: 30,
-                dialer_proxy: None,
-                write_to_system: false,
-            },
-            NtpFields::from,
-        ),
     })
 }
 
@@ -4871,9 +4911,9 @@ async fn get_proxy_delay(
 ) -> Response {
     let route = state.tunnel.route_snapshot();
     // upstream: hub/route/proxies.go::getProxyDelay — findProxyByName
-    // middleware runs before the query is read; provider members also
-    // resolve here (see `find_proxy`).
-    let Some((proxy, _)) = find_proxy(&state, &route.proxies, &name) else {
+    // middleware runs before the query is read, over the route table
+    // alone.
+    let Some(proxy) = route.proxies.get(name.as_str()).cloned() else {
         return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
     let timeout_ms = match parse_delay_params(&params, 16) {
@@ -6185,6 +6225,13 @@ async fn put_configs(
     // add/refresh — keep resolving before the lane: they never change
     // `tun:`, so the running listener's binding already covers them.)
     let mutation = CONFIG_MUTATION.lock().await;
+    // mihomo only reads the controller secret at startup, so a reload
+    // document that does not mention one (the usual dashboard payload)
+    // simply keeps the running secret: inherit it rather than read the
+    // omission as a change.
+    if raw_config.secret.is_none() {
+        raw_config.secret = state.raw_config.read().secret.clone();
+    }
     // Compare YAML fields to preserve reloads with a startup secret override.
     let secret_changed = {
         let live = state.raw_config.read();
