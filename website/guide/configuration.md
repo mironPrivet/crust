@@ -282,6 +282,41 @@ to upstream mihomo, the following are hard load-time errors instead of warnings:
 Forward-compatibility fields that meow-rs does not implement (e.g. some `geodata`
 sub-keys) are accepted and ignored with a one-time warning so upstream configs still load.
 
+### Config repair — typo-level defects still start
+
+A config that Go mihomo accepts, or whose only problem is a typo-level defect, **starts**.
+crust repairs the document **in memory** (your file is never rewritten) and logs one
+`WARN` line per repair, prefixed `config repaired:` and naming the file (and line when
+known), the element, what was wrong and the repaired value. `crust -t` prints the same list
+and exits 0; `PUT /configs` and reload accept a repairable config with the usual status
+(no extra header or body). Where no unambiguous repair exists the **fail-closed** choice is
+made (`REJECT`, or a never-matching slot) and the warning says so — traffic is never sent
+around the VPN by a silently dropped rule.
+
+Repair kinds:
+
+| Element | Defect | Repair |
+| --- | --- | --- |
+| proxy name | empty / missing / padded | `proxy-<index>` / trimmed |
+| proxy | `type`/`cipher`/`network` case or spaces; padded `server`/`uuid`; quoted `port`; unknown `ip-version` | normalized / `ip-version` removed |
+| proxy | unknown or missing `type`, missing `server`/`port` | kept **out of the proxy set** |
+| proxy | known type with a bad value (bad cipher, bad uuid, port 0, ...) | stays bound as an unavailable node (dials fail closed) |
+| `dialer-proxy` | padded / unknown name / self / cycle | trimmed / removed (the proxy dials directly) |
+| group | unknown `type` | `select` |
+| group | bad `strategy`, `url`, `expected-status`, `filter`, `interval`, `tolerance` | default (field unset) |
+| group | missing / padded member, missing `use:` provider | dropped / trimmed |
+| group | cycle through members | the member closing the cycle is dropped |
+| group | no valid member left | single `REJECT` |
+| group / listener | empty or duplicate name | `group-<index>` / `-2`, `-3`, ... suffix |
+| rule | whitespace, type case, trailing comma, flag position, bare IP in `IP-CIDR`, spaces in `AND`/`OR`/`NOT` | normalized |
+| rule | unknown target proxy/group | target `REJECT` (fail closed) |
+| rule | unknown type, missing or invalid payload, undefined `SUB-RULE`/`RULE-SET` | never-matching placeholder (the slot, numbering and hit counts stay) |
+| listeners / API | duplicate port; bad `external-controller` / `dns.listen`; `listeners[].proxy` naming nothing; `listeners[].rule` naming no block; malformed `authentication` entry; DNS nameserver with a bad port | later listener dropped / endpoint disabled / `REJECT` / cleared / entry dropped |
+
+Hardening that protects the process (control bytes and NUL in names, absurd sizes and
+durations, YAML depth) is unchanged. Set `strict: true` (below) to get the original
+refusal for every item above — the repair pass is then skipped entirely.
+
 ### `strict: true` — fail loudly on unparseable entries
 
 By default an entry that fails to parse — a `proxies:` node, a `proxy-groups:` block, a
