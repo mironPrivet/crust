@@ -749,7 +749,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             crate::cors::handle,
         ))
     } else {
-        router
+        router.layer(middleware::from_fn(crate::cors::vary_origin_only))
     };
     let app = router.with_state(state);
     // `allow_header_compat` has to see the response after the method

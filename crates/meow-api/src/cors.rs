@@ -112,6 +112,19 @@ fn canonical_header_key(s: &str) -> String {
     out
 }
 
+/// The no-secret controller mounts no CORS grants (see the module docs), but
+/// upstream's middleware still stamps `Vary: Origin` on every non-preflight
+/// answer — a cache hint, not a grant. Mirror just that: the response
+/// carries the header and nothing else changes.
+pub async fn vary_origin_only(req: Request<Body>, next: Next) -> Response<Body> {
+    let preflight = is_preflight(&req);
+    let mut resp = next.run(req).await;
+    if !preflight {
+        resp.headers_mut().append(header::VARY, VARY_ORIGIN);
+    }
+    resp
+}
+
 /// The configured `cors.New` middleware — verbatim wire mirror of the
 /// upstream shape (issue #974). Mounted outside Bearer auth (so
 /// preflights answer) only when a secret is configured — the no-secret

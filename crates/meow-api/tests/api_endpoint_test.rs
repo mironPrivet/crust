@@ -214,6 +214,27 @@ async fn cors_no_secret_mode_emits_no_grants() {
 }
 
 #[tokio::test]
+async fn cors_no_secret_mode_still_stamps_vary_origin_on_plain_answers() {
+    // Upstream's middleware appends `Vary: Origin` to every non-preflight
+    // answer, grant or not. The no-secret controller keeps its no-grants
+    // posture but carries the same cache hint, with no CORS grant headers.
+    let state = test_state(configured(&["*"], true), None);
+    let resp = create_router(state)
+        .oneshot(
+            Request::get("/version")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(vary_values(&resp), vec!["origin"]);
+    assert!(!resp
+        .headers()
+        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+}
+
+#[tokio::test]
 async fn cors_absent_map_no_origin_gets_vary_only() {
     let state = test_state(Default::default(), Some("s3cret"));
     let resp = create_router(state)
