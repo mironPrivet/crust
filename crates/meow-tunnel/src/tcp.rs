@@ -711,8 +711,14 @@ fn remote_destination(
     if let Some(peer) = remote.tcp_stream().and_then(|tcp| tcp.peer_addr().ok()) {
         return peer.ip().to_canonical().to_string();
     }
+    adapter_addr_host(proxy, metadata)
+}
+
+/// The host half of the leaf adapter's own address — upstream's
+/// `adapterAddr` fallback and `packetConn.RemoteDestination`.
+pub(crate) fn adapter_addr_host(proxy: &dyn ProxyAdapter, metadata: &Metadata) -> String {
     let addr = leaf_proxy(proxy, metadata)
-        .map_or_else(|| proxy.addr().to_owned(), |l| l.addr().to_owned());
+        .map_or_else(|| proxy.addr().to_owned(), |leaf| leaf.addr().to_owned());
     let host = match addr.rsplit_once(':') {
         Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h,
         _ => addr.as_str(),
@@ -837,6 +843,45 @@ mod tests {
             false,
             false,
         )))
+    }
+
+    /// Upstream `adapterAddr` fallback: the host half of the adapter's
+    /// own address — `host:port`, `[v6]:port` or a bare host.
+    #[test]
+    fn adapter_addr_host_strips_the_port() {
+        struct At(&'static str);
+        #[async_trait::async_trait]
+        impl meow_common::ProxyAdapter for At {
+            fn name(&self) -> &str {
+                "at"
+            }
+            fn adapter_type(&self) -> meow_common::AdapterType {
+                meow_common::AdapterType::Socks5
+            }
+            fn addr(&self) -> &str {
+                self.0
+            }
+            fn support_udp(&self) -> bool {
+                false
+            }
+            async fn dial_tcp(&self, _m: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+                unreachable!()
+            }
+            async fn dial_udp(
+                &self,
+                _m: &Metadata,
+            ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+                unreachable!()
+            }
+            fn health(&self) -> &meow_common::ProxyHealth {
+                unreachable!()
+            }
+        }
+        let m = Metadata::default();
+        assert_eq!(adapter_addr_host(&At("127.0.0.1:1080"), &m), "127.0.0.1");
+        assert_eq!(adapter_addr_host(&At("[::1]:1080"), &m), "::1");
+        assert_eq!(adapter_addr_host(&At("proxy.example"), &m), "proxy.example");
+        assert_eq!(adapter_addr_host(&At(""), &m), "");
     }
 
     struct FlakyDial {

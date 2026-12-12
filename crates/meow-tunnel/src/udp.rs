@@ -236,6 +236,9 @@ impl TunnelInner {
                     crate::tcp::connection_chain(proxy, metadata),
                     || via,
                 );
+                // Upstream `packetConn.RemoteDestination`: the adapter's own
+                // address host (a datagram conn has no single peer).
+                counters.set_remote_destination(&crate::tcp::adapter_addr_host(proxy, metadata));
                 (counters, Some(id))
             }
             None => (self.stats.begin_udp_flow(leaf, || via, metadata), None),
