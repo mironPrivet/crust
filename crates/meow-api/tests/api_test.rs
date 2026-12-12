@@ -1521,6 +1521,14 @@ rules: ['MATCH,sel']
     let (status, one) = get_json(&state, "/providers/proxies/default").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(one["name"], "default");
+    // A group's own provider carries its health-check URL: mihomo fills in
+    // `C.DefaultTestURL` for a group that sets none.
+    assert_eq!(
+        providers["providers"]["sel"]["testUrl"],
+        "https://www.gstatic.com/generate_204"
+    );
+    let (_, one_sel) = get_json(&state, "/providers/proxies/sel").await;
+    assert_eq!(one_sel["testUrl"], "https://www.gstatic.com/generate_204");
     let (status, one) = get_json(&state, "/providers/proxies/nope").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(one["message"], "Resource not found");

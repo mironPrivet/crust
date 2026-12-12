@@ -7768,6 +7768,12 @@ impl From<meow_config::subscription_userinfo::SubscriptionUserinfo> for Provider
             download: usage.download,
             total: usage.total,
             expire: usage.expire,
+/// `(name, testUrl, members)` of a synthetic `Compatible` provider.
+type CompatibleProvider = (String, String, Vec<Arc<dyn meow_common::Proxy>>);
+
+/// mihomo's `C.DefaultTestURL`.
+const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+
         }
     }
 }
@@ -7813,7 +7819,7 @@ fn provider_to_info(name: &str, provider: &ProxyProvider) -> ProviderInfo {
 /// group, config order) plus one per group that lists `proxies:` itself.
 /// Dashboards skip them by `vehicleType`, but they are in the listing and
 /// `GET /providers/proxies/{name}` answers for them.
-fn compatible_providers(state: &AppState) -> Vec<(String, Vec<Arc<dyn meow_common::Proxy>>)> {
+fn compatible_providers(state: &AppState) -> Vec<CompatibleProvider> {
     let route = state.tunnel.route_snapshot();
     let raw = state.raw_config.read();
     let groups = raw.proxy_groups.clone().unwrap_or_default();
@@ -7831,7 +7837,11 @@ fn compatible_providers(state: &AppState) -> Vec<(String, Vec<Arc<dyn meow_commo
             .filter_map(|n| route.proxies.get(n.as_str()).cloned())
             .collect()
     };
-    let mut out = vec![("default".to_string(), pick(&default_names))];
+    let mut out = vec![(
+        "default".to_string(),
+        String::new(),
+        pick(&default_names),
+    )];
     for group in &groups {
         if group.name == "GLOBAL" && !has_global {
             continue;
@@ -7841,13 +7851,24 @@ fn compatible_providers(state: &AppState) -> Vec<(String, Vec<Arc<dyn meow_commo
         };
         let members = pick(names);
         if !members.is_empty() {
-            out.push((group.name.clone(), members));
+            // The group's own health check is the provider's: its `url`, or
+            // mihomo's default test URL when the group sets none.
+            let url = group
+                .url
+                .clone()
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| DEFAULT_TEST_URL.to_string());
+            out.push((group.name.clone(), url, members));
         }
     }
     out
 }
 
-fn compatible_provider_info(name: &str, members: &[Arc<dyn meow_common::Proxy>]) -> ProviderInfo {
+fn compatible_provider_info(
+    name: &str,
+    test_url: &str,
+    members: &[Arc<dyn meow_common::Proxy>],
+) -> ProviderInfo {
     ProviderInfo {
         name: name.to_string(),
         provider_type: "Proxy".to_string(),
@@ -7856,7 +7877,7 @@ fn compatible_provider_info(name: &str, members: &[Arc<dyn meow_common::Proxy>])
             .iter()
             .map(|proxy| ProxyInfo::from_proxy(proxy, ""))
             .collect(),
-        test_url: String::new(),
+        test_url: test_url.to_string(),
         expected_status: "*".to_string(),
         updated_at: Some(ZERO_TIME.to_string()),
         subscription_info: None,
@@ -7869,8 +7890,8 @@ const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
 
 async fn get_providers(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let mut map = serde_json::Map::new();
-    for (name, members) in compatible_providers(&state) {
-        let info = compatible_provider_info(&name, &members);
+    for (name, test_url, members) in compatible_providers(&state) {
+        let info = compatible_provider_info(&name, &test_url, &members);
         map.insert(name, serde_json::to_value(info).unwrap_or_default());
     }
     for entry in state.proxy_providers.iter() {
@@ -7889,9 +7910,11 @@ async fn get_provider(State(state): State<Arc<AppState>>, Path(name): Path<Strin
     }
     match compatible_providers(&state)
         .into_iter()
-        .find(|(n, _)| *n == name)
+        .find(|(n, _, _)| *n == name)
     {
-        Some((name, members)) => Json(compatible_provider_info(&name, &members)).into_response(),
+        Some((name, test_url, members)) => {
+            Json(compatible_provider_info(&name, &test_url, &members)).into_response()
+        }
         None => msg_err(StatusCode::NOT_FOUND, "Resource not found"),
     }
 }
