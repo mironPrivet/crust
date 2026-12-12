@@ -5491,7 +5491,14 @@ fn parse_proxy_group_inner(
     let proxy_names = config.proxies.as_deref().unwrap_or(&[]);
     for name in proxy_names {
         match existing_proxies.get(name.as_str()) {
-            Some(proxy) => proxies.push(Arc::clone(proxy)),
+            Some(proxy) => {
+                if group_filter
+                    .as_ref()
+                    .is_none_or(|f| f.keep_static(proxy.as_ref()))
+                {
+                    proxies.push(Arc::clone(proxy));
+                }
+            }
             None if strict => {
                 return Err(format!(
                     "group '{}' references unknown proxy '{}'",
@@ -5574,7 +5581,12 @@ fn parse_proxy_group_inner(
             || config.include_all_proxies.unwrap_or(false)
             || config.include_all_providers.unwrap_or(false)
             || config.use_providers.as_ref().is_some_and(|u| !u.is_empty())
-            || config.filter.as_ref().is_some_and(|f| !f.is_empty());
+            || config.filter.as_ref().is_some_and(|f| !f.is_empty())
+            || config
+                .exclude_filter
+                .as_ref()
+                .is_some_and(|f| !f.is_empty())
+            || config.exclude_type.as_ref().is_some_and(|f| !f.is_empty());
         if !dynamic {
             return Err(format!(
                 "group '{}' has no valid proxies or providers",
