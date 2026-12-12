@@ -2826,6 +2826,7 @@ async fn put_configs_force_invalid_global_ua_commits_live_value() {
         let resp = put(
             "/configs?force=true",
             concat!(
+                "strict: true\n",
                 "global-ua: \"bad\\r\\nua\"\n",
                 "proxy-groups:\n",
                 "  - {name: dup, type: select, proxies: [DIRECT]}\n",
@@ -3080,7 +3081,8 @@ async fn put_configs_force_fallback_rejects_effective_knob_diffs() {
     };
     // Duplicate group names fail strict AND lenient — the unbuildable
     // document the verbatim fallback would otherwise commit as written.
-    const UNBUILDABLE: &str = "proxy-groups:\n\
+    const UNBUILDABLE: &str = "strict: true\n\
+         proxy-groups:\n\
          \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
          \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
 
@@ -3259,7 +3261,8 @@ async fn put_configs_force_verbatim_publishes_dns_disable() {
     // Duplicate group names fail strict AND lenient — the verbatim lane
     // commits the document as written. Its `dns.enable: false` must still
     // install into the resolver slot the kept leaf reads.
-    const UNBUILDABLE: &str = "proxy-groups:\n\
+    const UNBUILDABLE: &str = "strict: true\n\
+         proxy-groups:\n\
          \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
          \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
     let payload = base64::engine::general_purpose::STANDARD.encode(format!(
@@ -3330,7 +3333,8 @@ async fn put_configs_force_fallback_rejects_dangling_ntp_target() {
     };
     // Duplicate group names fail strict AND lenient — the unbuildable
     // document the verbatim fallback would otherwise commit as written.
-    const UNBUILDABLE: &str = "proxy-groups:\n\
+    const UNBUILDABLE: &str = "strict: true\n\
+         proxy-groups:\n\
          \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
          \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
 
@@ -3437,14 +3441,15 @@ async fn put_configs_force_fallback_gates_sub_rules_shape() {
     };
     // Duplicate group names fail strict AND lenient — the verbatim
     // fallback is the only path the candidates below can reach.
-    const UNBUILDABLE: &str = "proxy-groups:\n\
+    const UNBUILDABLE: &str = "strict: true\n\
+         proxy-groups:\n\
          \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
          \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
 
     // A malformed condition inside a block body is shape — the verbatim
     // commit must refuse it, and the committed document must not move.
     let resp = put(&format!(
-        "strict: true\nmode: rule\n{UNBUILDABLE}\
+        "mode: rule\n{UNBUILDABLE}\
          sub-rules:\n  blk:\n    - SUB-RULE,(MATCH,x),inner\n  inner:\n    - DOMAIN,x.test,DIRECT\n\
          rules:\n  - MATCH,DIRECT\n"
     ))
@@ -3458,7 +3463,7 @@ async fn put_configs_force_fallback_gates_sub_rules_shape() {
     // A top-level `rules:` reference to an undefined block hits the same
     // gate — both builds already fail on it, and the fallback must too.
     let resp = put(&format!(
-        "strict: true\nmode: rule\n{UNBUILDABLE}\
+        "mode: rule\n{UNBUILDABLE}\
          sub-rules:\n  blk:\n    - DOMAIN,x.test,DIRECT\n\
          rules:\n  - SUB-RULE,ghost\n"
     ))
@@ -3468,7 +3473,7 @@ async fn put_configs_force_fallback_gates_sub_rules_shape() {
     // Structurally sound `sub-rules:` — a conditional reference carrying
     // the MEOW fourth-field fallback included — still commits verbatim.
     let resp = put(&format!(
-        "strict: true\nmode: rule\n{UNBUILDABLE}\
+        "mode: rule\n{UNBUILDABLE}\
          sub-rules:\n  blk:\n    - DOMAIN,x.test,DIRECT\n\
          rules:\n  - SUB-RULE,(DOMAIN,x.test),blk,DIRECT\n  - MATCH,DIRECT\n"
     ))
@@ -3485,7 +3490,7 @@ async fn put_configs_force_fallback_gates_sub_rules_shape() {
     // verbatim gate parses it through the build's block-aware path
     // (issue #974), not the plain rule parser that knows no `SUB-RULE`.
     let resp = put(&format!(
-        "strict: true\nmode: rule\n{UNBUILDABLE}\
+        "mode: rule\n{UNBUILDABLE}\
          sub-rules:\n  blk:\n    - DOMAIN,x.test,DIRECT\n\
          rules:\n  - SUB-RULE,(REMATCH-NAME,stage),blk\n  - MATCH,DIRECT\n"
     ))
@@ -3499,7 +3504,7 @@ async fn put_configs_force_fallback_gates_sub_rules_shape() {
     // A malformed REMATCH-NAME inside the same conditional — an empty
     // alternative the build would hard-fail on — still hits the gate.
     let resp = put(&format!(
-        "strict: true\nmode: rule\n{UNBUILDABLE}\
+        "mode: rule\n{UNBUILDABLE}\
          sub-rules:\n  blk:\n    - DOMAIN,x.test,DIRECT\n\
          rules:\n  - SUB-RULE,(REMATCH-NAME,),blk\n"
     ))
@@ -9188,6 +9193,7 @@ async fn put_configs_duplicate_group_names_rejected() {
     use base64::Engine as _;
     let state = test_state(test_raw_config());
     let yaml = concat!(
+        "strict: true\n",
         "mode: rule\n",
         "proxy-groups:\n",
         "  - name: dup\n",
@@ -9364,6 +9370,7 @@ async fn put_configs_group_cycle_rejected() {
     use base64::Engine as _;
     let state = test_state(test_raw_config());
     let yaml = concat!(
+        "strict: true\n",
         "mode: rule\n",
         "proxy-groups:\n",
         "  - name: A\n",
@@ -13967,7 +13974,8 @@ async fn put_configs_force_gates_malformed_rematch() {
     let state = test_state(test_raw_config());
     // Duplicate group names fail strict AND lenient — the verbatim
     // fallback is the only path the candidates below can reach.
-    const UNBUILDABLE: &str = "proxy-groups:\n\
+    const UNBUILDABLE: &str = "strict: true\n\
+         proxy-groups:\n\
          \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
          \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
 
@@ -13975,7 +13983,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              proxies:\n  - {{name: inspect, type: rematch}}\n\
              rules:\n  - MATCH,DIRECT\n"
         ),
@@ -13988,7 +13996,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              proxies:\n  - {{name: inspect, type: rematch, target-rematch-name: x, dialer-proxy: front}}\n\
              rules:\n  - MATCH,DIRECT\n"
         ),
@@ -14003,7 +14011,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              proxies:\n\
              \x20 - {{name: front, type: rematch, target-rematch-name: x}}\n\
              \x20 - {{name: node, type: direct, dialer-proxy: front}}\n\
@@ -14019,7 +14027,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              rules:\n  - REMATCH-NAME,a//b,REJECT\n  - MATCH,DIRECT\n"
         ),
         "?force=true",
@@ -14033,7 +14041,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              \x20 - {{name: chain, type: relay, proxies: [DIRECT, inspect]}}\n\
              proxies:\n  - {{name: inspect, type: rematch, target-rematch-name: x}}\n\
              rules:\n  - MATCH,DIRECT\n"
@@ -14048,7 +14056,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              \x20 - {{name: chain, type: relay, include-all-proxies: true}}\n\
              proxies:\n  - {{name: inspect, type: rematch, target-rematch-name: x}}\n\
              rules:\n  - MATCH,DIRECT\n"
@@ -14063,7 +14071,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              rules:\n  - SUB-RULE,(DOMAIN-SUFFIX,x.test),blk\n  - MATCH,DIRECT\n\
              sub-rules:\n  blk:\n    - REMATCH-NAME,,REJECT\n    - MATCH,DIRECT\n"
         ),
@@ -14084,7 +14092,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              proxies:\n  - {{name: inspect, type: rematch, target-rematch-name: stage1}}\n\
              rules:\n  - REMATCH-NAME,stage1,REJECT\n  - MATCH,DIRECT\n"
         ),
@@ -14130,7 +14138,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              \x20 - {{name: chain, type: relay, proxies: [DIRECT, sel]}}\n\
              \x20 - {{name: sel, type: select, proxies: [inspect]}}\n\
              proxies:\n  - {{name: inspect, type: rematch, target-rematch-name: x}}\n\
@@ -14152,7 +14160,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              proxies:\n\
              \x20 - {{name: inspect, type: rematch, target-rematch-name: x}}\n\
              \x20 - {{name: node, type: direct, dialer-proxy: inspect}}\n\
@@ -14173,7 +14181,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              proxies:\n\
              \x20 - {{name: inspect, type: rematch, target-rematch-name: x}}\n\
              \x20 - {{name: DIRECT, type: direct, dialer-proxy: inspect}}\n\
@@ -14195,7 +14203,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              \x20 - {{name: chain, type: relay, proxies: [DIRECT, x]}}\n\
              proxies:\n\
              \x20 - {{name: x, type: rematch, target-rematch-name: s}}\n\
@@ -14216,7 +14224,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              proxies:\n\
              \x20 - {{name: x, type: rematch, target-rematch-name: s}}\n\
              \x20 - {{name: x, type: direct}}\n\
@@ -14237,7 +14245,7 @@ async fn put_configs_force_gates_malformed_rematch() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              \x20 - {{name: chain, type: relay, proxies: [DIRECT, REJECT]}}\n\
              proxies:\n  - {{name: DIRECT, type: rematch, target-rematch-name: s}}\n\
              rules:\n  - MATCH,DIRECT\n"
@@ -14266,7 +14274,8 @@ async fn put_configs_force_gates_malformed_dns_nodes() {
     let state = test_state(test_raw_config());
     // Duplicate group names fail strict AND lenient — the verbatim
     // fallback is the only path the candidates below can reach.
-    const UNBUILDABLE: &str = "proxy-groups:\n\
+    const UNBUILDABLE: &str = "strict: true\n\
+         proxy-groups:\n\
          \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
          \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
 
@@ -14275,7 +14284,7 @@ async fn put_configs_force_gates_malformed_dns_nodes() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              proxies:\n  - {{type: dns}}\n\
              rules:\n  - MATCH,DIRECT\n"
         ),
@@ -14290,7 +14299,7 @@ async fn put_configs_force_gates_malformed_dns_nodes() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              proxies:\n\
              \x20 - {{name: dns-out, type: dns}}\n\
              \x20 - {{name: node, type: direct, dialer-proxy: dns-out}}\n\
@@ -14308,7 +14317,7 @@ async fn put_configs_force_gates_malformed_dns_nodes() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              proxies:\n\
              \x20 - {{name: x, type: dns}}\n\
              \x20 - {{name: x, type: direct}}\n\
@@ -14325,7 +14334,7 @@ async fn put_configs_force_gates_malformed_dns_nodes() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              \x20 - {{name: chain, type: relay, proxies: [DIRECT, dns-out]}}\n\
              proxies:\n  - {{name: dns-out, type: dns}}\n\
              rules:\n  - MATCH,DIRECT\n"
@@ -14340,7 +14349,7 @@ async fn put_configs_force_gates_malformed_dns_nodes() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              \x20 - {{name: chain, type: relay, include-all-proxies: true}}\n\
              proxies:\n  - {{name: dns-out, type: dns}}\n\
              rules:\n  - MATCH,DIRECT\n"
@@ -14355,7 +14364,7 @@ async fn put_configs_force_gates_malformed_dns_nodes() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              \x20 - {{name: chain, type: relay, proxies: [DIRECT, REJECT]}}\n\
              proxies:\n  - {{name: DIRECT, type: dns}}\n\
              rules:\n  - MATCH,DIRECT\n"
@@ -14371,7 +14380,7 @@ async fn put_configs_force_gates_malformed_dns_nodes() {
     let resp = put_configs_payload(
         &state,
         &format!(
-            "strict: true\nmode: rule\n{UNBUILDABLE}\
+            "mode: rule\n{UNBUILDABLE}\
              proxies:\n  - {{name: dns-out, type: dns, dialer-proxy: front}}\n\
              rules:\n  - DST-PORT,53,dns-out\n  - MATCH,DIRECT\n"
         ),

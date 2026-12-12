@@ -134,7 +134,7 @@ proxy-groups:
       - node-a
 "#;
 
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a group named after a leaf proxy must be rejected");
@@ -177,7 +177,7 @@ proxy-groups:
       - node-b
 "#;
 
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("duplicate group names must be rejected");
@@ -201,7 +201,7 @@ proxy-groups:
     type: not-a-real-type
 "#;
 
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a duplicate that cannot build must still be rejected");
@@ -225,7 +225,7 @@ proxy-groups:
     proxies: [DIRECT]
 "#;
 
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a duplicate whose first block cannot build is still a duplicate");
@@ -290,7 +290,7 @@ proxy-groups:
 "#
         );
 
-        let err = load_config_from_str(&yaml)
+        let err = load_config_from_str(&format!("strict: true\n{yaml}"))
             .await
             .err()
             .unwrap_or_else(|| panic!("a group named {name} must be rejected"));
@@ -308,7 +308,7 @@ proxy-groups:
     type: select
     proxies: [DIRECT]
 "#;
-    load_config_from_str(yaml)
+    load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .expect("names are matched byte-exactly — 'direct' is not 'DIRECT'");
 }
@@ -330,7 +330,7 @@ async fn test_group_cycle_is_rejected_both_declaration_orders() {
         ),
     ] {
         let yaml = format!("proxy-groups:\n{groups}\n");
-        let err = load_config_from_str(&yaml)
+        let err = load_config_from_str(&format!("strict: true\n{yaml}"))
             .await
             .err()
             .unwrap_or_else(|| panic!("a declared group cycle must be rejected: {groups}"));
@@ -349,7 +349,7 @@ async fn test_group_self_reference_is_rejected() {
 proxy-groups:
   - {name: A, type: select, proxies: [A, DIRECT]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a self-referencing group must be rejected");
@@ -369,7 +369,7 @@ proxy-groups:
   - {name: A, type: select, proxies: [B]}
   - {name: B, type: select, proxies: [A]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a leafless group cycle must be rejected");
@@ -394,7 +394,7 @@ proxy-groups:
   - {name: C, type: select, proxies: [D]}
   - {name: D, type: select, proxies: [node-a]}
 "#;
-    load_config_from_str(yaml)
+    load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .expect("a diamond is acyclic and must build");
 
@@ -404,7 +404,7 @@ proxy-groups:
   - {name: A, type: select, proxies: [B, DIRECT]}
   - {name: B, type: select, proxies: [A]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a tail feeding a cycle must be rejected");
@@ -449,7 +449,7 @@ proxy-groups:
   - {name: B, type: select, proxies: [C]}
   - {name: C, type: select, proxies: [A]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a three-node group cycle must be rejected");
@@ -468,7 +468,7 @@ async fn test_global_group_self_reference_is_rejected() {
 proxy-groups:
   - {name: GLOBAL, type: select, proxies: [GLOBAL, DIRECT]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a self-referencing GLOBAL group must be rejected");
@@ -551,7 +551,7 @@ proxy-groups:
   - {name: A, type: relay, proxies: [B, DIRECT]}
   - {name: B, type: relay, proxies: [A]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a relay group cycle must be rejected");
@@ -589,7 +589,7 @@ async fn test_group_self_reference_with_exclude_filter_is_rejected() {
 proxy-groups:
   - {name: A, type: select, proxies: [A, DIRECT], exclude-filter: "^A$"}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a filtered-out self-reference is still a declared cycle");
@@ -610,7 +610,7 @@ proxy-groups:
   - {name: A, type: select, proxies: [B, ghost]}
   - {name: B, type: select, proxies: [A]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a cycle with a missing member is still a declared cycle");
@@ -4809,8 +4809,10 @@ mod ntp_resolution {
     /// (Codex review: same-name unbuildable node bypass).
     #[test]
     fn declared_dialer_target_requires_a_buildable_type() {
+        // Parsed without the in-memory repair pass: this pins the
+        // verbatim-commit mirror's contract on documents as written.
         let check = |yaml: &str| {
-            let raw = meow_config::parse_raw_yaml(yaml).unwrap();
+            let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
             let ntp = meow_config::resolve_ntp(&raw).unwrap();
             meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
         };
@@ -4844,7 +4846,8 @@ mod ntp_resolution {
             "ntp:\n  enable: true\n  dialer-proxy: front\nproxies:\n  - name: front\n    type: socks5\n"
         )
         .is_err());
-        // Same hole on the group lane: an unknown group `type:` fails.
+        // Same hole on the group lane: an unknown group `type:` fails
+        // (under `strict`; the default mode repairs it to `select`).
         assert!(check(
             "ntp:\n  enable: true\n  dialer-proxy: g\nproxy-groups:\n  - name: g\n    type: not-a-group\n    proxies: [DIRECT]\n"
         )
@@ -4929,7 +4932,9 @@ mod ntp_resolution {
             "unexpected error: {e}"
         );
         // The built map agrees: `b` lands, `a` and `c` do not.
-        let raw = meow_config::parse_raw_yaml(
+        // (Unrepaired document: the default mode would turn `c` into a
+        // `select` group and land all three.)
+        let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(
             "proxy-groups:\n  - name: a\n    type: select\n    proxies: [b]\n  - name: b\n    type: select\n    proxies: [DIRECT, c]\n  - name: c\n    type: not-a-group\n    proxies: [DIRECT]\n",
         )
         .unwrap();

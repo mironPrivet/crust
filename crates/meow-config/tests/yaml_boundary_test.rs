@@ -1115,8 +1115,10 @@ fn typed_errors_reach_tun_mtu_and_group_interval() {
         "expected `tun.mtu: invalid u16`, got: {err}"
     );
 
+    // `strict: true` keeps the typed refusal; the default mode repairs the
+    // scalar to unset with a `config repaired:` warning (CF-07).
     let err = meow_config::parse_raw_yaml(
-        "proxy-groups:\n  - name: g\n    type: url-test\n    interval: nope\n",
+        "strict: true\nproxy-groups:\n  - name: g\n    type: url-test\n    interval: nope\n",
     )
     .unwrap_err()
     .to_string();

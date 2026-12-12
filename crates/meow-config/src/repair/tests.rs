@@ -161,3 +161,144 @@ fn strict_mode_keeps_refusals() {
     assert_eq!(proxy_names(&raw), [""]);
     assert!(!cap.take().contains("config repaired:"));
 }
+
+fn group_of(raw: &crate::raw::RawConfig, name: &str) -> crate::raw::RawProxyGroup {
+    raw.proxy_groups
+        .as_deref()
+        .unwrap()
+        .iter()
+        .find(|g| g.name == name)
+        .unwrap_or_else(|| panic!("group {name} missing"))
+        .clone()
+}
+
+const PD: &str = "proxies:\n  - {name: d, type: direct}\nproxy-groups:\n";
+
+#[test]
+fn group_repairs() {
+    // (group yaml, check on the repaired group, warning needle)
+    type Check = fn(&crate::raw::RawProxyGroup) -> bool;
+    let cases: &[(&str, Check, &str)] = &[
+        (
+            "  - {name: g, type: bogus, proxies: [d]}",
+            |g| g.group_type == "select",
+            "unknown `type` \"bogus\" -> \"select\"",
+        ),
+        (
+            "  - {name: g, type: Select, proxies: [d]}",
+            |g| g.group_type == "select",
+            "`type` \"Select\" -> \"select\"",
+        ),
+        (
+            "  - {name: g, type: URL-Test, proxies: [d]}",
+            |g| g.group_type == "url-test",
+            "`type` \"URL-Test\" -> \"url-test\"",
+        ),
+        (
+            "  - {name: g, type: select, proxies: [d, zz]}",
+            |g| g.proxies.as_deref() == Some(&["d".to_string()][..]),
+            "member \"zz\" names no proxy, group or built-in -> dropped",
+        ),
+        (
+            "  - {name: g, type: select, proxies: [' d ']}",
+            |g| g.proxies.as_deref() == Some(&["d".to_string()][..]),
+            "member \" d \" -> \"d\"",
+        ),
+        (
+            "  - {name: g, type: select, proxies: []}",
+            |g| g.proxies.as_deref() == Some(&["REJECT".to_string()][..]),
+            "no valid member left -> single member REJECT",
+        ),
+        (
+            "  - {name: g, type: select}",
+            |g| g.proxies.as_deref() == Some(&["REJECT".to_string()][..]),
+            "no valid member left -> single member REJECT",
+        ),
+        (
+            "  - {name: g, type: select, proxies: [zz]}",
+            |g| g.proxies.as_deref() == Some(&["REJECT".to_string()][..]),
+            "single member REJECT",
+        ),
+        (
+            "  - {name: g, type: select, use: [nope]}",
+            |g| g.use_providers.as_deref() == Some(&[][..]) && g.proxies.is_some(),
+            "`use` \"nope\" names no proxy-provider -> dropped",
+        ),
+        (
+            "  - {name: g, type: load-balance, proxies: [d], strategy: bogus}",
+            |g| g.strategy.is_none(),
+            "unknown `strategy` \"bogus\"",
+        ),
+        (
+            "  - {name: g, type: url-test, proxies: [d], url: 'not a url'}",
+            |g| g.url.is_none(),
+            "`url` \"not a url\" is not an http(s) URL",
+        ),
+        (
+            "  - {name: g, type: url-test, proxies: [d], expected-status: abc}",
+            |g| g.expected_status.is_none(),
+            "`expected-status` \"abc\"",
+        ),
+        (
+            "  - {name: g, type: select, proxies: [d], filter: '('}",
+            |g| g.filter.is_none(),
+            "`filter` \"(\" is not a valid regex",
+        ),
+        (
+            "  - {name: '', type: select, proxies: [d]}",
+            |g| g.name == "group-0",
+            "empty name -> default name \"group-0\"",
+        ),
+        (
+            "  - {name: d, type: select, proxies: [d]}",
+            |g| g.name == "d-2",
+            "duplicate name \"d\"",
+        ),
+    ];
+    for (group, check, needle) in cases {
+        let (raw, log) = load(&format!("{PD}{group}\n"));
+        let g = raw.proxy_groups.as_deref().unwrap()[0].clone();
+        assert!(check(&g), "{group}: {g:?}\n{log}");
+        assert!(log.contains("config repaired:"), "{group}: {log}");
+        assert!(log.contains(needle), "{group}: wanted {needle}\n{log}");
+    }
+}
+
+#[test]
+fn group_with_dynamic_members_is_left_alone() {
+    // Go accepts `use`/include-all groups; nothing to repair (mihomo parity).
+    let (raw, log) = load(
+        "proxy-providers:\n  p: {type: inline, payload: []}\nproxy-groups:\n  - {name: a, type: select, use: [p]}\n  - {name: b, type: select, include-all: true}\n",
+    );
+    assert!(group_of(&raw, "a").proxies.is_none());
+    assert!(!log.contains("config repaired:"), "{log}");
+}
+
+#[test]
+fn group_cycles_are_broken_at_the_closing_member() {
+    let (raw, log) = load(
+        "proxies:\n  - {name: d, type: direct}\nproxy-groups:\n  - {name: g1, type: select, proxies: [g2, d]}\n  - {name: g2, type: select, proxies: [g1]}\n  - {name: self, type: select, proxies: [self, d]}\n",
+    );
+    assert_eq!(group_of(&raw, "g1").proxies.unwrap(), ["g2", "d"]);
+    assert_eq!(group_of(&raw, "g2").proxies.unwrap(), ["REJECT"]);
+    assert_eq!(group_of(&raw, "self").proxies.unwrap(), ["d"]);
+    assert!(
+        log.contains("closes a group cycle (g1 -> g2 -> g1)"),
+        "{log}"
+    );
+    assert!(log.contains("closes a group cycle (self -> self)"), "{log}");
+}
+
+#[test]
+fn group_scalar_defects_report_the_file_line() {
+    let (raw, log) = load(
+        "proxies:\n  - {name: d, type: direct}\nproxy-groups:\n  - name: g\n    type: url-test\n    proxies: [d]\n    interval: abc\n    tolerance: -5\n",
+    );
+    let g = group_of(&raw, "g");
+    assert_eq!((g.interval, g.tolerance), (None, None));
+    assert!(
+        log.contains("/etc/crust/config.yaml:7: proxy-groups[0] 'g': `interval` \"abc\""),
+        "{log}"
+    );
+    assert!(log.contains("config.yaml:8:"), "{log}");
+}

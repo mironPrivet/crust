@@ -9150,7 +9150,7 @@ mod global_route_binding_tests {
     /// preinstall and before any fetch. The only later listeners gate,
     /// `ensure_listeners_supported`, is unreachable here: tests get the
     /// permissive `listener_gate`.
-    const BAD_LISTENERS: &str = "strict: false\n\
+    const BAD_LISTENERS: &str = "strict: true\n\
          proxy-groups:\n  - name: ghost\n    type: bogus\n\
          listeners:\n  - name: tp\n    type: mixed\n    port: 7895\n    proxy: ghost\n";
 

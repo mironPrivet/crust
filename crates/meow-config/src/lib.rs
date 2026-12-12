@@ -2130,6 +2130,12 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
     parse_raw_yaml_from(content, None)
 }
 
+/// Whether the document asked for `strict: true` (the opt-in refusal
+/// mode): the repair passes then stay out of the way.
+fn strict_requested(root: &yaml_tree::SpannedNode<'_>) -> bool {
+    yaml_tree::top_level_bool(root, "strict") == Some(true)
+}
+
 /// [`parse_raw_yaml`] naming the document's origin (the config file path)
 /// so every `config repaired:` line says which file it is about. The
 /// repairs ([`repair`]) are applied to the in-memory document only — the
@@ -2150,11 +2156,15 @@ pub fn parse_raw_yaml_from(
     // below the 32-level budget (migration review F1). The join is a
     // synchronous block on paths that already parsed inline — startup and
     // reload — so nothing downstream changes. See `meow_common::yaml`.
+    let origin_owned: Option<String> = origin.map(str::to_string);
     let raw = meow_common::yaml::run_on_parse_stack(
         content,
-        |doc| -> Result<raw::RawConfig, anyhow::Error> {
-            let root: yaml_tree::SpannedNode =
+        move |doc| -> Result<raw::RawConfig, anyhow::Error> {
+            let mut root: yaml_tree::SpannedNode =
                 serde_saphyr::from_str_with_options(doc, yaml_options())?;
+            if !strict_requested(&root) {
+                yaml_tree::repair_tree(&mut root, origin_owned.as_deref());
+            }
             yaml_tree::deserialize_config(&root, doc).map_err(Into::into)
         },
     )

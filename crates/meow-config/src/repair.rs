@@ -103,6 +103,7 @@ pub fn repair_raw_config(raw: &mut RawConfig, origin: Option<&str>) -> Vec<Strin
         origin,
     };
     repair_proxy_names(raw, &mut cx);
+    repair_groups(raw, &mut cx);
     repair_dialer_proxies(raw, &mut cx);
     repair_listeners(raw, &mut cx);
     repair_auth_and_addresses(raw, &mut cx);
@@ -202,6 +203,281 @@ fn repair_proxy_values(p: &mut HashMap<String, serde_json::Value>, name: &str, c
                 IP_VERSIONS.join("|")
             ));
             p.remove("ip-version");
+        }
+    }
+}
+
+const GROUP_TYPES: &[&str] = &["select", "url-test", "fallback", "load-balance", "relay"];
+const LB_STRATEGIES: &[&str] = &["consistent-hashing", "round-robin", "sticky-sessions"];
+
+/// `expected-status` grammar (mihomo `NewUnsignedRanges`): `*`/empty or
+/// `,`//`/`-separated codes and `lo-hi` ranges, at most 28 terms.
+fn expected_status_ok(spec: &str) -> bool {
+    let s = spec.trim();
+    if s.is_empty() || s == "*" {
+        return true;
+    }
+    let terms: Vec<&str> = s.split([',', '/']).collect();
+    if terms.len() > 28 {
+        return false;
+    }
+    let num = |p: &str| {
+        let p = p.trim_matches(['[', ' ', ']']);
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
+    };
+    terms.iter().filter(|t| !t.trim().is_empty()).all(|t| {
+        let mut parts = t.trim().split('-');
+        let a = parts.next().is_some_and(num);
+        let b = parts.next().is_none_or(num);
+        a && b && parts.next().is_none()
+    })
+}
+
+fn url_ok(u: &str) -> bool {
+    url::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https") && p.has_host())
+}
+
+fn repair_groups(raw: &mut RawConfig, cx: &mut Cx<'_>) {
+    let proxy_names: HashSet<String> = raw
+        .proxies
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|p| p.get("name").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    let providers: HashSet<String> = raw
+        .proxy_providers
+        .as_ref()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let Some(groups) = raw.proxy_groups.as_mut() else {
+        return;
+    };
+    // 1. names: trim, empty -> default, duplicates (also against proxies
+    //    and built-ins) -> -2/-3 suffix.
+    let mut taken: HashSet<String> = proxy_names;
+    taken.extend(
+        BUILTIN_TARGETS
+            .iter()
+            .filter(|n| **n != "GLOBAL")
+            .map(|s| (*s).to_string()),
+    );
+    for (i, g) in groups.iter_mut().enumerate() {
+        let t = g.name.trim().to_string();
+        let base = if t.is_empty() {
+            let d = format!("group-{i}");
+            cx.fix(format!(
+                "proxy-groups[{i}]: empty name -> default name {d:?}"
+            ));
+            d
+        } else {
+            if t != g.name {
+                cx.fix(format!(
+                    "proxy-groups[{i}]: name {:?} -> {t:?} (whitespace trimmed)",
+                    g.name
+                ));
+            }
+            t
+        };
+        let mut unique = base.clone();
+        let mut n = 2;
+        while taken.contains(&unique) {
+            unique = format!("{base}-{n}");
+            n += 1;
+        }
+        if unique != base {
+            cx.fix(format!(
+                "proxy-groups[{i}]: duplicate name {base:?} (already a proxy, group or \
+                 built-in) -> {unique:?}; references to {base:?} keep pointing at the first holder"
+            ));
+        }
+        taken.insert(unique.clone());
+        g.name = unique;
+    }
+    let group_names: HashSet<String> = groups.iter().map(|g| g.name.clone()).collect();
+    let _ = &group_names;
+    let member_ok = |m: &str| taken.contains(m) || m == "GLOBAL";
+    // 2. per-group values.
+    for g in groups.iter_mut() {
+        let label = format!("proxy-group {:?}", g.name);
+        // type
+        let ty = g.group_type.trim().to_ascii_lowercase();
+        if GROUP_TYPES.contains(&ty.as_str()) {
+            if ty != g.group_type {
+                cx.fix(format!(
+                    "{label}: `type` {:?} -> {ty:?} (whitespace/case normalized)",
+                    g.group_type
+                ));
+                g.group_type = ty;
+            }
+        } else {
+            cx.fix(format!(
+                "{label}: unknown `type` {:?} -> \"select\"",
+                g.group_type
+            ));
+            g.group_type = "select".into();
+        }
+        if let Some(st) = g.strategy.clone() {
+            let f = st.trim().to_ascii_lowercase();
+            if !LB_STRATEGIES.contains(&f.as_str()) && !f.is_empty() {
+                cx.fix(format!(
+                    "{label}: unknown `strategy` {st:?} -> \"consistent-hashing\" (default)"
+                ));
+                g.strategy = None;
+            } else if f != st {
+                cx.fix(format!("{label}: `strategy` {st:?} -> {f:?}"));
+                g.strategy = Some(f);
+            }
+        }
+        if let Some(u) = g.url.clone() {
+            let t = u.trim();
+            if t.is_empty() || !url_ok(t) {
+                cx.fix(format!(
+                    "{label}: `url` {u:?} is not an http(s) URL -> default test URL"
+                ));
+                g.url = None;
+            } else if t != u {
+                cx.fix(format!(
+                    "{label}: `url` {u:?} -> {t:?} (whitespace trimmed)"
+                ));
+                g.url = Some(t.to_string());
+            }
+        }
+        if let Some(i) = g.interval {
+            if i > meow_common::MAX_DURATION_SECS {
+                cx.fix(format!(
+                    "{label}: `interval` {i} exceeds the {}s ceiling -> default",
+                    meow_common::MAX_DURATION_SECS
+                ));
+                g.interval = None;
+            }
+        }
+        if let Some(es) = g.expected_status.clone() {
+            if !expected_status_ok(&es) {
+                cx.fix(format!(
+                    "{label}: `expected-status` {es:?} is not a status range list -> unset (any status)"
+                ));
+                g.expected_status = None;
+            }
+        }
+        for (field, slot) in [
+            ("filter", &mut g.filter),
+            ("exclude-filter", &mut g.exclude_filter),
+        ] {
+            if let Some(f) = slot.clone() {
+                if let Some(bad) = f
+                    .split('`')
+                    .find_map(|part| fancy_regex::Regex::new(part).err().map(|e| e.to_string()))
+                {
+                    cx.fix(format!(
+                        "{label}: `{field}` {f:?} is not a valid regex ({bad}) -> removed"
+                    ));
+                    *slot = None;
+                }
+            }
+        }
+        // members
+        if let Some(members) = g.proxies.take() {
+            let mut kept = Vec::with_capacity(members.len());
+            for m in members {
+                let t = m.trim();
+                if t != m && member_ok(t) {
+                    cx.fix(format!(
+                        "{label}: member {m:?} -> {t:?} (whitespace trimmed)"
+                    ));
+                    kept.push(t.to_string());
+                } else if member_ok(&m) {
+                    kept.push(m);
+                } else {
+                    cx.fix(format!(
+                        "{label}: member {m:?} names no proxy, group or built-in -> dropped"
+                    ));
+                }
+            }
+            g.proxies = Some(kept);
+        }
+        if let Some(uses) = g.use_providers.take() {
+            let mut kept = Vec::with_capacity(uses.len());
+            for p in uses {
+                let t = p.trim();
+                if providers.contains(t) {
+                    if t != p {
+                        cx.fix(format!(
+                            "{label}: `use` {p:?} -> {t:?} (whitespace trimmed)"
+                        ));
+                    }
+                    kept.push(t.to_string());
+                } else {
+                    cx.fix(format!(
+                        "{label}: `use` {p:?} names no proxy-provider -> dropped"
+                    ));
+                }
+            }
+            g.use_providers = Some(kept);
+        }
+    }
+    // 3. cycles through group membership: drop the member that closes one.
+    let index: HashMap<String, usize> = groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (g.name.clone(), i))
+        .collect();
+    fn dfs(
+        i: usize,
+        groups: &mut [crate::raw::RawProxyGroup],
+        index: &HashMap<String, usize>,
+        state: &mut [u8],
+        stack: &mut Vec<String>,
+        cx: &mut Cx<'_>,
+    ) {
+        state[i] = 1;
+        stack.push(groups[i].name.clone());
+        let members = groups[i].proxies.clone().unwrap_or_default();
+        let mut keep = Vec::with_capacity(members.len());
+        for m in members {
+            match index.get(&m) {
+                Some(&j) if state[j] == 1 => {
+                    cx.fix(format!(
+                        "proxy-group {:?}: member {m:?} closes a group cycle ({} -> {m}) -> dropped",
+                        groups[i].name,
+                        stack.join(" -> ")
+                    ));
+                }
+                Some(&j) => {
+                    if state[j] == 0 {
+                        dfs(j, groups, index, state, stack, cx);
+                    }
+                    keep.push(m);
+                }
+                None => keep.push(m),
+            }
+        }
+        if groups[i].proxies.is_some() {
+            groups[i].proxies = Some(keep);
+        }
+        stack.pop();
+        state[i] = 2;
+    }
+    let mut state = vec![0u8; groups.len()];
+    for i in 0..groups.len() {
+        if state[i] == 0 {
+            dfs(i, groups, &index, &mut state, &mut Vec::new(), cx);
+        }
+    }
+    // 4. a group with no way left to get a member: single REJECT (fail closed).
+    for g in groups.iter_mut() {
+        let dynamic = g.include_all.unwrap_or(false)
+            || g.include_all_proxies.unwrap_or(false)
+            || g.include_all_providers.unwrap_or(false);
+        let has_members = g.proxies.as_ref().is_some_and(|p| !p.is_empty())
+            || g.use_providers.as_ref().is_some_and(|u| !u.is_empty());
+        if !dynamic && !has_members {
+            cx.fix(format!(
+                "proxy-group {:?}: no valid member left -> single member REJECT (fail closed; \
+                 add real members to the group)",
+                g.name
+            ));
+            g.proxies = Some(vec!["REJECT".into()]);
         }
     }
 }
