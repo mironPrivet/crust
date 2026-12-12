@@ -5622,6 +5622,8 @@ fn parse_proxy_group_inner(
             // mihomo's `URLTestOption.Tolerance` is a `uint16` with no default: 0.
             let tolerance = config.tolerance.unwrap_or(0);
             let group = UrlTestGroup::new_with_providers(&config.name, proxies, tolerance, slots)
+                // upstream `fastSingle`: the pick is ranked at most every 10 s.
+                .with_pick_ttl(meow_proxy::MIHOMO_PICK_TTL)
                 .with_runtime_options(
                     config
                         .url
@@ -8170,6 +8172,9 @@ tls: true
         assert_eq!(group.unwrap_proxy(&meta, false).unwrap().name(), "a");
         b.health()
             .record_url_probe("http://probe.t/", 90, true, true);
+        // The ranking is served for mihomo's 10 s `fastSingle` TTL; a pin
+        // change (`ForceSet`) resets it and keeps `a` as the incumbent.
+        group.selection().unwrap().force_set(None);
         let picked = group.unwrap_proxy(&meta, false).unwrap();
         assert_eq!(picked.name(), "b", "10 ms faster must win at tolerance 0");
     }

@@ -88,6 +88,10 @@ const DIAL_FAILURE_WINDOW: Duration = Duration::from_secs(5);
 /// traffic neither keeps a lazy group awake nor hides a dead member.
 pub(super) struct DialFailureTracker {
     state: Mutex<DialFailureState>,
+    /// Escalations reported so far. mihomo's escalation runs the group's
+    /// `healthCheck`, which resets a url-test group's cached pick; a group
+    /// that caches its pick compares this against the count it cached at.
+    escalations: std::sync::atomic::AtomicU64,
 }
 
 struct DialFailureState {
@@ -102,7 +106,13 @@ impl DialFailureTracker {
                 count: 0,
                 first_at: None,
             }),
+            escalations: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// How many times [`Self::on_failure`] has asked for an escalation.
+    pub(super) fn escalations(&self) -> u64 {
+        self.escalations.load(Ordering::Relaxed)
     }
 
     /// mihomo resets the failure streak on dial success
@@ -116,6 +126,14 @@ impl DialFailureTracker {
     /// Record a failed dial; returns `true` when the failure should escalate
     /// (the caller then marks the failed member dead).
     pub(super) fn on_failure(&self, err: &MeowError) -> bool {
+        let escalate = self.count_failure(err);
+        if escalate {
+            self.escalations.fetch_add(1, Ordering::Relaxed);
+        }
+        escalate
+    }
+
+    fn count_failure(&self, err: &MeowError) -> bool {
         // mihomo ignores C.ErrNotSupport failures outright; meow splits that
         // sentinel into `NotSupported` and `UdpNotSupported`. Both describe a
         // member's capabilities, not its health (e.g. a relay chain without

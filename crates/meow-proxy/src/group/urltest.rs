@@ -6,9 +6,10 @@ use meow_common::{
     ProviderSlot, Proxy, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, ProxySelection,
     Result,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smol_str::SmolStr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub struct UrlTestGroup {
     name: SmolStr,
@@ -33,6 +34,24 @@ pub struct UrlTestGroup {
     usage: UsageTracker,
     dial_failures: DialFailureTracker,
     chain_health: Arc<ChainHealth>,
+    /// mihomo's `fastSingle` (`singledo.NewSingle(10s)`): the pick the last
+    /// ranking made, served for the pick TTL without ranking again.
+    /// Health probes do not reset it, so the pick lags the members' state
+    /// by up to the TTL, as it does there; `force_set` and a dial-failure
+    /// escalation (mihomo's `healthCheck`) do.
+    pick_cache: Mutex<Option<CachedPick>>,
+    pick_ttl: Duration,
+}
+
+/// How long mihomo's `URLTest.fastSingle` serves a ranking. Built groups
+/// take it through [`UrlTestGroup::with_pick_ttl`]; the constructors rank
+/// on every read, which keeps a group built by hand deterministic.
+pub const MIHOMO_PICK_TTL: Duration = Duration::from_secs(10);
+
+struct CachedPick {
+    at: Instant,
+    escalations: u64,
+    pick: Arc<dyn Proxy>,
 }
 
 impl UrlTestGroup {
@@ -52,6 +71,8 @@ impl UrlTestGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
+            pick_cache: Mutex::new(None),
+            pick_ttl: Duration::ZERO,
         }
     }
 
@@ -76,6 +97,8 @@ impl UrlTestGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
+            pick_cache: Mutex::new(None),
+            pick_ttl: Duration::ZERO,
         }
     }
 
@@ -94,6 +117,15 @@ impl UrlTestGroup {
         self.test_url = test_url;
         self.expected_status = expected_status;
         self.store = store;
+        self
+    }
+
+    /// How long a ranking is served before the members are ranked again
+    /// ([`MIHOMO_PICK_TTL`] in mihomo). `Duration::ZERO`, the default,
+    /// ranks on every read.
+    #[must_use]
+    pub fn with_pick_ttl(mut self, ttl: Duration) -> Self {
+        self.pick_ttl = ttl;
         self
     }
 
@@ -160,6 +192,26 @@ impl UrlTestGroup {
     /// scanned again to read the current proxy's delay/aliveness; then
     /// `fastest_proxy` cloned the Vec a second time to look up by name.
     fn pick_for_dial(&self) -> Option<Arc<dyn Proxy>> {
+        let escalations = self.dial_failures.escalations();
+        {
+            let cache = self.pick_cache.lock();
+            if let Some(hit) = cache
+                .as_ref()
+                .filter(|hit| hit.escalations == escalations && hit.at.elapsed() < self.pick_ttl)
+            {
+                return Some(Arc::clone(&hit.pick));
+            }
+        }
+        let pick = self.rank_members()?;
+        *self.pick_cache.lock() = Some(CachedPick {
+            at: Instant::now(),
+            escalations,
+            pick: Arc::clone(&pick),
+        });
+        Some(pick)
+    }
+
+    fn rank_members(&self) -> Option<Arc<dyn Proxy>> {
         if let Some(proxy) = self.fixed_proxy_if_alive() {
             return Some(proxy);
         }
@@ -215,7 +267,13 @@ impl UrlTestGroup {
                     return Some(Arc::clone(bp));
                 }
             } else if !current_alive || (current_unhealthy && first_healthy_alive.is_some()) {
-                let fb = first_healthy_alive.or(first_any);
+                // upstream `fast`: with no measured delay among the alive
+                // members the ranking keeps `proxies[0]`, alive or not.
+                let fb = if current_alive {
+                    first_healthy_alive.or(first_any)
+                } else {
+                    first_any
+                };
                 *self.fastest.write() = fb.map(|p| SmolStr::from(p.name()));
                 return fb.map(Arc::clone);
             }
@@ -289,7 +347,12 @@ impl UrlTestGroup {
                 return Some(Arc::clone(bp));
             }
         } else if !current_alive || (current_unhealthy && first_healthy_alive.is_some()) {
-            let fb = first_healthy_alive.or_else(|| first_any.clone());
+            // As in the static walk above: `proxies[0]`, alive or not.
+            let fb = if current_alive {
+                first_healthy_alive.or_else(|| first_any.clone())
+            } else {
+                first_any.clone()
+            };
             *self.fastest.write() = fb.as_ref().map(|p| SmolStr::from(p.name()));
             return fb;
         }
@@ -587,6 +650,8 @@ impl ProxySelection for UrlTestGroup {
         // fenced out; `""` on disk is the same cleared pin upstream
         // persists.
         *self.fixed.write() = Some(name.map_or_else(SmolStr::default, SmolStr::from));
+        // upstream `ForceSet`: `fastSingle.Reset()`.
+        *self.pick_cache.lock() = None;
         if let Some(store) = &self.store {
             store.set(&self.name, name.unwrap_or(""));
         }
@@ -783,6 +848,45 @@ mod tests {
         // Real user traffic still counts.
         let _ = g.dial_tcp(&Metadata::default()).await;
         assert_eq!(g.usage_generation(), 1, "user dial records group use");
+    }
+
+    /// upstream `fastSingle` (10 s): a built group serves its last ranking
+    /// without reading the members again, so a probe that finds a better
+    /// one is not seen until the TTL ends, a pin changes, or dial failures
+    /// escalate (`healthCheck` resets it).
+    #[tokio::test]
+    async fn pick_is_served_from_the_ranking_until_the_ttl_or_a_reset() {
+        let a = MockProxy::new("a");
+        let b = MockProxy::new("b");
+        let g = UrlTestGroup::new("ut", vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>], 0)
+            .with_pick_ttl(MIHOMO_PICK_TTL);
+        // Nothing probed yet: the first member, and the ranking is kept.
+        assert_eq!(pick(&g), "a");
+        a.set_delay(100);
+        b.set_delay(10);
+        assert_eq!(pick(&g), "a", "the cached ranking outlives the probes");
+        assert_eq!(g.current().as_deref(), Some("a"));
+
+        // A pin change resets it, even an unpin.
+        ProxySelection::force_set(&g, None);
+        assert_eq!(pick(&g), "b");
+
+        // So does an escalation of dial failures.
+        b.set_alive(false);
+        assert_eq!(pick(&g), "b");
+        g.dial_failures
+            .on_failure(&MeowError::Proxy("connection refused".into()));
+        assert_eq!(pick(&g), "a");
+
+        // And the TTL itself.
+        b.set_alive(true);
+        let h = UrlTestGroup::new("ut2", vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>], 0)
+            .with_pick_ttl(Duration::from_millis(50));
+        assert_eq!(pick(&h), "b");
+        b.set_alive(false);
+        assert_eq!(pick(&h), "b");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(pick(&h), "a");
     }
 
     #[tokio::test]
