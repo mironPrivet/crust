@@ -331,7 +331,7 @@ impl LoadBalanceGroup {
                         .map_or(0, |d| d.as_nanos() as u64);
                     jump_hash(key.wrapping_add(nanos), members.len()) as usize
                 };
-                let mut cache = self.sticky.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cache = self.sticky.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let cached = cache
                     .get(&key)
                     .filter(|(_, exp)| *exp > now)

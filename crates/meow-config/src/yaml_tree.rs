@@ -1960,10 +1960,10 @@ pub(crate) fn repair_tree(root: &mut SpannedNode<'_>, origin: Option<&str>) {
             let name = entries
                 .iter()
                 .find(|(k, _)| k.node.scalar_text().as_deref() == Some("name"))
-                .and_then(|(_, v)| v.node.scalar_text().map(|c| c.into_owned()))
+                .and_then(|(_, v)| v.node.scalar_text().map(std::borrow::Cow::into_owned))
                 .unwrap_or_default();
             for (gk, gv) in entries.iter_mut() {
-                let Some(key) = gk.node.scalar_text().map(|c| c.into_owned()) else {
+                let Some(key) = gk.node.scalar_text().map(std::borrow::Cow::into_owned) else {
                     continue;
                 };
                 let max: u128 = match key.as_str() {
@@ -1983,7 +1983,7 @@ pub(crate) fn repair_tree(root: &mut SpannedNode<'_>, origin: Option<&str>) {
                 let shown = gv
                     .node
                     .scalar_text()
-                    .map_or_else(|| "<non-scalar>".to_string(), |c| c.into_owned());
+                    .map_or_else(|| "<non-scalar>".to_string(), std::borrow::Cow::into_owned);
                 let at = match origin {
                     Some(o) => format!("{o}:{}: ", gv.loc.line),
                     None => format!("line {}: ", gv.loc.line),

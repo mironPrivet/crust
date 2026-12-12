@@ -216,7 +216,7 @@ async fn socks4_bind_and_bad_version_close_without_reply() {
     // Overlong USERID (> 256 bytes): readUntilNull errors, silent close.
     let mut c = start_socks4(None).await;
     let mut r = vec![0x04, 0x01, 0, 80, 127, 0, 0, 1];
-    r.extend(std::iter::repeat(b'u').take(300));
+    r.extend(std::iter::repeat_n(b'u', 300));
     c.write_all(&r).await.unwrap();
     assert_closed_silently(&mut c).await;
 }

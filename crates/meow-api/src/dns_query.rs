@@ -201,7 +201,7 @@ fn special(b: u8) -> bool {
 /// miekg `UnpackDomainName` text form of a name (`.` for the root).
 pub(crate) fn go_name(name: &Name) -> String {
     let mut out = String::new();
-    for label in name.iter() {
+    for label in name {
         for &b in label {
             if special(b) {
                 out.push('\\');

@@ -1479,7 +1479,7 @@ rules: ['MATCH,sel']
     let leaf: std::collections::BTreeSet<String> = common
         .iter()
         .chain(&["id"])
-        .map(|s| s.to_string())
+        .map(ToString::to_string)
         .collect();
     assert_eq!(keys(&all["proxies"]["n1"]), leaf);
     assert_eq!(keys(&all["proxies"]["DIRECT"]), leaf);
@@ -1488,7 +1488,7 @@ rules: ['MATCH,sel']
     assert!(all["proxies"]["n1"]["id"].as_str().unwrap().len() == 36);
 
     let mut sel: std::collections::BTreeSet<String> =
-        common.iter().map(|s| s.to_string()).collect();
+        common.iter().map(ToString::to_string).collect();
     sel.extend(["all", "now", "testUrl", "hidden", "icon", "emptyFallback"].map(String::from));
     assert_eq!(keys(&all["proxies"]["sel"]), sel);
     assert_eq!(all["proxies"]["sel"]["testUrl"], "");

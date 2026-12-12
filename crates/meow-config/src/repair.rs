@@ -739,9 +739,10 @@ fn repair_auth_and_addresses(raw: &mut RawConfig, cx: &mut Cx<'_>) {
                 continue;
             }
             match entry.find(':') {
-                None => cx.fix(format!(
+                None => cx.fix(
                     "authentication: malformed entry (no ':') -> entry dropped (Go ignores it too)"
-                )),
+                        .to_string(),
+                ),
                 Some(0) => cx.fix(
                     "authentication: entry with an empty username -> entry dropped".to_string(),
                 ),
