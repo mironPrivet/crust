@@ -84,12 +84,189 @@ impl Drop for Session {
     }
 }
 
+/// A datagram the hub hands to one association: the client's source endpoint
+/// and the SOCKS5 UDP packet.
+type HubDatagram = (SocketAddr, SmallVec<[u8; 1500]>);
+
+/// One live association registered with a [`UdpHub`].
+struct HubEntry {
+    id: u64,
+    peer_ip: IpAddr,
+    /// The client UDP endpoint the association is bound to (advertised in
+    /// the request, or locked by its first valid datagram); `None` until then.
+    endpoint: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    tx: mpsc::Sender<HubDatagram>,
+}
+
+/// The listener's UDP socket, bound on the same address and port as its TCP
+/// listener — mihomo's `socks.NewUDP` on the `socks-port`/`mixed-port` — so
+/// an associate reply carries the listener's own port as `BND.PORT`.
+///
+/// One socket serves every association; the hub only demultiplexes inbound
+/// datagrams: to the association whose client endpoint sent it, else to the
+/// first association of the same client IP that has not yet bound an endpoint.
+/// A datagram from a host with no live association is dropped (mihomo relays
+/// those too; an unauthenticated open UDP relay is not worth copying).
+pub(crate) struct UdpHub {
+    socket: Arc<UdpSocket>,
+    entries: std::sync::Mutex<Vec<HubEntry>>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+/// Removes the association from its hub when the association ends.
+struct HubRegistration {
+    hub: Arc<UdpHub>,
+    id: u64,
+}
+
+impl Drop for HubRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.hub.entries.lock() {
+            entries.retain(|entry| entry.id != self.id);
+        }
+    }
+}
+
+impl UdpHub {
+    /// Bind the hub's socket on `addr` (the TCP listener's bound address).
+    pub(crate) async fn bind(addr: SocketAddr, routing_mark: Option<u32>) -> io::Result<Arc<Self>> {
+        let socket = UdpSocket::bind(addr).await?;
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+        if let Some(mark) = routing_mark {
+            use std::os::fd::AsRawFd;
+            meow_common::set_listener_socket_mark(socket.as_raw_fd(), mark).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("routing-mark {mark}: {e} (SO_MARK needs CAP_NET_ADMIN)"),
+                )
+            })?;
+        }
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+        let _ = routing_mark;
+        Ok(Arc::new(Self {
+            socket: Arc::new(socket),
+            entries: std::sync::Mutex::new(Vec::new()),
+            next_id: std::sync::atomic::AtomicU64::new(0),
+        }))
+    }
+
+    /// Receive and demultiplex until the task is aborted.
+    pub(crate) async fn run(self: Arc<Self>) {
+        let mut buf = vec![0u8; 65535];
+        let mut backoff = meow_common::ErrorBackoff::new();
+        loop {
+            let (n, src) = match self.socket.recv_from(&mut buf).await {
+                Ok(v) => {
+                    backoff.succeeded();
+                    v
+                }
+                Err(e) => {
+                    if backoff.failed(&e).await {
+                        warn!("SOCKS5 UDP listener recv error: {e}");
+                    } else {
+                        debug!("SOCKS5 UDP listener recv error: {e}");
+                    }
+                    continue;
+                }
+            };
+            self.dispatch(src, &buf[..n]);
+        }
+    }
+
+    fn dispatch(&self, src: SocketAddr, datagram: &[u8]) {
+        let Ok(entries) = self.entries.lock() else {
+            return;
+        };
+        let bound = |entry: &&HubEntry| {
+            entry
+                .endpoint
+                .lock()
+                .is_ok_and(|endpoint| *endpoint == Some(src))
+        };
+        let unbound = |entry: &&HubEntry| {
+            entry.peer_ip == src.ip() && entry.endpoint.lock().is_ok_and(|e| e.is_none())
+        };
+        let Some(entry) = entries
+            .iter()
+            .find(bound)
+            .or_else(|| entries.iter().find(unbound))
+        else {
+            debug!("SOCKS5 UDP listener: no association for {src}");
+            return;
+        };
+        if entry
+            .tx
+            .try_send((src, SmallVec::from_slice(datagram)))
+            .is_err()
+        {
+            debug!("SOCKS5 UDP association queue full: dropping datagram from {src}");
+        }
+    }
+
+    /// Register an association from `peer_ip`; `endpoint` is shared with the
+    /// association, which updates it when it locks onto a client endpoint.
+    fn register(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        endpoint: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    ) -> (HubRegistration, mpsc::Receiver<HubDatagram>) {
+        let (tx, rx) = mpsc::channel(256);
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.push(HubEntry {
+                id,
+                peer_ip,
+                endpoint,
+                tx,
+            });
+        }
+        (
+            HubRegistration {
+                hub: Arc::clone(self),
+                id,
+            },
+            rx,
+        )
+    }
+}
+
+/// Where an association's inbound datagrams come from.
+enum Inbound {
+    /// A socket bound for this association alone.
+    Own(Arc<UdpSocket>),
+    /// The listener's shared socket, demultiplexed by the [`UdpHub`].
+    Hub(mpsc::Receiver<HubDatagram>),
+}
+
+impl Inbound {
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Own(socket) => socket.recv_from(buf).await,
+            Self::Hub(rx) => {
+                let Some((src, datagram)) = rx.recv().await else {
+                    return std::future::pending().await;
+                };
+                let n = datagram.len().min(buf.len());
+                buf[..n].copy_from_slice(&datagram[..n]);
+                Ok((n, src))
+            }
+        }
+    }
+}
+
 /// Handle a SOCKS5 UDP ASSOCIATE request. `control` is the TCP control
 /// connection (request already consumed by the caller). An advertised source
 /// endpoint is honored when compatible with the authenticated TCP peer;
 /// otherwise the first valid UDP datagram locks the association endpoint.
 /// `inbound` carries the listener identity and authenticated username for the
 /// association. Cloning its SmolStr fields never allocates per datagram.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent association-scoped value the \
+              SOCKS5 handler forwards; bundling them only renames the list"
+)]
 pub async fn handle_udp_associate(
     tunnel: &Tunnel,
     mut control: TcpStream,
@@ -98,18 +275,34 @@ pub async fn handle_udp_associate(
     requested_port: u16,
     inbound: &Metadata,
     routing_mark: Option<u32>,
+    hub: Option<&Arc<UdpHub>>,
 ) -> io::Result<()> {
-    // Bind the relay on the same local IP the client reached us on, so the
-    // address we hand back is reachable by the client.
+    // Behind a listener with a UDP hub the relay is the listener's own port,
+    // like mihomo's; otherwise bind one on the same local IP the client
+    // reached us on, so the address we hand back is reachable by the client.
     let local_ip = control.local_addr()?.ip();
-    let relay = Arc::new(UdpSocket::bind(SocketAddr::new(local_ip, 0)).await?);
+    let shared_endpoint: Arc<std::sync::Mutex<Option<SocketAddr>>> = Arc::default();
+    let (relay, mut inbound_udp, _registration, bnd) = if let Some(hub) = hub {
+        let (registration, rx) = hub.register(src_addr.ip(), Arc::clone(&shared_endpoint));
+        let port = hub.socket.local_addr()?.port();
+        (
+            Arc::clone(&hub.socket),
+            Inbound::Hub(rx),
+            Some(registration),
+            SocketAddr::new(local_ip, port),
+        )
+    } else {
+        let relay = Arc::new(UdpSocket::bind(SocketAddr::new(local_ip, 0)).await?);
+        let bnd = relay.local_addr()?;
+        (Arc::clone(&relay), Inbound::Own(relay), None, bnd)
+    };
     // `listeners[].routing-mark` — the relay binds per association, so the
     // listen socket's mark cannot reach it; apply before the reply goes
     // out so every relayed datagram carries it. Same failure contract as
     // the listen-socket mark: an association that would silently evade
     // the declared policy routing must not run.
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-    if let Some(mark) = routing_mark {
+    if let (Some(mark), None) = (routing_mark, hub) {
         use std::os::fd::AsRawFd;
         meow_common::set_listener_socket_mark(relay.as_raw_fd(), mark).map_err(|e| {
             io::Error::new(
@@ -120,7 +313,16 @@ pub async fn handle_udp_associate(
     }
     #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
     let _ = routing_mark;
-    let bnd = relay.local_addr()?;
+
+    let requested_ip = requested_ip.filter(|ip| !ip.is_unspecified());
+    let mut client_endpoint = match (requested_ip, requested_port) {
+        (Some(ip), port) if ip == src_addr.ip() && port != 0 => Some(SocketAddr::new(ip, port)),
+        (None, port) if port != 0 => Some(SocketAddr::new(src_addr.ip(), port)),
+        _ => None,
+    };
+    if let Ok(mut shared) = shared_endpoint.lock() {
+        *shared = client_endpoint;
+    }
 
     write_associate_reply(&mut control, bnd).await?;
     debug!("SOCKS5 UDP ASSOCIATE from {src_addr}: relay bound on {bnd}");
@@ -129,12 +331,6 @@ pub async fn handle_udp_associate(
     let mut nat: HashMap<SessionKey, Session> = HashMap::new();
     let mut buf = vec![0u8; 65535];
     let mut ctrl_buf = [0u8; 16];
-    let requested_ip = requested_ip.filter(|ip| !ip.is_unspecified());
-    let mut client_endpoint = match (requested_ip, requested_port) {
-        (Some(ip), port) if ip == src_addr.ip() && port != 0 => Some(SocketAddr::new(ip, port)),
-        (None, port) if port != 0 => Some(SocketAddr::new(src_addr.ip(), port)),
-        _ => None,
-    };
     let mut sweeper = tokio::time::interval(NAT_SWEEP_INTERVAL);
     sweeper.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // A persistent recv failure must not spin the select; the in-arm sleep
@@ -152,7 +348,7 @@ pub async fn handle_udp_associate(
                     Ok(_) => {} // ignore unexpected control-channel bytes
                 }
             }
-            r = relay.recv_from(&mut buf) => {
+            r = inbound_udp.recv(&mut buf) => {
                 let (n, client) = match r {
                     Ok(v) => {
                         recv_backoff.succeeded();
@@ -185,6 +381,9 @@ pub async fn handle_udp_associate(
                             continue;
                         }
                         client_endpoint = Some(client);
+                        if let Ok(mut shared) = shared_endpoint.lock() {
+                            *shared = client_endpoint;
+                        }
                     }
                     Some(_) => {}
                 }

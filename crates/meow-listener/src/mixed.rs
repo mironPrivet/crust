@@ -216,6 +216,28 @@ impl MixedListener {
         // aborting `run_on` (shutdown / hot-reload) aborts all in-flight
         // HTTP/SOCKS5/UDP-associate tasks with zero leaked Tokio tasks.
         let mut conns = tokio::task::JoinSet::new();
+        // mihomo serves SOCKS5 UDP ASSOCIATE on the listener's own port
+        // (`socks.NewUDP` next to the TCP listener), so the associate reply
+        // carries `BND.PORT` = the listener port. A UDP socket that cannot
+        // take that port falls back to one socket per association.
+        let udp_hub = if matches!(self.protocols, ListenerProtocols::Http) {
+            None
+        } else {
+            match crate::socks5_udp::UdpHub::bind(bound_addr, self.routing_mark).await {
+                Ok(hub) => {
+                    conns.spawn(Arc::clone(&hub).run());
+                    Some(hub)
+                }
+                Err(e) => {
+                    warn!(
+                        "Mixed listener '{}': UDP bind on {bound_addr} failed ({e}); \
+                         UDP ASSOCIATE falls back to per-association ports",
+                        self.name
+                    );
+                    None
+                }
+            }
+        };
         let mut warned_saturated = false;
         // A persistent accept failure (fd exhaustion) must not spin the loop
         // or flood the log; a transient one must not be delayed meaningfully.
@@ -340,6 +362,7 @@ impl MixedListener {
             let route_override = self.route_override.clone();
             let routing_mark = self.routing_mark;
             let protocols = self.protocols;
+            let udp_hub = udp_hub.clone();
             conns.spawn(async move {
                 handle_connection(
                     protocols,
@@ -352,6 +375,7 @@ impl MixedListener {
                     auth,
                     route_override,
                     routing_mark,
+                    udp_hub,
                 )
                 .await;
                 drop(permit);
@@ -376,6 +400,7 @@ async fn handle_connection(
     auth: Option<Arc<AuthConfig>>,
     route_override: Option<InboundRouteOverride>,
     routing_mark: Option<u32>,
+    udp_hub: Option<Arc<crate::socks5_udp::UdpHub>>,
 ) {
     // Peek the first byte to determine protocol
     let mut peek = [0u8; 1];
@@ -417,7 +442,7 @@ async fn handle_connection(
         .await;
     } else if socks && peek[0] == 0x05 {
         // SOCKS5
-        socks5::handle_socks5(
+        socks5::handle_socks5_with_hub(
             &tunnel,
             stream,
             src_addr,
@@ -427,6 +452,7 @@ async fn handle_connection(
             port,
             route_override.as_ref(),
             routing_mark,
+            udp_hub.as_ref(),
         )
         .await;
     } else {

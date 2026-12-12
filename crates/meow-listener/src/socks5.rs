@@ -25,6 +25,40 @@ const REP_GENERAL_FAILURE: u8 = 0x01;
 )]
 pub async fn handle_socks5(
     tunnel: &Tunnel,
+    stream: TcpStream,
+    src_addr: SocketAddr,
+    sniffer: Option<&SnifferRuntime>,
+    auth: Option<&AuthConfig>,
+    in_name: &str,
+    in_port: u16,
+    route_override: Option<&InboundRouteOverride>,
+    routing_mark: Option<u32>,
+) {
+    handle_socks5_with_hub(
+        tunnel,
+        stream,
+        src_addr,
+        sniffer,
+        auth,
+        in_name,
+        in_port,
+        route_override,
+        routing_mark,
+        None,
+    )
+    .await;
+}
+
+/// [`handle_socks5`] behind a listener that owns a UDP socket on its own
+/// port: an UDP ASSOCIATE is then served on that socket and the reply's
+/// `BND.PORT` is the listener's port, as in mihomo.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent inbound-scoped value the \
+              handler forwards; bundling them only renames the list"
+)]
+pub(crate) async fn handle_socks5_with_hub(
+    tunnel: &Tunnel,
     mut stream: TcpStream,
     src_addr: SocketAddr,
     sniffer: Option<&SnifferRuntime>,
@@ -33,6 +67,7 @@ pub async fn handle_socks5(
     in_port: u16,
     route_override: Option<&InboundRouteOverride>,
     routing_mark: Option<u32>,
+    hub: Option<&std::sync::Arc<crate::socks5_udp::UdpHub>>,
 ) {
     match handle_socks5_inner(
         tunnel,
@@ -76,6 +111,7 @@ pub async fn handle_socks5(
                     inbound
                 },
                 routing_mark,
+                hub,
             )
             .await
             {
