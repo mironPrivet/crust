@@ -9693,7 +9693,7 @@ fn build_named_listeners(
     // ports are an explicit `listeners:`-entry opt-in only.
     if let Some(port) = raw.mixed_port.filter(|p| *p != 0) {
         add(
-            "mixed",
+            "DEFAULT-MIXED",
             ListenerSpec::Mixed,
             port,
             default_bind,
@@ -9706,7 +9706,7 @@ fn build_named_listeners(
     }
     if let Some(port) = raw.socks_port.filter(|p| *p != 0) {
         add(
-            "socks",
+            "DEFAULT-SOCKS",
             ListenerSpec::Socks5,
             port,
             default_bind,
@@ -9719,7 +9719,7 @@ fn build_named_listeners(
     }
     if let Some(port) = raw.port.filter(|p| *p != 0) {
         add(
-            "http",
+            "DEFAULT-HTTP",
             ListenerSpec::Http,
             port,
             default_bind,
@@ -9754,7 +9754,7 @@ fn build_named_listeners(
     // like the other shorthands.
     if let Some(port) = raw.redir_port.filter(|p| *p != 0) {
         add(
-            "redir",
+            "DEFAULT-REDIR",
             ListenerSpec::TProxy {
                 sni: global_tproxy_sni,
                 firewall: false,
@@ -9773,7 +9773,7 @@ fn build_named_listeners(
     }
     if let Some(port) = raw.tproxy_port.filter(|p| *p != 0) {
         add(
-            "tproxy",
+            "DEFAULT-TPROXY",
             ListenerSpec::TProxy {
                 sni: global_tproxy_sni,
                 // Shorthand `tproxy-port` matches mihomo: an external manager

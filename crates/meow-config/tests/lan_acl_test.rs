@@ -183,7 +183,7 @@ async fn acl_does_not_change_binds() {
         .listeners
         .named
         .iter()
-        .find(|l| l.name == "mixed")
+        .find(|l| l.name == "DEFAULT-MIXED")
         .expect("mixed shorthand");
     assert_eq!(mixed.listen, "127.0.0.1");
     assert!(allows(&cfg, "192.0.2.1"), "open ACL admits, bind stays put");

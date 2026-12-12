@@ -1628,7 +1628,10 @@ impl Serialize for GoConnection<'_> {
         let info = self.0;
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("id", &info.id)?;
-        map.serialize_entry("metadata", &GoMetadata(&info.metadata))?;
+        map.serialize_entry(
+            "metadata",
+            &GoMetadata(&info.metadata, info.counters.remote_destination()),
+        )?;
         map.serialize_entry("upload", &info.counters.upload_bytes())?;
         map.serialize_entry("download", &info.counters.download_bytes())?;
         map.serialize_entry("start", &info.start)?;
@@ -1652,7 +1655,7 @@ impl Serialize for GoConnection<'_> {
 /// mihomo's `C.Metadata` JSON: ports are strings (`,string` tags), an unset
 /// address is `""`, `uid` and `dscp` are numbers, `type` has Go's names, and
 /// the keys crust has no value for read as Go's zero values.
-struct GoMetadata<'a>(&'a meow_common::Metadata);
+struct GoMetadata<'a>(&'a meow_common::Metadata, &'a str);
 
 fn go_conn_type(kind: meow_common::ConnType) -> &'static str {
     use meow_common::ConnType as T;
@@ -1702,13 +1705,14 @@ impl Serialize for GoMetadata<'_> {
         map.serialize_entry("inboundUser", m.in_user.as_deref().unwrap_or(""))?;
         map.serialize_entry("rematchName", m.rematch_name())?;
         map.serialize_entry("host", &m.host)?;
-        map.serialize_entry("dnsMode", &m.dns_mode)?;
+        // mihomo's `DNSMode.String()`: `redir-host`, not the serde `mapping`.
+        map.serialize_entry("dnsMode", &m.dns_mode.to_string())?;
         map.serialize_entry("uid", &m.uid.unwrap_or(0))?;
         map.serialize_entry("process", &m.process)?;
         map.serialize_entry("processPath", &m.process_path)?;
         map.serialize_entry("specialProxy", m.special_proxy())?;
         map.serialize_entry("specialRules", m.special_rules())?;
-        map.serialize_entry("remoteDestination", "")?;
+        map.serialize_entry("remoteDestination", self.1)?;
         map.serialize_entry("dscp", &m.dscp.unwrap_or(0))?;
         map.serialize_entry("sniffHost", &m.sniff_host)?;
         map.end()

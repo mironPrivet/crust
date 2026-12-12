@@ -590,6 +590,15 @@ async fn route_inbound_tcp_scoped<C>(
                                 metadata.remote_address(),
                                 e
                             );
+                    // `/connections` `remoteDestination`: where the dial
+                    // actually landed (`conn.RemoteDestination()` — the
+                    // peer's address), else the leaf adapter's own address
+                    // host when the transport has no socket to ask.
+                    guard.counters().set_remote_destination(&remote_destination(
+                        &*remote,
+                        proxy.as_ref(),
+                        &metadata,
+                    ));
                             conn_note!(Relay, "Writing the buffered request failed: {e}");
                             return;
                         }
@@ -688,6 +697,29 @@ pub async fn dial_with_retry<P: ProxyAdapter + ?Sized>(
     proxy: &P,
     metadata: &Metadata,
 ) -> meow_common::Result<Box<dyn ProxyConn>> {
+/// Upstream `conn.RemoteDestination()`: the peer address of the dialed
+/// socket, falling back to the host half of the adapter's own address.
+fn remote_destination(
+    remote: &dyn ProxyConn,
+    proxy: &dyn ProxyAdapter,
+    metadata: &Metadata,
+) -> String {
+    let own = remote.remote_destination();
+    if !own.is_empty() {
+        return own;
+    }
+    if let Some(peer) = remote.tcp_stream().and_then(|tcp| tcp.peer_addr().ok()) {
+        return peer.ip().to_canonical().to_string();
+    }
+    let addr = leaf_proxy(proxy, metadata)
+        .map_or_else(|| proxy.addr().to_owned(), |l| l.addr().to_owned());
+    let host = match addr.rsplit_once(':') {
+        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => addr.as_str(),
+    };
+    host.trim_matches(|c| c == '[' || c == ']').to_owned()
+}
+
     use meow_common::MeowError;
     const ATTEMPTS: u32 = 10;
     let mut attempt = 0u32;

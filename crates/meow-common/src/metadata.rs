@@ -455,9 +455,11 @@ impl Metadata {
     }
 
     /// The copy the connection table keeps for `/connections`. Who opened
-    /// the flow (`process` / `processPath` / `uid`) and the DSCP its
-    /// packets carried stay, as upstream reports them; inbound details and
-    /// per-match extras are dropped.
+    /// the flow (`process` / `processPath` / `uid`), the DSCP its packets
+    /// carried and the inbound that accepted it (`inboundName`,
+    /// `inboundPort`, `inboundUser`) stay, as upstream reports them — as
+    /// does the sniffed name (`sniffHost`); geo lists and per-match extras
+    /// are dropped.
     pub fn pure(&self) -> Self {
         Self {
             network: self.network,
@@ -474,10 +476,10 @@ impl Metadata {
             dscp: self.dscp,
             src_geo_ip: Vec::new(),
             dst_geo_ip: Vec::new(),
-            sniff_host: SmolStr::default(),
-            in_name: SmolStr::default(),
-            in_port: 0,
-            in_user: None,
+            sniff_host: self.sniff_host.clone(),
+            in_name: self.in_name.clone(),
+            in_port: self.in_port,
+            in_user: self.in_user.clone(),
             special_route: None,
             // The final rematch marker is part of the flow's API-visible
             // routing story — `/connections` reports it like mihomo.

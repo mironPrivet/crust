@@ -2534,7 +2534,7 @@ tproxy-port: 7893
         .listeners
         .named
         .iter()
-        .find(|nl| nl.name == "tproxy")
+        .find(|nl| nl.name == "DEFAULT-TPROXY")
         .expect("tproxy shorthand listener must exist");
     match &tproxy.spec {
         ListenerSpec::TProxy { firewall, .. } => {
@@ -3725,7 +3725,7 @@ async fn test_redir_port_is_mihomo_redirect() {
         .listeners
         .named
         .iter()
-        .find(|nl| nl.name == "redir")
+        .find(|nl| nl.name == "DEFAULT-REDIR")
         .expect("redir shorthand listener must exist");
     assert_eq!(
         redir.spec,
