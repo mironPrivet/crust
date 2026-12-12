@@ -288,5 +288,6 @@ If the target is omitted, `MATCH` defaults to `DIRECT`. Place it last.
 ## Editing rules at runtime
 
 Rules can be inspected and changed live through the [REST API](../reference/rest-api):
-`GET /rules`, `POST /rules` (replace all), `PUT /rules` (update by index),
-`DELETE /rules/{index}`, and `POST /rules/reorder`.
+`GET /rules`, `POST /rules/append`, `DELETE /rules/{index}`, and
+`POST /rules/reorder`. `/rules` itself is read-only (`POST`/`PUT` answer 405,
+as in mihomo); replace the rule list with `PUT /configs`.

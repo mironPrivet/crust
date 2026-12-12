@@ -122,8 +122,6 @@ hysteria2, found once a member reaches its server. TCP only.
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/rules` | List active rules (`type`, `payload`, `proxy`, `size`, and `extra`: `disabled`, `hitCount`, `hitAt` — hits count the applied rule only, misses stay `0`/epoch) |
-| `POST` | `/rules` | Replace all rules — body `{ "rules": ["...", ...] }` → 204 |
-| `PUT` | `/rules` | Update one rule — body `{ "index": n, "rule": "..." }` → 204 |
 | `DELETE` | `/rules/{index}` | Delete the rule at an index → 204 |
 | `POST` | `/rules/reorder` | Move a rule — body `{ "from": i, "to": j }` → 204 |
 | `POST` | `/rules/append` | Append one rule line — body `{ "rule": "..." }` → 204; 400 naming the line when it fails to parse |

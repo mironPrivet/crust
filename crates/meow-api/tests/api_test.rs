@@ -2917,9 +2917,9 @@ async fn put_configs_force_invalid_global_ua_commits_live_value() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/rules")
+                .uri("/rules/append")
                 .header("content-type", "application/json")
-                .body(axum::body::Body::from(r#"{"rules":["MATCH,DIRECT"]}"#))
+                .body(axum::body::Body::from(r#"{"rule":"MATCH,DIRECT"}"#))
                 .unwrap(),
         )
         .await
@@ -4280,12 +4280,8 @@ async fn rules_round_trip_keeps_disabled_switch() {
         })
         .collect();
     assert_eq!(lines[0], "Domain,example.com,DIRECT");
-    let resp = send(
-        "POST",
-        "/rules",
-        serde_json::json!({ "rules": lines }).to_string(),
-    );
-    assert_eq!(resp.await.unwrap().status(), StatusCode::NO_CONTENT);
+    // A rebuilt line parses back through the append route, and the rebuild
+    // keeps the disabled switch by type, payload and target.
     let resp = send(
         "POST",
         "/rules/append",
@@ -4300,89 +4296,27 @@ async fn rules_round_trip_keeps_disabled_switch() {
     assert_eq!(after[2]["type"], "DomainSuffix");
 }
 
+/// mihomo registers `GET` only on `/rules`: `POST` and `PUT` answer 405 with
+/// `Allow: GET` (rule editing lives on `/rules/append`, `/rules/reorder`
+/// and `DELETE /rules/{index}`).
 #[tokio::test]
-async fn replace_rules() {
-    let _globals_lane = process_globals_lane().await;
+async fn rules_root_is_get_only() {
     let state = test_state_default();
-    let app = create_router(Arc::clone(&state));
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/rules")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"rules":["DOMAIN-SUFFIX,google.com,DIRECT","MATCH,REJECT"]}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-
-    // Verify
-    let app2 = create_router(Arc::clone(&state));
-    let resp2 = app2
-        .oneshot(
-            Request::get("/rules")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let json = body_json(resp2).await;
-    let rules = json["rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 2);
-    assert_eq!(rules[0]["type"], "DomainSuffix");
-
-    // Also verify raw_config was updated
-    let raw = state.raw_config.read();
-    let raw_rules = raw.rules.as_ref().unwrap();
-    assert_eq!(raw_rules[0], "DOMAIN-SUFFIX,google.com,DIRECT");
-}
-
-#[tokio::test]
-async fn update_rule_at_index() {
-    let _globals_lane = process_globals_lane().await;
-    let state = test_state_default();
-    let app = create_router(Arc::clone(&state));
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/rules")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"index":0,"rule":"DOMAIN-KEYWORD,test,REJECT"}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-
-    let raw = state.raw_config.read();
-    assert_eq!(raw.rules.as_ref().unwrap()[0], "DOMAIN-KEYWORD,test,REJECT");
-}
-
-#[tokio::test]
-async fn update_rule_out_of_range() {
-    let state = test_state_default();
-    let app = create_router(state);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/rules")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"index":99,"rule":"MATCH,DIRECT"}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    for method in ["POST", "PUT"] {
+        let resp = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/rules")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"rules":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        assert_eq!(resp.headers()["allow"], "GET", "{method}");
+    }
 }
 
 #[tokio::test]
@@ -11098,10 +11032,10 @@ async fn put_configs_force_tcp_idle_timeout_normalizes_commit() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/rules")
+                .uri("/rules/append")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
-                    r#"{"rules":["DOMAIN-SUFFIX,example.com,DIRECT","MATCH,REJECT"]}"#,
+                    r#"{"rule":"DOMAIN-SUFFIX,example.com,DIRECT"}"#,
                 ))
                 .unwrap(),
         )

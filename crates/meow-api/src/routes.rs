@@ -506,8 +506,7 @@ fn go_mounted(segs: &[&str]) -> bool {
 /// under a mihomo path follows mihomo's table.
 fn crust_extension(method: &Method, segs: &[&str]) -> bool {
     match (method.as_str(), segs) {
-        ("POST" | "PUT", ["rules"])
-        | ("DELETE", ["rules", _])
+        ("DELETE", ["rules", _])
         | ("POST", ["rules", "append" | "reorder"]) => true,
         ("GET", ["connections", _] | ["dns", "results"]) => true,
         ("GET", ["proxies", _, "chain-health"]) => true,
@@ -920,10 +919,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/group", get(get_groups))
         .route("/group/{name}", get(get_group))
         .route("/group/{name}/delay", get(get_group_delay))
-        .route(
-            "/rules",
-            get(get_rules).post(replace_rules).put(update_rule_at_index),
-        )
+        .route("/rules", get(get_rules))
         .route("/rules/append", post(append_rule))
         .route("/rules/{index}", delete(delete_rule))
         .route("/rules/disable", patch(disable_rules))
@@ -4647,78 +4643,6 @@ async fn select_proxy_in_group(
 }
 
 // ── Rules CRUD ───────────────────────────────────────────────────────
-
-#[derive(Deserialize)]
-struct ReplaceRulesRequest {
-    rules: Vec<String>,
-}
-
-async fn replace_rules(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<ReplaceRulesRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let count = body.rules.len();
-    let mutation = CONFIG_MUTATION.lock().await;
-    let snapshot = {
-        let mut raw = state.raw_config.read().clone();
-        // Same contract as `append_rule`: a line the reload would warn
-        // and skip fails here — first bad line wins, all-or-nothing.
-        for line in &body.rules {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                if let Err(e) = dry_parse_rule_line(&state, &raw, trimmed) {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        format!("rule '{trimmed}' failed to parse: {e}"),
-                    ));
-                }
-            }
-        }
-        raw.rules = Some(body.rules);
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
-        raw
-    };
-    let change = config_change(format!("Replaced the rules ({count})")).field("rules", count);
-    let _mutation = commit_raw_candidate(&state, snapshot, change, mutation).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-struct UpdateRuleRequest {
-    index: usize,
-    rule: String,
-}
-
-async fn update_rule_at_index(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<UpdateRuleRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let mutation = CONFIG_MUTATION.lock().await;
-    let snapshot = {
-        let mut raw = state.raw_config.read().clone();
-        // Same contract as `append_rule`: a line the reload would warn
-        // and skip fails here instead of answering 204 to a no-op.
-        let trimmed = body.rule.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            if let Err(e) = dry_parse_rule_line(&state, &raw, trimmed) {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    format!("rule '{trimmed}' failed to parse: {e}"),
-                ));
-            }
-        }
-        let rules = raw.rules.get_or_insert_with(Vec::new);
-        if body.index >= rules.len() {
-            return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
-        }
-        rules[body.index] = body.rule;
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
-        raw
-    };
-    let change = config_change(format!("Changed rule {}", body.index)).field("index", body.index);
-    let _mutation = commit_raw_candidate(&state, snapshot, change, mutation).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
 
 #[derive(Deserialize)]
 struct AppendRuleRequest {
