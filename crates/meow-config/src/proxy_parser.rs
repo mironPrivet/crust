@@ -5619,7 +5619,8 @@ fn parse_proxy_group_inner(
             Ok(Arc::new(group))
         }
         "url-test" => {
-            let tolerance = config.tolerance.unwrap_or(150);
+            // mihomo's `URLTestOption.Tolerance` is a `uint16` with no default: 0.
+            let tolerance = config.tolerance.unwrap_or(0);
             let group = UrlTestGroup::new_with_providers(&config.name, proxies, tolerance, slots)
                 .with_runtime_options(
                     config
@@ -8136,6 +8137,41 @@ tls: true
         m.insert(SmolStr::new_static("DIRECT"), make_direct_proxy("DIRECT"));
         m.insert(SmolStr::new_static("REJECT"), make_direct_proxy("REJECT"));
         m
+    }
+
+    // mihomo's url-test `tolerance` has no default (uint16 zero): a member
+    // that is merely 10 ms faster takes over.
+    #[test]
+    fn url_test_tolerance_defaults_to_zero() {
+        let socks = |name: &str, port: u16| -> Arc<dyn Proxy> {
+            let cfg: HashMap<String, serde_json::Value> =
+                serde_json::from_value(serde_json::json!({
+                    "name": name, "type": "socks5", "server": "127.0.0.1", "port": port,
+                }))
+                .unwrap();
+            parse_proxy(&cfg).unwrap()
+        };
+        let a = socks("a", 1081);
+        let b = socks("b", 1082);
+        let mut existing = HashMap::new();
+        existing.insert(SmolStr::new_static("a"), Arc::clone(&a));
+        existing.insert(SmolStr::new_static("b"), Arc::clone(&b));
+        let config = crate::raw::RawProxyGroup {
+            name: "G".to_string(),
+            group_type: "url-test".to_string(),
+            proxies: Some(vec!["a".to_string(), "b".to_string()]),
+            url: Some("http://probe.t/".to_string()),
+            ..Default::default()
+        };
+        let group = parse_proxy_group(&config, &existing, &[], &Default::default()).unwrap();
+        let meta = Metadata::default();
+        a.health()
+            .record_url_probe("http://probe.t/", 100, true, true);
+        assert_eq!(group.unwrap_proxy(&meta, false).unwrap().name(), "a");
+        b.health()
+            .record_url_probe("http://probe.t/", 90, true, true);
+        let picked = group.unwrap_proxy(&meta, false).unwrap();
+        assert_eq!(picked.name(), "b", "10 ms faster must win at tolerance 0");
     }
 
     // `use:` naming an unknown provider → strict parse hard-errors (upstream
