@@ -2106,6 +2106,10 @@ pub struct RawProxyGroup {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// mihomo `disable-udp:` — the group reports no UDP support whatever
+    /// its members do (`select` / `url-test` / `fallback` / `load-balance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_udp: Option<bool>,
     /// Keys no field above models land here — `validation` warns on them
     /// (e.g. `test-timeout`, which mihomo spells `timeout`; issue #974).
     #[serde(flatten)]

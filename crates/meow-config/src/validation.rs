@@ -35,7 +35,6 @@ const UNSUPPORTED_KEYS: &[(&str, Option<u32>, &str)] = &[
          (sniffer, nftset, provider health-check honor it)",
     ),
     ("max-failed-times", None, "group probe tuning not modeled"),
-    ("disable-udp", None, "per-group UDP disable not modeled"),
 ];
 
 /// Keys an operator plausibly places on the wrong surface — mapped to the

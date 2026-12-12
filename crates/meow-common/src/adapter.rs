@@ -646,9 +646,9 @@ pub trait ProxyAdapter: Send + Sync {
     }
 }
 
-/// The `hidden:` and `icon:` keys of a proxy-group. Only GUIs read them —
-/// they come back on the group in `GET /proxies` — so routing never looks
-/// at either.
+/// The `hidden:`, `icon:` and `disable-udp:` keys of a proxy-group. The
+/// first two are GUI-only (they come back on the group in `GET /proxies`);
+/// `disable-udp` also gates UDP through the group.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupDisplay {
     /// `hidden: true` asks GUIs to leave the group out of their group list.
@@ -656,6 +656,10 @@ pub struct GroupDisplay {
     /// `icon:`, an image URL, path or inline SVG a GUI shows for the group.
     /// Empty when the group sets none.
     pub icon: Box<str>,
+    /// `disable-udp: true`: the group reports no UDP support whatever its
+    /// members say (mihomo `SupportUDP`, which `/proxies` shows as `udp`
+    /// and the tunnel consults before dialing UDP through the group).
+    pub disable_udp: bool,
 }
 
 /// Shared live proxy list owned by a `ProxyProvider`.

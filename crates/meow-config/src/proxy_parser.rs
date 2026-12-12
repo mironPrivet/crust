@@ -5847,11 +5847,13 @@ fn parse_relay_group(
     ))
 }
 
-/// A group's `hidden:` / `icon:` keys, defaulting to shown with no icon.
+/// A group's `hidden:` / `icon:` / `disable-udp:` keys, defaulting to shown
+/// with no icon and UDP enabled.
 fn group_display(config: &crate::raw::RawProxyGroup) -> GroupDisplay {
     GroupDisplay {
         hidden: config.hidden.unwrap_or(false),
         icon: config.icon.as_deref().unwrap_or_default().into(),
+        disable_udp: config.disable_udp.unwrap_or(false),
     }
 }
 

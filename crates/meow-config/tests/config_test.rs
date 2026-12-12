@@ -769,6 +769,28 @@ external-ui-name: metacubexd
     );
 }
 
+/// mihomo's `disable-udp: true` makes a group report no UDP support even
+/// over a UDP-capable member; the key is parsed for every selectable type.
+#[tokio::test]
+async fn test_proxy_group_disable_udp() {
+    let yaml = r#"
+proxies:
+  - name: node-a
+    type: direct
+proxy-groups:
+  - {name: off-sel, type: select, proxies: [node-a], disable-udp: true}
+  - {name: off-ut, type: url-test, proxies: [node-a], disable-udp: true}
+  - {name: off-fb, type: fallback, proxies: [node-a], disable-udp: true}
+  - {name: off-lb, type: load-balance, proxies: [node-a], disable-udp: true}
+  - {name: on-sel, type: select, proxies: [node-a]}
+"#;
+    let config = load_config_from_str(yaml).await.unwrap();
+    for name in ["off-sel", "off-ut", "off-fb", "off-lb"] {
+        assert!(!config.proxies[name].support_udp(), "{name}");
+    }
+    assert!(config.proxies["on-sel"].support_udp());
+}
+
 /// mihomo's `hidden:` / `icon:` group keys reach every group type the
 /// parser builds; a group that sets neither is shown with no icon, and so
 /// is the auto-created `GLOBAL`.

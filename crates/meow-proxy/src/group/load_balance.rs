@@ -489,7 +489,7 @@ impl ProxyAdapter for LoadBalanceGroup {
         // either — otherwise an empty `select_udp` would surface as
         // NoProxyAvailable (a real failure) instead of the capability
         // refusal it is.
-        self.any_member(|p| self.eligible(p, true))
+        !self.display.disable_udp && self.any_member(|p| self.eligible(p, true))
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {

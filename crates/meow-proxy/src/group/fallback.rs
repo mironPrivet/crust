@@ -292,7 +292,7 @@ impl ProxyAdapter for FallbackGroup {
     }
 
     fn support_udp(&self) -> bool {
-        self.first_alive().is_some_and(|p| p.support_udp())
+        !self.display.disable_udp && self.first_alive().is_some_and(|p| p.support_udp())
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
