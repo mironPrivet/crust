@@ -571,9 +571,17 @@ async fn go_direct_gate(req: Request, next: Next) -> Response {
 }
 
 /// After auth: the `Mount`ed sub-routers' 405 and 404.
-async fn go_mounted_gate(req: Request, next: Next) -> Response {
+async fn go_mounted_gate(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let segs: Vec<&str> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
+    // chi's `findRuleProviderByName` middleware runs before the method
+    // check: an unknown provider is a JSON 404 whatever the method.
+    if let ["providers", "rules", name] = segs.as_slice() {
+        let name = percent_decode_path(name);
+        if !state.rule_providers.read().contains_key(&name) {
+            return msg_err(StatusCode::NOT_FOUND, "Resource not found");
+        }
+    }
     if go_mounted(&segs) {
         if let Some(resp) = go_verdict_response(go_verdict(req.method(), req.version(), path)) {
             return resp;
@@ -601,6 +609,24 @@ async fn go_fallback(
         Some(resp) => resp,
         None => go_not_found_response(),
     }
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Go's `http.Server` answers a request line it cannot parse — here a
@@ -1010,7 +1036,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     // the router-level CORS middleware too).
     let api = api.fallback(go_fallback);
     let auth_required = state.auth_required();
-    let api = api.route_layer(middleware::from_fn(go_mounted_gate));
+    let api = api.route_layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        go_mounted_gate,
+    ));
     let api = if auth_required {
         api.route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),

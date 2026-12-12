@@ -14839,10 +14839,8 @@ async fn go_route_table_405_404_and_auth_order() {
         call("GET", "/rules/0", true).await,
         (StatusCode::NOT_FOUND, vec![])
     );
-    assert_eq!(
-        call("GET", "/providers/rules/x", true).await,
-        (StatusCode::METHOD_NOT_ALLOWED, vec!["PUT".to_string()])
-    );
+    // (An unknown rule provider is a 404 before the method check; see
+    // `unknown_rule_provider_is_json_404_for_any_method`.)
     assert_eq!(call("GET", "/nope", false).await.0, StatusCode::NOT_FOUND);
     assert_eq!(
         call("GET", "/proxies/%ZZ", true).await.0,
@@ -14910,5 +14908,26 @@ async fn get_rules_size_is_minus_one_outside_geo_rules() {
         if !matches!(rule["type"].as_str(), Some("GeoIP" | "GeoSite")) {
             assert_eq!(rule["size"], -1, "{rule}");
         }
+    }
+}
+
+/// An unknown rule provider is the JSON 404 for any method (chi's
+/// `findRuleProviderByName` runs before the method check).
+#[tokio::test]
+async fn unknown_rule_provider_is_json_404_for_any_method() {
+    let state = test_state_default();
+    for method in ["GET", "PUT", "POST"] {
+        let resp = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/providers/rules/nope")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method}");
+        assert_eq!(body_json(resp).await["message"], "Resource not found");
     }
 }
