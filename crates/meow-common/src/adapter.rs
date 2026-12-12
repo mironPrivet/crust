@@ -741,6 +741,16 @@ pub trait Proxy: ProxyAdapter {
     fn member_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
         None
     }
+    /// For group adapters: what the group's periodic health check probes.
+    /// The members, plus the `proxies:` entries its `exclude-filter` /
+    /// `exclude-type` dropped: mihomo builds the group's health check over
+    /// the whole `proxies:` list and applies those two filters afterwards,
+    /// when the members are read, so a dropped entry is still probed (and
+    /// shows a history) although it is not a member and `/group/{name}/delay`
+    /// does not probe it.
+    fn sweep_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
+        self.member_proxies()
+    }
     /// For group adapters: the name of the currently active member
     /// (selected/fastest/first-alive depending on group kind).
     fn current(&self) -> Option<String> {

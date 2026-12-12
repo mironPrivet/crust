@@ -50,6 +50,10 @@ pub struct LoadBalanceGroup {
     /// members too via `member_proxies()` (issue #543).
     dial_failures: DialFailureTracker,
     chain_health: Arc<ChainHealth>,
+    /// `proxies:` entries the group's `exclude-filter` / `exclude-type`
+    /// dropped: not members, but still probed by the group's health check
+    /// ([`ProxyAdapter::sweep_proxies`]).
+    probe_only: Vec<Arc<dyn Proxy>>,
 }
 
 impl LoadBalanceGroup {
@@ -77,6 +81,7 @@ impl LoadBalanceGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::default(),
+            probe_only: Vec::new(),
         }
     }
 
@@ -156,6 +161,14 @@ impl LoadBalanceGroup {
     #[must_use]
     pub fn with_expected_status(mut self, expected_status: String) -> Self {
         self.expected_status = expected_status;
+        self
+    }
+
+    /// Attach the `proxies:` entries the group's `exclude-filter` /
+    /// `exclude-type` dropped, which its health check still probes.
+    #[must_use]
+    pub fn with_probe_only(mut self, dropped: Vec<Arc<dyn Proxy>>) -> Self {
+        self.probe_only = dropped;
         self
     }
 
@@ -580,6 +593,12 @@ impl Proxy for LoadBalanceGroup {
         Some(out)
     }
 
+    fn sweep_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
+        let mut out = Proxy::member_proxies(self).unwrap_or_default();
+        out.extend(self.probe_only.iter().cloned());
+        Some(out)
+    }
+
     fn member_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
         let mut out = Vec::new();
         self.for_each_member(|p| {
@@ -860,6 +879,7 @@ mod tests {
             usage: super::UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::default(),
+            probe_only: Vec::new(),
         };
         let meta = meta_no_src();
         // Should not panic; indices are (usize::MAX-1)%4 and (usize::MAX)%4

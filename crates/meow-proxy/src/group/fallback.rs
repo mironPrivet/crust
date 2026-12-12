@@ -27,6 +27,10 @@ pub struct FallbackGroup {
     usage: UsageTracker,
     dial_failures: DialFailureTracker,
     chain_health: Arc<ChainHealth>,
+    /// `proxies:` entries the group's `exclude-filter` / `exclude-type`
+    /// dropped: not members, but still probed by the group's health check
+    /// ([`ProxyAdapter::sweep_proxies`]).
+    probe_only: Vec<Arc<dyn Proxy>>,
 }
 
 impl FallbackGroup {
@@ -44,6 +48,7 @@ impl FallbackGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
+            probe_only: Vec::new(),
         }
     }
 
@@ -65,6 +70,7 @@ impl FallbackGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
+            probe_only: Vec::new(),
         }
     }
 
@@ -83,6 +89,14 @@ impl FallbackGroup {
         self.test_url = test_url;
         self.expected_status = expected_status;
         self.store = store;
+        self
+    }
+
+    /// Attach the `proxies:` entries the group's `exclude-filter` /
+    /// `exclude-type` dropped, which its health check still probes.
+    #[must_use]
+    pub fn with_probe_only(mut self, dropped: Vec<Arc<dyn Proxy>>) -> Self {
+        self.probe_only = dropped;
         self
     }
 
@@ -357,6 +371,12 @@ impl Proxy for FallbackGroup {
 
     fn members(&self) -> Option<Vec<String>> {
         Some(self.member_names())
+    }
+
+    fn sweep_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
+        let mut out = Proxy::member_proxies(self).unwrap_or_default();
+        out.extend(self.probe_only.iter().cloned());
+        Some(out)
     }
 
     fn member_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {

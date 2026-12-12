@@ -254,6 +254,11 @@ impl GroupFilter {
             .any(|t| adapter_type_matches(t, proxy.adapter_type()))
     }
 
+    /// Whether `filter` lets a name through (no `filter` lets all through).
+    pub(crate) fn passes_filter(&self, name: &str) -> bool {
+        self.filter.is_empty() || self.filter.iter().any(|re| regex_matches(re, name))
+    }
+
     pub(crate) fn keep(&self, proxy: &dyn Proxy) -> bool {
         let name = proxy.name();
         if !self.filter.is_empty() && !self.filter.iter().any(|re| regex_matches(re, name)) {

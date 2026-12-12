@@ -121,7 +121,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
         // `include-all` provider members are not registry keys, so a
         // name lookup found zero of them and a `use:`-only group woke
         // every interval to probe nothing (issue #543 item 1).
-        let Some(member_proxies) = group.member_proxies() else {
+        let Some(member_proxies) = group.sweep_proxies() else {
             continue;
         };
 

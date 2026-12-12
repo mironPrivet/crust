@@ -417,6 +417,10 @@ impl Proxy for ChainedProxy {
         self.inner.member_proxies()
     }
 
+    fn sweep_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
+        self.inner.sweep_proxies()
+    }
+
     fn current(&self) -> Option<String> {
         self.inner.current()
     }
@@ -5471,6 +5475,11 @@ fn parse_proxy_group_inner(
     selector_store: Option<&meow_proxy::SelectorWriter>,
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
     let mut proxies: Vec<Arc<dyn Proxy>> = Vec::new();
+    // Entries the group's `exclude-filter` / `exclude-type` drop. mihomo
+    // builds the group's health check over its whole `proxies:` list and
+    // applies those two when the members are read, so the check still
+    // probes them (`filter` is applied before, at parse: not these).
+    let mut probe_only: Vec<Arc<dyn Proxy>> = Vec::new();
 
     // Group-level filter/exclude-filter/exclude-type (issue #358): applies to
     // provider-sourced members and to `include-all-proxies` members, as in
@@ -5482,8 +5491,10 @@ fn parse_proxy_group_inner(
     // or proxy groups that happen to have entered the registry already.
     if config.include_all.unwrap_or(false) || config.include_all_proxies.unwrap_or(false) {
         for p in include_all_proxies {
-            if group_filter.as_ref().is_none_or(|f| f.keep(p.as_ref())) {
-                proxies.push(Arc::clone(p));
+            match group_filter.as_ref() {
+                Some(f) if !f.passes_filter(p.name()) => {}
+                Some(f) if !f.keep_static(p.as_ref()) => probe_only.push(Arc::clone(p)),
+                _ => proxies.push(Arc::clone(p)),
             }
         }
     }
@@ -5497,6 +5508,8 @@ fn parse_proxy_group_inner(
                     .is_none_or(|f| f.keep_static(proxy.as_ref()))
                 {
                     proxies.push(Arc::clone(proxy));
+                } else {
+                    probe_only.push(Arc::clone(proxy));
                 }
             }
             None if strict => {
@@ -5622,6 +5635,7 @@ fn parse_proxy_group_inner(
             // mihomo's `URLTestOption.Tolerance` is a `uint16` with no default: 0.
             let tolerance = config.tolerance.unwrap_or(0);
             let group = UrlTestGroup::new_with_providers(&config.name, proxies, tolerance, slots)
+                .with_probe_only(probe_only)
                 // upstream `fastSingle`: the pick is ranked at most every 10 s.
                 .with_pick_ttl(meow_proxy::MIHOMO_PICK_TTL)
                 .with_runtime_options(
@@ -5637,6 +5651,7 @@ fn parse_proxy_group_inner(
         }
         "fallback" => {
             let group = FallbackGroup::new_with_providers(&config.name, proxies, slots)
+                .with_probe_only(probe_only)
                 .with_runtime_options(
                     config
                         .url
@@ -5652,6 +5667,7 @@ fn parse_proxy_group_inner(
             let strategy = parse_lb_strategy(config.strategy.as_deref())?;
             Ok(Arc::new(
                 LoadBalanceGroup::new_with_providers(&config.name, proxies, strategy, slots)
+                    .with_probe_only(probe_only)
                     .with_test_url(
                         config
                             .url
@@ -8143,6 +8159,38 @@ tls: true
 
     // mihomo's url-test `tolerance` has no default (uint16 zero): a member
     // that is merely 10 ms faster takes over.
+    /// mihomo builds a group's health check over its whole `proxies:` list
+    /// and applies `exclude-filter` when the members are read, so the
+    /// sweep still probes the excluded entry although it is no member.
+    #[test]
+    fn exclude_filter_drops_members_but_the_sweep_still_probes_them() {
+        let socks = |name: &str, port: u16| -> Arc<dyn Proxy> {
+            let cfg: HashMap<String, serde_json::Value> =
+                serde_json::from_value(serde_json::json!({
+                    "name": name, "type": "socks5", "server": "127.0.0.1", "port": port,
+                }))
+                .unwrap();
+            parse_proxy(&cfg).unwrap()
+        };
+        let mut existing = HashMap::new();
+        for (name, port) in [("p0", 1081), ("p1", 1082), ("p2", 1083)] {
+            existing.insert(SmolStr::new(name), socks(name, port));
+        }
+        let config = crate::raw::RawProxyGroup {
+            name: "G".to_string(),
+            group_type: "url-test".to_string(),
+            proxies: Some(vec!["p0".into(), "p1".into(), "p2".into()]),
+            exclude_filter: Some("p2".to_string()),
+            ..Default::default()
+        };
+        let group = parse_proxy_group(&config, &existing, &[], &Default::default()).unwrap();
+        let names = |v: Option<Vec<Arc<dyn Proxy>>>| -> Vec<String> {
+            v.unwrap().iter().map(|p| p.name().to_string()).collect()
+        };
+        assert_eq!(names(group.member_proxies()), ["p0", "p1"]);
+        assert_eq!(names(group.sweep_proxies()), ["p0", "p1", "p2"]);
+    }
+
     #[test]
     fn url_test_tolerance_defaults_to_zero() {
         let socks = |name: &str, port: u16| -> Arc<dyn Proxy> {
