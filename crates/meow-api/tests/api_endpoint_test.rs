@@ -355,7 +355,8 @@ async fn cors_configured_head_actual_gets_no_acao() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    // chi registers no HEAD for a `Get` route: the 405 `/` answers.
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert!(!resp
         .headers()
         .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));

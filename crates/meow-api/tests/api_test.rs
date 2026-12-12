@@ -7924,8 +7924,11 @@ async fn get_connection_by_id_returns_notes_live_and_after_close() {
 
     let resp = get(format!("/connections/{}", uuid::Uuid::new_v4())).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // An id that cannot be a detail record answers as mihomo's
+    // `DELETE`-only `/connections/{id}` does.
     let resp = get("/connections/not-a-uuid".into()).await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(resp.headers()["allow"], "DELETE");
 }
 
 #[tokio::test]
@@ -8596,8 +8599,10 @@ async fn rule_provider_format_uses_mihomo_names() {
             list["providers"][*name]["format"], *expected,
             "list: {name}"
         );
-        let one = body_json(get(format!("/providers/rules/{name}")).await.unwrap()).await;
-        assert_eq!(one["format"], *expected, "one: {name}");
+        // mihomo has no `GET /providers/rules/{name}`: 405, `Allow: PUT`.
+        let one = get(format!("/providers/rules/{name}")).await.unwrap();
+        assert_eq!(one.status(), StatusCode::METHOD_NOT_ALLOWED, "one: {name}");
+        assert_eq!(one.headers()["allow"], "PUT");
     }
     // Inline providers echo their payload (mihomo `providerForApi.Payload`);
     // the others carry no such key.
@@ -12945,7 +12950,8 @@ async fn rule_provider_refresh_failure_is_readable_and_preserves_last_good() {
         true,
     )
     .unwrap();
-    let before = body_json(api_call(&state, "GET", "/providers/rules/fixture").await).await;
+    let one = |body: serde_json::Value| body["providers"]["fixture"].clone();
+    let before = one(body_json(api_call(&state, "GET", "/providers/rules").await).await);
     for malformed in [false, true] {
         if malformed {
             std::fs::write(&path, "payload: [private-payload-secret").unwrap();
@@ -12960,7 +12966,7 @@ async fn rule_provider_refresh_failure_is_readable_and_preserves_last_good() {
             "Rule provider refresh failed; the last valid rules are unchanged"
         );
         assert!(!message.to_string().contains("private-"));
-        let after = body_json(api_call(&state, "GET", "/providers/rules/fixture").await).await;
+        let after = one(body_json(api_call(&state, "GET", "/providers/rules").await).await);
         assert_eq!(
             before, after,
             "failed refresh must retain last-good metadata"
@@ -14725,4 +14731,72 @@ async fn websocket_handshake_errors_match_go() {
     // streaming 200, never a 400/426.
     let resp = send("WebSocket", with("sec-websocket-version", "12")).await;
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// chi's route table: a wrong method on a registered path is a 405 with
+/// one `Allow` line per registered method, an unknown path under a mounted
+/// prefix is a 404 only after auth, `/rules/{n}` has no GET, HEAD and
+/// OPTIONS are never served, and a malformed `%` escape is a bare 400.
+#[tokio::test]
+async fn go_route_table_405_404_and_auth_order() {
+    let state = test_state_with_secret("s3cret");
+    let call = |method: &'static str, uri: &'static str, auth: bool| {
+        let app = create_router(Arc::clone(&state));
+        async move {
+            let mut req = Request::builder().method(method).uri(uri);
+            if auth {
+                req = req.header("authorization", "Bearer s3cret");
+            }
+            let resp = app
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let allow: Vec<String> = resp
+                .headers()
+                .get_all("allow")
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect();
+            (resp.status(), allow)
+        }
+    };
+    // Directly registered routes answer 405 before auth.
+    assert_eq!(
+        call("HEAD", "/", false).await,
+        (StatusCode::METHOD_NOT_ALLOWED, vec!["GET".to_string()])
+    );
+    assert_eq!(
+        call("OPTIONS", "/version", false).await,
+        (StatusCode::METHOD_NOT_ALLOWED, vec!["GET".to_string()])
+    );
+    // Mounted sub-routers authenticate first.
+    assert_eq!(
+        call("POST", "/proxies/x", false).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call("POST", "/proxies/x", true).await,
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            vec!["GET".to_string(), "PUT".to_string(), "DELETE".to_string()]
+        )
+    );
+    assert_eq!(
+        call("GET", "/restart", true).await,
+        (StatusCode::METHOD_NOT_ALLOWED, vec!["POST".to_string()])
+    );
+    // `/rules/{n}` is not a mihomo route at all: a plain 404 for GET.
+    assert_eq!(
+        call("GET", "/rules/0", true).await,
+        (StatusCode::NOT_FOUND, vec![])
+    );
+    assert_eq!(
+        call("GET", "/providers/rules/x", true).await,
+        (StatusCode::METHOD_NOT_ALLOWED, vec!["PUT".to_string()])
+    );
+    assert_eq!(call("GET", "/nope", false).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        call("GET", "/proxies/%ZZ", true).await.0,
+        StatusCode::BAD_REQUEST
+    );
 }

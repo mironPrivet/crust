@@ -380,8 +380,24 @@ async fn require_auth_ws(
     req: Request,
     next: Next,
 ) -> Response {
+    if request_authorized(&state, &query, &req) {
+        next.run(req).await
+    } else {
+        unauthorized()
+    }
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({"message": "Unauthorized"})),
+    )
+        .into_response()
+}
+
+fn request_authorized(state: &AppState, query: &HashMap<String, String>, req: &Request) -> bool {
     if req.extensions().get::<LocalTransport>().is_some() {
-        return next.run(req).await;
+        return true;
     }
     let expected = state.secret.as_deref().unwrap_or("");
 
@@ -404,24 +420,211 @@ async fn require_auth_ws(
     } else {
         None
     };
-    let provided = bearer.or(token_param);
-
-    let ok = match provided {
+    match bearer.or(token_param) {
         Some(t) if t.len() == expected.len() => {
             use subtle::ConstantTimeEq;
             t.as_bytes().ct_eq(expected.as_bytes()).into()
         }
         _ => false,
-    };
-    if ok {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"message": "Unauthorized"})),
-        )
-            .into_response()
     }
+}
+
+// ── mihomo's route table ─────────────────────────────────────────────
+//
+// chi answers a request in three steps this router has to mirror: a path
+// no route matches is a 404, a path whose routes lack the method is a 405
+// with one `Allow` line per registered method (never `HEAD`/`OPTIONS`),
+// and bearer auth wraps only the `Mount`ed sub-routers — a wrong method on
+// `/`, `/version`, `/logs`, `/traffic` or `/memory` is a 405 before auth,
+// while `/proxies/x` with any method and no token is a 401 first.
+// crust's own endpoints (`/statistics`, `/api/*`, …) sit outside the table.
+
+/// Go's methods for `segs`, `None` when mihomo has no such path.
+fn go_methods(segs: &[&str]) -> Option<&'static [&'static str]> {
+    const GET: &[&str] = &["GET"];
+    const POST: &[&str] = &["POST"];
+    const PUT: &[&str] = &["PUT"];
+    const PATCH: &[&str] = &["PATCH"];
+    const DEL: &[&str] = &["DELETE"];
+    // Registration order, which is the order of chi's `Allow` lines.
+    const GET_PUT: &[&str] = &["GET", "PUT"];
+    const GET_PUT_PATCH: &[&str] = &["GET", "PUT", "PATCH"];
+    const GET_DEL: &[&str] = &["GET", "DELETE"];
+    const GET_PUT_DEL: &[&str] = &["GET", "PUT", "DELETE"];
+    if segs.iter().skip(1).any(|s| s.is_empty()) {
+        return None;
+    }
+    Some(match segs {
+        [""] | ["logs" | "traffic" | "memory" | "version"] => GET,
+        ["configs"] => GET_PUT_PATCH,
+        ["configs", "geo"] => POST,
+        ["proxies"]
+        | ["group"]
+        | ["rules"]
+        | ["providers", "proxies"]
+        | ["providers", "rules"]
+        | ["dns", "query"] => GET,
+        ["proxies", _] => GET_PUT_DEL,
+        ["proxies", _, "delay"] | ["group", _] | ["group", _, "delay"] => GET,
+        ["rules", "disable"] => PATCH,
+        ["connections"] => GET_DEL,
+        ["connections", _] => DEL,
+        ["providers", "proxies", _] => GET_PUT,
+        ["providers", "proxies", _, _] => GET,
+        ["providers", "rules", _] => PUT,
+        ["cache", "fakeip" | "dns", "flush"]
+        | ["restart"]
+        | ["upgrade"]
+        | ["upgrade", "ui" | "geo"] => POST,
+        ["storage", _] => GET_PUT_DEL,
+        _ => return None,
+    })
+}
+
+/// Whether bearer auth guards `segs` in mihomo (a `Mount`ed sub-router).
+fn go_mounted(segs: &[&str]) -> bool {
+    matches!(
+        segs.first().copied(),
+        Some(
+            "configs"
+                | "proxies"
+                | "group"
+                | "rules"
+                | "connections"
+                | "providers"
+                | "cache"
+                | "dns"
+                | "storage"
+                | "restart"
+                | "upgrade"
+        )
+    )
+}
+
+/// crust endpoints that extend a mihomo path with a method (or a path
+/// under a mihomo mount) mihomo lacks. They keep working; everything else
+/// under a mihomo path follows mihomo's table.
+fn crust_extension(method: &Method, segs: &[&str]) -> bool {
+    match (method.as_str(), segs) {
+        ("POST" | "PUT", ["rules"])
+        | ("DELETE", ["rules", _])
+        | ("POST", ["rules", "append" | "reorder"]) => true,
+        ("GET", ["connections", _] | ["dns", "results"]) => true,
+        ("GET", ["proxies", _, "chain-health"]) => true,
+        ("GET", ["providers", "proxies", _, _, "healthcheck"]) => true,
+        _ => false,
+    }
+}
+
+enum GoVerdict {
+    Pass,
+    NotFound,
+    MethodNotAllowed(&'static [&'static str]),
+}
+
+fn go_verdict(method: &Method, version: Version, path: &str) -> GoVerdict {
+    let segs: Vec<&str> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
+    let known = go_methods(&segs);
+    let mounted = go_mounted(&segs);
+    if known.is_none() && !mounted {
+        return GoVerdict::Pass; // crust's own namespace
+    }
+    // An RFC 8441 extended CONNECT is the h2 spelling of a WebSocket
+    // upgrade; mihomo has no h2, so it is crust's to serve.
+    if *method == Method::CONNECT && version >= Version::HTTP_2 {
+        return GoVerdict::Pass;
+    }
+    if known.is_some_and(|m| m.contains(&method.as_str())) || crust_extension(method, &segs) {
+        return GoVerdict::Pass;
+    }
+    match known {
+        Some(m) => GoVerdict::MethodNotAllowed(m),
+        None => GoVerdict::NotFound,
+    }
+}
+
+fn go_verdict_response(verdict: GoVerdict) -> Option<Response> {
+    match verdict {
+        GoVerdict::Pass => None,
+        GoVerdict::NotFound => Some(go_not_found_response()),
+        GoVerdict::MethodNotAllowed(methods) => Some(
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, methods.join(", "))],
+            )
+                .into_response(),
+        ),
+    }
+}
+
+/// Before auth: the directly registered routes (`/`, `/version`, `/logs`,
+/// `/traffic`, `/memory`) answer a wrong method with a bare 405.
+async fn go_direct_gate(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let segs: Vec<&str> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
+    if !go_mounted(&segs) {
+        if let Some(resp) = go_verdict_response(go_verdict(req.method(), req.version(), path)) {
+            return resp;
+        }
+    }
+    next.run(req).await
+}
+
+/// After auth: the `Mount`ed sub-routers' 405 and 404.
+async fn go_mounted_gate(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let segs: Vec<&str> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
+    if go_mounted(&segs) {
+        if let Some(resp) = go_verdict_response(go_verdict(req.method(), req.version(), path)) {
+            return resp;
+        }
+    }
+    next.run(req).await
+}
+
+/// Paths no route serves: a mounted prefix answers 401 before 404/405,
+/// anything else is chi's plain 404.
+async fn go_fallback(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    let path = req.uri().path();
+    let segs: Vec<&str> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
+    if !go_mounted(&segs) {
+        return go_not_found_response();
+    }
+    if state.auth_required() && !request_authorized(&state, &query, &req) {
+        return unauthorized();
+    }
+    match go_verdict_response(go_verdict(req.method(), req.version(), path)) {
+        Some(resp) => resp,
+        None => go_not_found_response(),
+    }
+}
+
+/// Go's `http.Server` answers a request line it cannot parse — here a
+/// malformed percent escape in the path — with a bare 400 before any
+/// router middleware runs.
+async fn go_bad_escape(req: Request, next: Next) -> Response {
+    let bytes = req.uri().path().as_bytes();
+    let bad = bytes.iter().enumerate().any(|(i, b)| {
+        *b == b'%'
+            && !(bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
+    });
+    if bad {
+        return (
+            StatusCode::BAD_REQUEST,
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::CONNECTION, "close"),
+            ],
+            "400 Bad Request",
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// Marker extension the `external-controller-tls` router clone inserts:
@@ -794,10 +997,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         // Rule providers
         .route("/providers/rules", get(get_rule_providers))
-        .route(
-            "/providers/rules/{name}",
-            get(get_rule_provider).put(refresh_rule_provider),
-        )
+        .route("/providers/rules/{name}", put(refresh_rule_provider))
         // Listeners (read-only list)
         .route("/listeners", get(get_listeners))
         // Self-diagnostics report (meow extension)
@@ -806,15 +1006,18 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     // Unknown paths answer inside the layer stack below, so they carry the
     // CORS `Vary` like every other response (chi's `NotFound` runs behind
     // the router-level CORS middleware too).
-    let api = api.fallback(go_not_found);
+    let api = api.fallback(go_fallback);
     let auth_required = state.auth_required();
+    let api = api.route_layer(middleware::from_fn(go_mounted_gate));
     let api = if auth_required {
         api.route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             require_auth_ws,
         ))
+        .layer(middleware::from_fn(go_direct_gate))
     } else {
-        api.layer(middleware::from_fn(require_controller_origin))
+        api.layer(middleware::from_fn(go_direct_gate))
+            .layer(middleware::from_fn(require_controller_origin))
     };
 
     // Web UI is intentionally unauthenticated so dashboards can load and then
@@ -856,12 +1059,15 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     let app = middleware::map_response::<_, ()>(allow_header_compat).layer(app);
     // chi mounts a sub-router on `prefix` and `prefix/`; the rewrite has to
     // run before routing, so it wraps the whole router.
-    Router::new().fallback_service(middleware::map_request(go_trailing_slash).layer(app))
+    let app = middleware::map_request(go_trailing_slash).layer(app);
+    Router::new()
+        .fallback_service(app)
+        .layer(middleware::from_fn(go_bad_escape))
 }
 
 /// mihomo's (chi's) answer to a path no route matches: Go's
 /// `http.NotFound`.
-async fn go_not_found() -> Response {
+fn go_not_found_response() -> Response {
     (
         StatusCode::NOT_FOUND,
         [
@@ -1571,8 +1777,10 @@ async fn get_connections(
 /// extension; mihomo only has `DELETE` here). Closed connections stay
 /// readable only when they recorded notes, until the ring ages them out.
 async fn get_connection(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    // mihomo has only `DELETE /connections/{id}`: an id that cannot name
+    // one of crust's detail records answers as that route does.
     let Ok(uuid) = uuid::Uuid::parse_str(&id) else {
-        return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "DELETE")]).into_response();
     };
     match state.tunnel.statistics().connection_detail(uuid) {
         Some(detail) => Json(detail).into_response(),
@@ -7795,18 +8003,6 @@ async fn get_rule_providers(State(state): State<Arc<AppState>>) -> Json<RuleProv
         })
         .collect();
     Json(RuleProvidersResponse { providers: map })
-}
-
-async fn get_rule_provider(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-) -> Result<Json<RuleProviderInfo>, StatusCode> {
-    let providers = state.rule_providers.read();
-    let p = providers.get(&name).ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(RuleProviderInfo::from_provider(
-        p,
-        &state.raw_config.read(),
-    )))
 }
 
 async fn refresh_rule_provider(
