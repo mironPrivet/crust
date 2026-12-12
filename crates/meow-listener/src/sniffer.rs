@@ -233,8 +233,12 @@ impl SnifferRuntime {
         debug!("sniffer: {} → {}", metadata, host);
         metadata.sniff_host = host.into();
         if self.cfg.override_destination {
+            // Upstream `replaceDomain`: the name replaces the address.
             metadata.host = host.into();
+            metadata.dst_ip = None;
         }
+        // ... and a sniffed flow is no snooped/hosts-mapped one anymore.
+        metadata.dns_mode = meow_common::DnsMode::Normal;
     }
 }
 
@@ -503,6 +507,31 @@ mod tests {
         rt.sniff(&server, &mut meta).await;
         assert_eq!(meta.sniff_host, "example.com");
         assert_eq!(meta.host, "example.com");
+    }
+
+    /// Upstream `replaceDomain`: the sniffed name replaces the address —
+    /// `DstIP` is cleared and the flow is `normal` again.
+    #[tokio::test]
+    async fn sniffer_override_destination_clears_the_address() {
+        let rt = make_runtime(SnifferConfig {
+            enable: true,
+            parse_pure_ip: true,
+            override_destination: true,
+            tls_ports: vec![443],
+            ..Default::default()
+        });
+        let (mut client, server) = make_stream_pair().await;
+        client
+            .write_all(&build_client_hello("example.com"))
+            .await
+            .unwrap();
+        let mut meta = make_metadata("93.184.216.34", 443);
+        meta.dst_ip = Some("93.184.216.34".parse().unwrap());
+        meta.dns_mode = meow_common::DnsMode::Mapping;
+        rt.sniff(&server, &mut meta).await;
+        assert_eq!(meta.host, "example.com");
+        assert_eq!(meta.dst_ip, None);
+        assert_eq!(meta.dns_mode, meow_common::DnsMode::Normal);
     }
 
     #[tokio::test]

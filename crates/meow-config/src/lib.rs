@@ -5290,7 +5290,8 @@ fn parse_sniffer_config(
                 enable,
                 timeout: std::time::Duration::from_millis(timeout_ms),
                 parse_pure_ip: rs.parse_pure_ip.unwrap_or(true),
-                override_destination: rs.override_destination.unwrap_or(false),
+                // Upstream's `DefaultRawConfig` sets `override-destination: true`.
+                override_destination: rs.override_destination.unwrap_or(true),
                 tls_ports,
                 http_ports,
                 quic_ports,
