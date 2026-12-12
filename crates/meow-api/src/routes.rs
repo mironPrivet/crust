@@ -40,19 +40,6 @@ use crate::{
 
 struct MaybeWebSocket(Option<WebSocketUpgrade>);
 
-/// Whether the request is a WebSocket upgrade attempt on either HTTP
-/// version axum serves: `Upgrade: websocket` on HTTP/1.1, or an RFC 8441
-/// extended CONNECT on h2 — `axum::serve` advertises
-/// `SETTINGS_ENABLE_CONNECT_PROTOCOL` (no opt-out), so h2 clients may
-/// legitimately arrive this way (issue #974).
-fn is_websocket_attempt(method: &Method, version: Version, headers: &header::HeaderMap) -> bool {
-    headers
-        .get(header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-        || (*method == Method::CONNECT && version >= Version::HTTP_2)
-}
-
 impl<S> FromRequestParts<S> for MaybeWebSocket
 where
     S: Send + Sync,
@@ -73,16 +60,107 @@ where
                     (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]).into_response()
                 });
         }
-        if !is_websocket_attempt(&parts.method, parts.version, &parts.headers) {
+        // Go's handlers upgrade only on `Upgrade == "websocket"` exactly
+        // (any other spelling is a plain GET), then `wsUpgrade` vets the
+        // handshake itself and answers a failure with a text/plain body.
+        let upgrade_header = parts
+            .headers
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok());
+        if upgrade_header != Some("websocket") {
             return Ok(Self(None));
         }
-        Ok(Self(
-            WebSocketUpgrade::from_request_parts(parts, state)
-                .await
-                .ok(),
-        ))
+        if let Some(reject) = go_ws_handshake_error(parts) {
+            return Err(reject);
+        }
+        WebSocketUpgrade::from_request_parts(parts, state)
+            .await
+            .map(|upgrade| Self(Some(upgrade)))
+            .map_err(IntoResponse::into_response)
     }
 }
+
+/// mihomo's `wsUpgrade` request checks, in its order. `None` when the
+/// handshake is acceptable.
+fn go_ws_handshake_error(parts: &Parts) -> Option<Response> {
+    let reject = |status: StatusCode, body: &'static str, version_hdr: bool| {
+        let mut resp = (
+            status,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            body,
+        )
+            .into_response();
+        if version_hdr {
+            resp.headers_mut().insert(
+                "sec-websocket-version",
+                header::HeaderValue::from_static("13"),
+            );
+        }
+        Some(resp)
+    };
+    let headers = &parts.headers;
+    if parts.method != Method::GET {
+        return reject(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "handshake error: bad HTTP request method",
+            false,
+        );
+    }
+    if parts.version < Version::HTTP_11 {
+        return reject(
+            StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+            "handshake error: bad HTTP protocol version",
+            false,
+        );
+    }
+    let has_host =
+        headers.get(header::HOST).is_some_and(|h| !h.is_empty()) || parts.uri.authority().is_some();
+    if !has_host {
+        return reject(
+            StatusCode::BAD_REQUEST,
+            "handshake error: bad Host header",
+            false,
+        );
+    }
+    let connection_ok = headers
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("upgrade"));
+    if !connection_ok {
+        return reject(
+            StatusCode::BAD_REQUEST,
+            "handshake error: bad Connection header",
+            false,
+        );
+    }
+    if headers
+        .get("sec-websocket-key")
+        .is_none_or(|k| k.len() != 24)
+    {
+        return reject(
+            StatusCode::BAD_REQUEST,
+            "handshake error: bad Sec-WebSocket-Key header",
+            false,
+        );
+    }
+    match headers
+        .get("sec-websocket-version")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some("13") => None,
+        Some(_) => reject(
+            StatusCode::UPGRADE_REQUIRED,
+            "handshake error: bad Sec-WebSocket-Version header",
+            true,
+        ),
+        None => reject(
+            StatusCode::BAD_REQUEST,
+            "handshake error: bad Sec-WebSocket-Version header",
+            false,
+        ),
+    }
+}
+
 #[derive(Default)]
 pub struct TrafficFeed {
     sender: std::sync::Mutex<Option<broadcast::Sender<Arc<str>>>>,
@@ -313,7 +391,15 @@ async fn require_auth_ws(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
 
-    let token_param = if is_websocket_attempt(req.method(), req.version(), req.headers()) {
+    // Go honours `?token=` only when `Upgrade` is exactly `websocket`.
+    // (An h2 extended CONNECT — RFC 8441, which Go does not serve — takes
+    // the token too.)
+    let token_param = if req
+        .headers()
+        .get(header::UPGRADE)
+        .is_some_and(|v| v.as_bytes() == b"websocket")
+        || (req.method() == Method::CONNECT && req.version() >= Version::HTTP_2)
+    {
         query.get("token").map(std::string::String::as_str)
     } else {
         None
@@ -379,6 +465,17 @@ pub async fn mark_tls_transport(mut req: Request, next: Next) -> Response {
 /// `CONNECT` the WS routes take for h2 extended-CONNECT upgrades, which
 /// upstream never advertises (issue #974).
 async fn allow_header_compat(mut resp: Response) -> Response {
+    // mihomo writes the 101 itself after hijacking the connection: exactly
+    // `Upgrade`, `Connection: Upgrade` (capitalised) and the accept key —
+    // none of the middleware headers (`Vary`) ride it.
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        resp.headers_mut().remove(header::VARY);
+        resp.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("Upgrade"),
+        );
+        return resp;
+    }
     let Some(allow) = resp.headers_mut().remove(header::ALLOW) else {
         return resp;
     };
@@ -1437,8 +1534,11 @@ async fn get_connections(
     let interval = parse_connections_interval(params.interval.as_deref());
 
     if let Some(ws) = ws {
+        // Go parses `interval` after the 101 went out: the JSON error it
+        // then tries to write hits a hijacked connection, so the client
+        // sees a completed upgrade and a closed socket.
         let Some(interval_ms) = interval else {
-            return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
+            return ws.on_upgrade(|socket| async move { drop(socket) });
         };
         return ws.on_upgrade(move |mut socket| async move {
             if socket

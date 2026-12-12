@@ -14665,3 +14665,64 @@ async fn get_dns_query_a_nxdomain_and_errors_match_go() {
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(resp.headers()["allow"], "GET");
 }
+
+/// mihomo's `wsUpgrade` vets the handshake itself: a bad key, version or
+/// `Connection` header is a text/plain 400 (426 plus
+/// `Sec-WebSocket-Version: 13` for a wrong version), and only an `Upgrade`
+/// header of exactly `websocket` counts as an attempt at all — any other
+/// spelling is a plain GET answered with the streaming body.
+#[tokio::test]
+async fn websocket_handshake_errors_match_go() {
+    let state = test_state_default();
+    let send = |upgrade: &'static str, extra: Vec<(&'static str, &'static str)>| {
+        let app = create_router(Arc::clone(&state));
+        async move {
+            let mut req = Request::get("/traffic")
+                .header("host", "localhost")
+                .header("upgrade", upgrade);
+            for (k, v) in extra {
+                req = req.header(k, v);
+            }
+            app.oneshot(req.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    let good: Vec<(&str, &str)> = vec![
+        ("connection", "Upgrade"),
+        ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("sec-websocket-version", "13"),
+    ];
+    let without = |name: &str| -> Vec<(&'static str, &'static str)> {
+        good.iter().copied().filter(|(k, _)| *k != name).collect()
+    };
+    let with = |name: &str, value: &'static str| -> Vec<(&'static str, &'static str)> {
+        let mut v = without(name);
+        v.push((Box::leak(name.to_string().into_boxed_str()), value));
+        v
+    };
+
+    let resp = send("websocket", with("sec-websocket-version", "12")).await;
+    assert_eq!(resp.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(resp.headers()["sec-websocket-version"], "13");
+    assert_eq!(resp.headers()["content-type"], "text/plain; charset=utf-8");
+
+    let resp = send("websocket", without("sec-websocket-version")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let resp = send("websocket", with("sec-websocket-key", "short")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.headers()["content-type"], "text/plain; charset=utf-8");
+
+    let resp = send("websocket", with("connection", "keep-alive")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // `Connection: keep-alive, Upgrade` passes the Connection check.
+    let resp = send("websocket", with("connection", "keep-alive, Upgrade")).await;
+    assert_ne!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // `Upgrade: WebSocket` is not an attempt for Go's handler: a plain
+    // streaming 200, never a 400/426.
+    let resp = send("WebSocket", with("sec-websocket-version", "12")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
