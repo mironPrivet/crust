@@ -26,6 +26,7 @@ pub mod proxy_provider_refresh;
 pub mod raw;
 pub mod repair;
 pub mod rule_parser;
+mod rule_repair;
 pub mod rule_provider;
 pub mod rule_provider_refresh;
 mod safe_path;
@@ -4929,17 +4930,24 @@ fn rebuild_from_raw_impl(
     // `rules:` can resolve against already-built blocks.
     let sub_rules = match raw.sub_rules.as_ref() {
         Some(map) if !map.is_empty() => {
-            sub_rules_parser::parse_sub_rules(map, &ruleset_map, ctx, strict)?
+            sub_rules_parser::parse_sub_rules_with_targets(
+                map,
+                &ruleset_map,
+                ctx,
+                strict,
+                Some(&proxies),
+            )?
         }
         _ => HashMap::new(),
     };
 
-    let rules = rule_parser::parse_rules_full(
+    let rules = rule_parser::parse_rules_full_with_targets(
         raw.rules.as_deref().unwrap_or(&[]),
         &ruleset_map,
         ctx,
         &sub_rules,
         strict,
+        Some(&proxies),
     )?;
 
     // Validate: any `SUB-RULE` reference in top-level rules must point at a
@@ -4948,7 +4956,9 @@ fn rebuild_from_raw_impl(
     // undefined-block to a hard error here (Class A per ADR-0002). Only a
     // well-formed reference head counts: a malformed one fails at the
     // parse stage, so skipping it here leaves exactly one error channel.
-    if let Some(raw_rules) = raw.rules.as_deref() {
+    // Lenient mode repaired it above (CF-06): the reference became a
+    // never-matching placeholder with a `config repaired:` warning.
+    if let Some(raw_rules) = raw.rules.as_deref().filter(|_| strict) {
         for line in raw_rules {
             if let Ok(Some(reference)) = sub_rules_parser::parse_sub_rule_reference(line) {
                 if !sub_rules.contains_key(&reference.name) {
@@ -14305,8 +14315,10 @@ rules:
         )
         .expect("rebuild ok");
         *live.write() = result.rule_providers;
-        let raw_bad: raw::RawConfig =
-            serde_saphyr::from_str("rules:\n  - SUB-RULE,(MATCH,DIRECT),missing\n").unwrap();
+        let raw_bad: raw::RawConfig = serde_saphyr::from_str(
+            "strict: true\nrules:\n  - SUB-RULE,(MATCH,DIRECT),missing\n",
+        )
+        .unwrap();
         assert!(rebuild_from_raw_with_resolver(
             &raw_bad,
             None,
@@ -14866,7 +14878,10 @@ rules:
         assert_eq!(broken.adapter_type(), meow_common::AdapterType::Vless);
         assert!(proxies.contains_key("g-ok"));
         assert!(!proxies.contains_key("g-broken"));
-        assert_eq!(rules.len(), 1);
+        // CF-06: the bad rule keeps its slot as a never-matching
+        // placeholder instead of vanishing (MATCH is the 1st entry).
+        assert_eq!(rules.len(), 2);
+        assert!(rules[1].never_matches());
     }
 
     #[tokio::test]

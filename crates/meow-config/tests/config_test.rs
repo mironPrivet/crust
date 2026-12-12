@@ -1944,9 +1944,11 @@ rules:
   - MATCH,DIRECT
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    // Only the MATCH rule survives.
-    assert_eq!(config.rules.len(), 1);
-    assert_eq!(config.rules[0].rule_type().to_string(), "MATCH");
+    // CF-06: the bad rule keeps its slot as a never-matching placeholder
+    // (rule numbering and hit counts stay stable), then MATCH.
+    assert_eq!(config.rules.len(), 2);
+    assert!(config.rules[0].never_matches());
+    assert_eq!(config.rules[1].rule_type().to_string(), "MATCH");
 }
 
 // ─── SUB-RULE (M1.D-7) ─────────────────────────────────────────────
@@ -1961,7 +1963,10 @@ rules:
   - SUB-RULE,MISSING
   - MATCH,DIRECT
 "#;
-    let Err(err) = load_config_from_str(yaml).await else {
+    // Default mode repairs it (never-matching placeholder + warning);
+    // `strict: true` keeps the hard error.
+    assert!(load_config_from_str(yaml).await.is_ok());
+    let Err(err) = load_config_from_str(&format!("strict: true\n{yaml}")).await else {
         panic!("expected error");
     };
     let msg = format!("{err:#}");
@@ -2039,6 +2044,8 @@ async fn sub_rule_block_match_returns_inner_target() {
     use meow_common::{Metadata, RuleMatchHelper};
     let yaml = r#"
 mixed-port: 7890
+proxies:
+  - {name: Stream, type: direct}
 sub-rules:
   STREAMING:
     - DOMAIN-SUFFIX,netflix.com,Stream

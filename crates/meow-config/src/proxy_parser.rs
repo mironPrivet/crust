@@ -710,7 +710,7 @@ pub(crate) fn note_dropped_unsupported(name: &str) {
     }
 }
 
-fn is_dropped_unsupported(name: &str) -> bool {
+pub(crate) fn is_dropped_unsupported(name: &str) -> bool {
     DROPPED_UNSUPPORTED
         .lock()
         .is_ok_and(|set| set.contains(name))
