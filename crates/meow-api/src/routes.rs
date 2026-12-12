@@ -1486,7 +1486,7 @@ struct RuleInfo<'a> {
     payload: &'a str,
     proxy: &'a str,
     size: i64,
-    extra: RuleExtra,
+    extra: RuleExtra<'a>,
 }
 
 /// mihomo's `RuleExtra` (`hub/route/rules.go`): dashboards draw the
@@ -1494,14 +1494,14 @@ struct RuleInfo<'a> {
 /// (see `meow_tunnel::rule_stats`), so they stay zero / the epoch.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct RuleExtra {
+struct RuleExtra<'a> {
     disabled: bool,
     hit_count: u64,
-    /// `Cow` so the never-hit epoch answer stays one shared constant
-    /// instead of an allocation per rule.
-    hit_at: std::borrow::Cow<'static, str>,
+    /// `Cow` so the never-hit epoch answer borrows one string per call
+    /// instead of allocating per rule.
+    hit_at: std::borrow::Cow<'a, str>,
     miss_count: u64,
-    miss_at: &'static str,
+    miss_at: &'a str,
 }
 
 #[derive(Serialize)]
@@ -1513,6 +1513,8 @@ async fn get_rules(State(state): State<Arc<AppState>>) -> Response {
     // Serialise straight off the route snapshot — the old rules_info()
     // accessor built 3 Strings per rule per call (audit #182).
     let route = state.tunnel.route_snapshot();
+    // Go prints `time.Unix(0, 0)` in the local zone; one string per call.
+    let local_epoch = local_rfc3339(0).unwrap_or_else(|| EPOCH_RFC3339.to_string());
     let result: Vec<RuleInfo> = route
         .rules
         .iter()
@@ -1537,12 +1539,12 @@ async fn get_rules(State(state): State<Arc<AppState>>) -> Response {
                 extra: RuleExtra {
                     disabled: stat.disabled,
                     hit_count: stat.hits,
-                    hit_at: unix_rfc3339(u64::from(stat.hit_at))
-                        .map_or(std::borrow::Cow::Borrowed(EPOCH_RFC3339), |s| {
-                            std::borrow::Cow::Owned(s)
-                        }),
+                    hit_at: unix_rfc3339(u64::from(stat.hit_at)).map_or(
+                        std::borrow::Cow::Borrowed(local_epoch.as_str()),
+                        std::borrow::Cow::Owned,
+                    ),
                     miss_count: 0,
-                    miss_at: EPOCH_RFC3339,
+                    miss_at: &local_epoch,
                 },
             }
         })
@@ -7692,22 +7694,49 @@ impl From<meow_config::subscription_userinfo::SubscriptionUserinfo> for Provider
             download: usage.download,
             total: usage.total,
             expire: usage.expire,
-/// `(name, testUrl, members)` of a synthetic `Compatible` provider.
-type CompatibleProvider = (String, String, Vec<Arc<dyn meow_common::Proxy>>);
-
-/// mihomo's `C.DefaultTestURL`.
-const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
-
         }
     }
 }
 
-fn unix_rfc3339(seconds: u64) -> Option<String> {
+/// Seconds-since-epoch as RFC 3339 in the host's local zone — Go's
+/// `time.Time` marshals in `time.Local`, so `hitAt` / `updatedAt` read
+/// `...+05:00` there rather than `...Z`. The offset is the one in force at
+/// that instant (DST aware); zero seconds is the epoch, as Go's
+/// `time.Unix(0, 0)` prints it.
+fn local_rfc3339(seconds: u64) -> Option<String> {
     use time::format_description::well_known::Rfc3339;
-    (seconds > 0)
-        .then(|| time::OffsetDateTime::from_unix_timestamp(seconds as i64).ok())
-        .flatten()
-        .and_then(|time| time.format(&Rfc3339).ok())
+    let utc = time::OffsetDateTime::from_unix_timestamp(i64::try_from(seconds).ok()?).ok()?;
+    let local = utc.to_offset(local_utc_offset(seconds));
+    local.format(&Rfc3339).ok()
+}
+
+/// The host zone's UTC offset at `seconds`, UTC where it cannot be told.
+#[cfg(unix)]
+fn local_utc_offset(seconds: u64) -> time::UtcOffset {
+    let Ok(t) = libc::time_t::try_from(seconds) else {
+        return time::UtcOffset::UTC;
+    };
+    // SAFETY: `localtime_r` writes only into the zeroed `tm` we own.
+    let offset = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return time::UtcOffset::UTC;
+        }
+        tm.tm_gmtoff
+    };
+    i32::try_from(offset)
+        .ok()
+        .and_then(|o| time::UtcOffset::from_whole_seconds(o).ok())
+        .unwrap_or(time::UtcOffset::UTC)
+}
+
+#[cfg(not(unix))]
+fn local_utc_offset(_seconds: u64) -> time::UtcOffset {
+    time::UtcOffset::UTC
+}
+
+fn unix_rfc3339(seconds: u64) -> Option<String> {
+    (seconds > 0).then(|| local_rfc3339(seconds)).flatten()
 }
 
 fn provider_to_info(name: &str, provider: &ProxyProvider) -> ProviderInfo {
@@ -7738,6 +7767,12 @@ fn provider_to_info(name: &str, provider: &ProxyProvider) -> ProviderInfo {
         subscription_info: provider.subscription_userinfo().map(Into::into),
     }
 }
+
+/// `(name, testUrl, members)` of a synthetic `Compatible` provider.
+type CompatibleProvider = (String, String, Vec<Arc<dyn meow_common::Proxy>>);
+
+/// mihomo's `C.DefaultTestURL`.
+const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 
 /// mihomo's synthetic `Compatible` providers: `default` (every outbound and
 /// group, config order) plus one per group that lists `proxies:` itself.

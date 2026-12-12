@@ -4237,7 +4237,14 @@ async fn disable_rules_sets_extra_disabled() {
     assert_eq!(rules[0]["extra"]["disabled"], false);
     assert_eq!(rules[1]["extra"]["disabled"], true);
     assert_eq!(rules[1]["extra"]["hitCount"], 0);
-    assert_eq!(rules[1]["extra"]["hitAt"], "1970-01-01T00:00:00Z");
+    // Go prints the never-hit time in its local zone: the epoch, with the
+    // host's offset (`...+05:00`, or `Z` on a UTC host).
+    let hit_at = rules[1]["extra"]["hitAt"].as_str().unwrap();
+    let parsed =
+        time::OffsetDateTime::parse(hit_at, &time::format_description::well_known::Rfc3339)
+            .unwrap();
+    assert_eq!(parsed.unix_timestamp(), 0, "{hit_at}");
+    assert_eq!(rules[1]["extra"]["missAt"], hit_at);
 }
 
 /// The lines a client rebuilds from `GET /rules` (mihomo names:
