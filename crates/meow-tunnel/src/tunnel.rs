@@ -482,6 +482,13 @@ impl TunnelInner {
                 .and_then(|v| v.first().copied())
             {
                 metadata.dst_ip = Some(ip);
+                // Upstream tags the flow once the dial is built from the
+                // entry (`DNSHosts`): the address is dialed, the name stays
+                // a label (`dnsMode: hosts` on `/connections`). A fake IP
+                // from the table is no entry to dial.
+                if !self.resolver().in_fake_ip_range(ip) {
+                    metadata.dns_mode = meow_common::DnsMode::Hosts;
+                }
             }
         }
         // Unmap `::ffff:a.b.c.d` so a mapped literal still hits the
@@ -560,7 +567,11 @@ impl TunnelInner {
         // if metadata.host is currently empty. Preserves the upstream
         // `DNSMapping` mode contract used by the tproxy listener.
         let mut snooped = false;
-        if metadata.host.is_empty() {
+        // Only `redir-host` / `fake-ip` keep an IP→name mapping upstream
+        // (`MappingEnabled`): under `enhanced-mode: normal` a client that
+        // connects to a literal IP keeps it, rather than being re-dialed
+        // by whatever name once resolved to that address.
+        if metadata.host.is_empty() && resolver.mode().mapping_enabled() {
             if let Some(host) = resolver.reverse_lookup(ip).filter(|h| is_valid_host(h)) {
                 conn_note!(Dns, "{ip} was resolved earlier for {host}; using that name");
                 metadata.host = host;
@@ -4462,6 +4473,59 @@ mod tests {
     /// matching or a dial — whether the inbound put it in `host`, a fake IP
     /// maps back to it (DNS query names are raw label bytes), or a sniffer
     /// produced it.
+    /// `dnsMode`: a `hosts:`-mapped flow is tagged `hosts` (upstream
+    /// `DNSHosts`) and a literal IP is snooped back to a name only under
+    /// `redir-host`/`fake-ip` (`MappingEnabled`) — never in `normal` mode.
+    #[test]
+    fn hosts_tag_and_snoop_only_when_mapping_enabled() {
+        use meow_dns::HostEntry;
+        let mk = |mode: DnsMode| {
+            let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+            hosts.insert("hosts-a.test", vec!["10.20.30.40".parse().unwrap()].into());
+            let tunnel = Tunnel::new(Arc::new(Resolver::new(
+                vec![],
+                vec![],
+                mode,
+                hosts,
+                true,
+                true,
+            )));
+            tunnel.resolver().preload_cache(
+                "snoop.test",
+                &["192.0.2.9".parse().unwrap()],
+                std::time::Duration::from_secs(60),
+            );
+            tunnel
+        };
+        let flow = |host: &str, ip: Option<&str>| Metadata {
+            host: host.into(),
+            dst_ip: ip.map(|ip| ip.parse().unwrap()),
+            dst_port: 443,
+            ..Default::default()
+        };
+
+        let normal = mk(DnsMode::Normal);
+        let mut named = flow("hosts-a.test", None);
+        assert!(matches!(
+            normal.inner().pre_handle_metadata(&mut named),
+            PreHandleVerdict::Continue
+        ));
+        assert_eq!(named.dns_mode, DnsMode::Hosts);
+        assert_eq!(named.dst_ip, Some("10.20.30.40".parse().unwrap()));
+        assert_eq!(named.host, "hosts-a.test", "the name stays a label");
+
+        let mut literal = flow("", Some("192.0.2.9"));
+        let _ = normal.inner().pre_handle_metadata(&mut literal);
+        assert_eq!(literal.host, "", "normal mode keeps the literal's no-name");
+        assert_eq!(literal.dns_mode, DnsMode::Normal);
+
+        let redir = mk(DnsMode::Mapping);
+        let mut literal = flow("", Some("192.0.2.9"));
+        let _ = redir.inner().pre_handle_metadata(&mut literal);
+        assert_eq!(literal.host, "snoop.test");
+        assert_eq!(literal.dns_mode, DnsMode::Mapping);
+    }
+
     /// RT-03b: a trailing-dot name is routed and dialed without the dot, and
     /// the `hosts:` lookup finds it.
     #[test]

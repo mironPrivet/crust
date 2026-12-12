@@ -223,13 +223,12 @@ impl DirectAdapter {
     /// `true` when `metadata` names a host the `dns.direct-nameserver`
     /// resolver should answer for: a real name (not an IP literal), except
     /// a UDP flow whose name was only snooped back from the destination IP
-    /// (`DnsMode::Mapping`, redir-host). mihomo's UDP dial drops that host
+    /// (`DnsMode::Mapping`, redir-host) or a `hosts:` entry
+    /// (`DnsMode::Hosts`). mihomo's UDP dial drops that host
     /// (`Metadata.Pure()`) and sends to the address the client chose; TCP
     /// keeps the host and re-resolves it, so it stays covered here.
     fn is_named(metadata: &Metadata) -> bool {
-        let snooped_udp = metadata.network == meow_common::Network::Udp
-            && metadata.dns_mode == meow_common::DnsMode::Mapping
-            && metadata.dst_ip.is_some();
+        let snooped_udp = metadata.network == meow_common::Network::Udp && metadata.name_is_label();
         !snooped_udp
             && !metadata.host.is_empty()
             && meow_common::metadata_ip_literal(&metadata.host).is_none()

@@ -562,9 +562,26 @@ async fn route_inbound_tcp_scoped<C>(
                 proxy.adapter_type()
             );
             let started = std::time::Instant::now();
+            // Upstream `handleTCPConn`: a `hosts:` entry is dialed by its
+            // address — the name stays on the tracked flow as a label and
+            // the outbound is handed no host (`dialMetadata.Pure()`), so a
+            // proxy sees an IP target rather than resolving the name.
+            let by_address;
+            let dial_metadata = if metadata.dns_mode == meow_common::DnsMode::Hosts
+                && metadata.dst_ip.is_some()
+                && !metadata.host.is_empty()
+            {
+                by_address = Metadata {
+                    host: SmolStr::default(),
+                    ..metadata.clone()
+                };
+                &by_address
+            } else {
+                &metadata
+            };
             let (dial, pick) = meow_proxy::group::watch_dial_pick(with_dial_timeout(
                 proxy.name(),
-                dial_with_retry(proxy.as_ref(), &metadata),
+                dial_with_retry(proxy.as_ref(), dial_metadata),
             ))
             .await;
             // All chained front hops resolved during the dial — release the
@@ -573,6 +590,15 @@ async fn route_inbound_tcp_scoped<C>(
             match dial {
                 Ok(mut remote) => {
                     conn_note!(Dial, "Connected in {} ms", started.elapsed().as_millis());
+                    // `/connections` `remoteDestination`: where the dial
+                    // actually landed (`conn.RemoteDestination()` — the
+                    // peer's address), else the leaf adapter's own address
+                    // host when the transport has no socket to ask.
+                    guard.counters().set_remote_destination(&remote_destination(
+                        &*remote,
+                        proxy.as_ref(),
+                        &metadata,
+                    ));
                     let up = Arc::clone(guard.counters());
                     let dn = Arc::clone(guard.counters());
                     // Re-emit any bytes the listener already read past the handshake
@@ -590,15 +616,6 @@ async fn route_inbound_tcp_scoped<C>(
                                 metadata.remote_address(),
                                 e
                             );
-                    // `/connections` `remoteDestination`: where the dial
-                    // actually landed (`conn.RemoteDestination()` — the
-                    // peer's address), else the leaf adapter's own address
-                    // host when the transport has no socket to ask.
-                    guard.counters().set_remote_destination(&remote_destination(
-                        &*remote,
-                        proxy.as_ref(),
-                        &metadata,
-                    ));
                             conn_note!(Relay, "Writing the buffered request failed: {e}");
                             return;
                         }
@@ -680,23 +697,6 @@ async fn route_inbound_tcp_scoped<C>(
     }
 }
 
-/// mihomo `tunnel.retry`: up to 10 dial attempts, a `slowdown` back-off
-/// between them (10 ms doubling to 1 s, jittered), all inside the one
-/// `C.DefaultTCPTimeout` budget the caller's `with_dial_timeout` enforces
-/// (the deadline cuts a wait or an attempt short and the last error
-/// stands). Name-resolution failures and capability refusals stop at once
-/// (`shouldStopRetry`); everything else, including a rejected password,
-/// is retried against the same proxy.
-///
-/// Like `retry`, a failure of the last attempt still waits one more back-off
-/// before the error is returned (`s.Wait` runs after every failed attempt
-/// that is not a stop error), so a client sees the close ~0.9 s after the
-/// last dial, not at it.
-#[doc(hidden)]
-pub async fn dial_with_retry<P: ProxyAdapter + ?Sized>(
-    proxy: &P,
-    metadata: &Metadata,
-) -> meow_common::Result<Box<dyn ProxyConn>> {
 /// Upstream `conn.RemoteDestination()`: the peer address of the dialed
 /// socket, falling back to the host half of the adapter's own address.
 fn remote_destination(
@@ -720,6 +720,23 @@ fn remote_destination(
     host.trim_matches(|c| c == '[' || c == ']').to_owned()
 }
 
+/// mihomo `tunnel.retry`: up to 10 dial attempts, a `slowdown` back-off
+/// between them (10 ms doubling to 1 s, jittered), all inside the one
+/// `C.DefaultTCPTimeout` budget the caller's `with_dial_timeout` enforces
+/// (the deadline cuts a wait or an attempt short and the last error
+/// stands). Name-resolution failures and capability refusals stop at once
+/// (`shouldStopRetry`); everything else, including a rejected password,
+/// is retried against the same proxy.
+///
+/// Like `retry`, a failure of the last attempt still waits one more back-off
+/// before the error is returned (`s.Wait` runs after every failed attempt
+/// that is not a stop error), so a client sees the close ~0.9 s after the
+/// last dial, not at it.
+#[doc(hidden)]
+pub async fn dial_with_retry<P: ProxyAdapter + ?Sized>(
+    proxy: &P,
+    metadata: &Metadata,
+) -> meow_common::Result<Box<dyn ProxyConn>> {
     use meow_common::MeowError;
     const ATTEMPTS: u32 = 10;
     let mut attempt = 0u32;

@@ -454,6 +454,13 @@ impl Metadata {
         self.dst_ip.is_some()
     }
 
+    /// Whether the flow's name is only a label for the address it carries
+    /// — a `hosts:` entry or a redir-host snoop (upstream `Metadata.Pure`
+    /// condition): the dial uses `dst_ip` and drops `host`.
+    pub fn name_is_label(&self) -> bool {
+        matches!(self.dns_mode, DnsMode::Mapping | DnsMode::Hosts) && self.dst_ip.is_some()
+    }
+
     /// The copy the connection table keeps for `/connections`. Who opened
     /// the flow (`process` / `processPath` / `uid`), the DSCP its packets
     /// carried and the inbound that accepted it (`inboundName`,
