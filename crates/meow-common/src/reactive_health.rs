@@ -256,7 +256,12 @@ impl ReactiveHealth {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if delay_ms == 0 {
-            s.push_outcome(false, now);
+            // A failed probe is not a lost live connection: it already shows
+            // as a dead per-URL state (`alive_for_url`), which is what
+            // mihomo's groups act on. Counting it in the rolling loss
+            // window would keep a member that has since recovered
+            // "degraded" until five newer dials dilute it, so a fallback
+            // group would stay off its first member for them.
             s.consecutive_successes = 0;
             s.consecutive_failures = s.consecutive_failures.saturating_add(1);
             return;
@@ -561,6 +566,22 @@ mod tests {
         h.record_probe_delay_at(42, t_ok);
         assert!(!h.in_spike_at(t_ok));
         assert!(!h.is_degraded_at(t_ok));
+    }
+
+    #[test]
+    fn failed_probes_do_not_count_as_lost_connections() {
+        let h = ReactiveHealth::new();
+        let t0 = Instant::now();
+        h.record_probe_delay_at(20, t0);
+        h.record_probe_delay_at(0, t0 + Duration::from_millis(10));
+        h.record_probe_delay_at(0, t0 + Duration::from_millis(20));
+        // The node answers again; live dials succeed.
+        h.record_probe_delay_at(20, t0 + Duration::from_millis(30));
+        for i in 0..3u64 {
+            h.record_dial_success_at(Some(20), t0 + Duration::from_millis(40 + i));
+        }
+        assert_eq!(h.loss_rate_at(t0 + Duration::from_millis(100)), 0.0);
+        assert!(!h.is_degraded_at(t0 + Duration::from_millis(100)));
     }
 
     #[test]
