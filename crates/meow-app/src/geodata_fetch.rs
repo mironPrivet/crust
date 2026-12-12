@@ -513,6 +513,45 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    /// A loopback UDP DNS upstream answering every A query with `ip` at
+    /// TTL 60. `rcode://` upstreams cannot serve this purpose: their answers
+    /// carry no record, so mihomo's `putMsgToCache` (minimal TTL 0) — and
+    /// crust with it — stores nothing, leaving `dns_results` empty. A real
+    /// answer is cached with its upstream label as `source`, which makes the
+    /// tier that answered observable. Returns the bound address; the thread
+    /// exits when the process does.
+    fn spawn_dns_stub(ip: [u8; 4]) -> std::net::SocketAddr {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0_u8; 512];
+            while let Ok((n, peer)) = socket.recv_from(&mut buf) {
+                // Header (12) + one question: QNAME labels, QTYPE, QCLASS.
+                let mut end = 12;
+                while end < n && buf[end] != 0 {
+                    end += usize::from(buf[end]) + 1;
+                }
+                let question_end = end + 1 + 4;
+                if n < question_end {
+                    continue;
+                }
+                let mut resp = Vec::with_capacity(question_end + 16);
+                resp.extend_from_slice(&buf[..2]); // id
+                resp.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+                resp.extend_from_slice(&buf[12..question_end]);
+                resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                resp.extend_from_slice(&ip);
+                let _ = socket.send_to(&resp, peer);
+            }
+        });
+        addr
+    }
+
+    /// The `dns_results` source label crust gives a plain UDP upstream.
+    fn stub_label(addr: std::net::SocketAddr) -> String {
+        addr.to_string()
+    }
+
     /// Issue #543 — after the geo DB files change, the resolver must be
     /// republished even though the raw config is unchanged
     /// (`dns_inputs_equal` would call it a no-op). Observable as a new
@@ -747,9 +786,10 @@ rules:
     /// not merely be a fresh `Arc`. A `geosite:` nameserver-policy that
     /// missed under the old DB generation must start routing to its
     /// policy upstream once the DB containing the domain is in place.
-    /// `rcode://` upstreams answer a fixed rcode with no I/O and record
-    /// their label as the cache entry's `source`, which makes the tier
-    /// that answered observable through `dns_results`.
+    /// Loopback UDP stubs answer with a real A record and the cache entry
+    /// records the upstream label as its `source`, which makes the tier
+    /// that answered observable through `dns_results` (an `rcode://`
+    /// upstream carries no record, so it is never cached — mihomo parity).
     #[tokio::test]
     async fn republish_dns_for_geo_dbs_binds_new_geosite_generation() {
         let dir = tempfile::tempdir().unwrap();
@@ -766,10 +806,14 @@ rules:
         )
         .unwrap();
 
+        let main = spawn_dns_stub([192, 0, 2, 1]);
+        let policy = spawn_dns_stub([192, 0, 2, 2]);
+        let (main_label, policy_label) = (stub_label(main), stub_label(policy));
+        let (main, policy) = (format!("udp://{main}"), format!("udp://{policy}"));
         let raw: RawConfig = serde_saphyr::from_str(&format!(
             "geodata:\n  geosite-path: '{}'\n\
-             dns:\n  enable: true\n  nameserver:\n    - rcode://success\n  \
-             nameserver-policy:\n    \"geosite:testcat\": rcode://name_error\n\
+             dns:\n  enable: true\n  nameserver:\n    - {main}\n  \
+             nameserver-policy:\n    \"geosite:testcat\": {policy}\n\
              rules:\n  - MATCH,DIRECT\n",
             geosite_path.display()
         ))
@@ -795,7 +839,7 @@ rules:
         let source = results.first().and_then(|e| e.source.as_deref());
         assert_eq!(
             source,
-            Some("rcode:NoError"),
+            Some(main_label.as_str()),
             "v1 lacks the probe domain → the main upstream must answer"
         );
 
@@ -842,7 +886,7 @@ rules:
         let source = results.first().and_then(|e| e.source.as_deref());
         assert_eq!(
             source,
-            Some("rcode:NXDomain"),
+            Some(policy_label.as_str()),
             "the republished resolver must bind the v2 geosite generation"
         );
         meow_common::clear_host_resolver();
@@ -1233,10 +1277,14 @@ rules:
         .unwrap();
         let asn_target = dir.path().join("asn.mmdb");
 
+        let main = spawn_dns_stub([192, 0, 2, 1]);
+        let policy = spawn_dns_stub([192, 0, 2, 2]);
+        let (main_label, policy_label) = (stub_label(main), stub_label(policy));
+        let (main, policy) = (format!("udp://{main}"), format!("udp://{policy}"));
         let raw: RawConfig = serde_saphyr::from_str(&format!(
             "geodata:\n  geosite-path: '{}'\n\
-             dns:\n  enable: true\n  nameserver:\n    - rcode://success\n  \
-             nameserver-policy:\n    \"geosite:testcat\": rcode://name_error\n\
+             dns:\n  enable: true\n  nameserver:\n    - {main}\n  \
+             nameserver-policy:\n    \"geosite:testcat\": {policy}\n\
              rules:\n  - MATCH,DIRECT\n",
             geosite_path.display()
         ))
@@ -1261,7 +1309,7 @@ rules:
         let results = tunnel.resolver().dns_results(Some("hit.example"), 1);
         assert_eq!(
             results.first().and_then(|e| e.source.as_deref()),
-            Some("rcode:NoError"),
+            Some(main_label.as_str()),
             "v1 does not contain the probe domain — the main upstream must answer"
         );
 
@@ -1308,7 +1356,7 @@ rules:
         let results = tunnel.resolver().dns_results(Some("hit.example"), 1);
         assert_eq!(
             results.first().and_then(|e| e.source.as_deref()),
-            Some("rcode:NXDomain"),
+            Some(policy_label.as_str()),
             "after the tick the geosite policy must answer via its upstream"
         );
         meow_common::clear_host_resolver();
