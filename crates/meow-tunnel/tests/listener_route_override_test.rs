@@ -202,14 +202,15 @@ async fn sub_rules_survive_partial_route_updates() {
 #[tokio::test]
 async fn config_rejects_listener_rule_without_block() {
     let err = meow_config::load_config_from_str(
-        "listeners:\n  - name: in1\n    type: mixed\n    port: 0\n    rule: ghost\n",
+        "strict: true\nlisteners:\n  - name: in1\n    type: mixed\n    port: 0\n    rule: ghost\n",
     )
     .await
     .err()
     .map(|e| e.to_string())
     .unwrap_or_default();
     // `listeners[].rule` selects a same-document `sub-rules:` block —
-    // an unknown name is a hard parse error, not a runtime fallback.
+    // under `strict: true` an unknown name is a hard parse error; by
+    // default CF-07 repairs it (rule cleared + warning), see `repair.rs`.
     assert!(err.contains("ghost") && err.contains("sub-rules"), "{err}");
 }
 
@@ -321,7 +322,7 @@ sub-rules:
 #[tokio::test]
 async fn config_rejects_listener_proxy_naming_nothing() {
     let err = meow_config::load_config_from_str(
-        "listeners:\n  - name: in1\n    type: mixed\n    port: 0\n    proxy: ghost\n",
+        "strict: true\nlisteners:\n  - name: in1\n    type: mixed\n    port: 0\n    proxy: ghost\n",
     )
     .await
     .err()
