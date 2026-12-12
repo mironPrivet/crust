@@ -4708,6 +4708,18 @@ async fn delay_response(
     }
 }
 
+/// The URL `GET /group/{name}/delay` probes the members with.
+fn group_delay_url(
+    kind: meow_common::AdapterType,
+    group_url: Option<&str>,
+    requested: Option<&str>,
+) -> String {
+    match (kind, group_url) {
+        (meow_common::AdapterType::UrlTest, Some(own)) => own.to_string(),
+        _ => requested.unwrap_or("").to_string(),
+    }
+}
+
 /// mihomo's `GroupBase.URLTest` error when no member produced a delay.
 const ALL_PROXIES_TIMEOUT: &str = "get delay: all proxies timeout";
 
@@ -4740,7 +4752,14 @@ async fn get_group_delay(
         Ok(t) => t,
         Err(resp) => return *resp,
     };
-    let url = params.url.as_deref().unwrap_or("").to_string();
+    // upstream `URLTest.URLTest` ignores the request's `url` and probes with
+    // the group's own `testUrl`; fallback and load-balance embed
+    // `GroupBase.URLTest`, which uses the request's.
+    let url = group_delay_url(
+        group.adapter_type(),
+        group.test_url(),
+        params.url.as_deref(),
+    );
     // A non-positive timeout expires before any member answers.
     let timeout = Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0));
     if timeout.is_zero() {
@@ -7883,6 +7902,19 @@ async fn get_listeners(State(state): State<Arc<AppState>>) -> Json<serde_json::V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_delay_url_follows_mihomo_per_group_type() {
+        use meow_common::AdapterType as T;
+        let own = Some("http://own/");
+        let asked = Some("http://asked/");
+        // URLTest.URLTest passes its own testUrl, whatever the query says.
+        assert_eq!(group_delay_url(T::UrlTest, own, asked), "http://own/");
+        assert_eq!(group_delay_url(T::UrlTest, own, None), "http://own/");
+        // Fallback / LoadBalance use GroupBase.URLTest with the request's url.
+        assert_eq!(group_delay_url(T::Fallback, own, asked), "http://asked/");
+        assert_eq!(group_delay_url(T::LoadBalance, own, None), "");
+    }
 
     #[test]
     fn connections_interval_rejects_zero_and_garbage() {

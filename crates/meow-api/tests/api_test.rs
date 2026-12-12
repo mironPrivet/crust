@@ -7328,7 +7328,12 @@ async fn e5_group_delay_url_test_no_reselection() {
         DialBehavior::SleepThenOk(std::time::Duration::from_millis(5)),
     )
     .into_proxy();
-    let group = url_test_group("G", vec![Arc::clone(&a), Arc::clone(&b)]);
+    // A url-test group probes its members with its own `testUrl` (mihomo's
+    // `URLTest.URLTest` ignores the request's url), so give it a probe-able one.
+    let group: Arc<dyn Proxy> = Arc::new(
+        meow_proxy::UrlTestGroup::new("G", vec![Arc::clone(&a), Arc::clone(&b)], 150)
+            .with_runtime_options(url_q().to_string(), String::new(), None),
+    );
     assert_eq!(group.current().as_deref(), Some("A"));
     let state = state_with_proxies(vec![("A", a), ("B", b), ("G", Arc::clone(&group))]);
     let app = create_router(state);
@@ -7339,6 +7344,30 @@ async fn e5_group_delay_url_test_no_reselection() {
         Some("A"),
         "delay probe must not trigger UrlTestGroup reselection"
     );
+}
+
+#[tokio::test]
+async fn e6_url_test_group_delay_probes_its_own_test_url() {
+    // upstream: URLTest.URLTest passes `u.testUrl`, not the query's url. A
+    // request url that cannot be probed must not fail the group.
+    let a = TestAdapter::new(
+        "A",
+        DialBehavior::SleepThenOk(std::time::Duration::from_millis(5)),
+    )
+    .into_proxy();
+    let group: Arc<dyn Proxy> = Arc::new(
+        meow_proxy::UrlTestGroup::new("G", vec![Arc::clone(&a)], 150).with_runtime_options(
+            url_q().to_string(),
+            String::new(),
+            None,
+        ),
+    );
+    let state = state_with_proxies(vec![("A", a), ("G", group)]);
+    let app = create_router(state);
+    let resp = delay_req(app, "/group/G/delay?url=ftp://bad&timeout=1000".to_string()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = body_json(resp).await;
+    assert!(body["A"].as_u64().unwrap() > 0, "{body}");
 }
 
 // ── G: routing and mounting ──────────────────────────────────────────
