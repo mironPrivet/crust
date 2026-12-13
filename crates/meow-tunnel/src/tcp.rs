@@ -566,19 +566,20 @@ async fn route_inbound_tcp_scoped<C>(
             // address — the name stays on the tracked flow as a label and
             // the outbound is handed no host (`dialMetadata.Pure()`), so a
             // proxy sees an IP target rather than resolving the name.
-            let by_address;
-            let dial_metadata = if metadata.dns_mode == meow_common::DnsMode::Hosts
+            // Boxed: an inline `Metadata` copy (272 B) would sit in every
+            // state of this future, and thereby in every connection's task,
+            // for a case that only a `hosts:` entry produces.
+            let by_address: Option<Box<Metadata>> = (metadata.dns_mode
+                == meow_common::DnsMode::Hosts
                 && metadata.dst_ip.is_some()
-                && !metadata.host.is_empty()
-            {
-                by_address = Metadata {
+                && !metadata.host.is_empty())
+            .then(|| {
+                Box::new(Metadata {
                     host: SmolStr::default(),
                     ..metadata.clone()
-                };
-                &by_address
-            } else {
-                &metadata
-            };
+                })
+            });
+            let dial_metadata: &Metadata = by_address.as_deref().unwrap_or(&metadata);
             let (dial, pick) = meow_proxy::group::watch_dial_pick(with_dial_timeout(
                 proxy.name(),
                 dial_with_retry(proxy.as_ref(), dial_metadata),
@@ -743,14 +744,29 @@ pub async fn dial_with_retry<P: ProxyAdapter + ?Sized>(
     proxy: &P,
     metadata: &Metadata,
 ) -> meow_common::Result<Box<dyn ProxyConn>> {
+    // The first attempt succeeds in the overwhelming case. The retry loop
+    // (its error, back-off timer and log state) lives in a boxed cold
+    // future, so a first-try dial costs the caller's task a 16-byte slot
+    // instead of the loop's whole state, which the `with_dial_timeout` /
+    // `watch_dial_pick` nesting would otherwise copy several times over.
+    match proxy.dial_tcp(metadata).await {
+        Ok(conn) => Ok(conn),
+        Err(err) => Box::pin(retry_failed_dial(proxy, metadata, err)).await,
+    }
+}
+
+/// The attempts after a failed first one: the same loop as upstream
+/// `retry`, entered with the first attempt's error.
+async fn retry_failed_dial<P: ProxyAdapter + ?Sized>(
+    proxy: &P,
+    metadata: &Metadata,
+    first_err: meow_common::MeowError,
+) -> meow_common::Result<Box<dyn ProxyConn>> {
     use meow_common::MeowError;
     const ATTEMPTS: u32 = 10;
     let mut attempt = 0u32;
+    let mut err = first_err;
     loop {
-        let err = match proxy.dial_tcp(metadata).await {
-            Ok(conn) => return Ok(conn),
-            Err(e) => e,
-        };
         attempt += 1;
         if err.is_capability_error()
             || matches!(err, MeowError::Dns(_) | MeowError::NoProxyAvailable)
@@ -767,6 +783,10 @@ pub async fn dial_with_retry<P: ProxyAdapter + ?Sized>(
             metadata.remote_address()
         );
         tokio::time::sleep(retry_backoff(attempt - 1)).await;
+        err = match proxy.dial_tcp(metadata).await {
+            Ok(conn) => return Ok(conn),
+            Err(e) => e,
+        };
     }
 }
 
@@ -938,6 +958,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The first-try path must not carry the retry loop's state: the
+    /// future is nested inside `with_dial_timeout` and `watch_dial_pick`
+    /// in every connection's task, so each byte here is paid several times
+    /// per connection.
+    #[test]
+    fn dial_with_retry_future_stays_small() {
+        let p = FlakyDial {
+            health: Default::default(),
+            fails: 0,
+            dials: Default::default(),
+            err: || meow_common::MeowError::ProxyAuthFailed,
+        };
+        let m = metadata();
+        let fut = dial_with_retry(&p, &m);
+        let size = std::mem::size_of_val(&fut);
+        assert!(size <= 160, "dial_with_retry future is {size} B");
     }
 
     #[tokio::test(start_paused = true)]
