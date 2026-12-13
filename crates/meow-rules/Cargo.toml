@@ -15,6 +15,9 @@ xcommon = { workspace = true }
 maxminddb = { workspace = true }
 ipnet = { workspace = true }
 regex = { workspace = true }
+# `DOMAIN-REGEX` patterns the `regex` crate rejects (look-around,
+# backreferences) — mihomo compiles them with regexp2 (PCRE-like).
+fancy-regex = { workspace = true }
 smol_str = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }

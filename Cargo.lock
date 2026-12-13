@@ -2543,6 +2543,7 @@ name = "meow-rules"
 version = "0.31.0"
 dependencies = [
  "criterion",
+ "fancy-regex",
  "ipnet",
  "maxminddb",
  "meow-common",

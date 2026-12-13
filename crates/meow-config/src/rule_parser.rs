@@ -600,6 +600,28 @@ mod tests {
         }
     }
 
+    /// mihomo compiles `DOMAIN-REGEX` with regexp2, so look-ahead /
+    /// look-behind patterns load; the rule must stay in the list (the
+    /// `regex` crate alone refused it and the rule was repaired away).
+    #[test]
+    fn lookahead_domain_regex_is_kept_not_dropped() {
+        let ctx = ParserContext::default();
+        let raw = vec![
+            "DOMAIN-REGEX,^(?!a),NOT-A".to_string(),
+            "MATCH,DIRECT".to_string(),
+        ];
+        let rules = parse_rules(&raw, &ctx, true).expect("look-ahead regex must load in strict");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].adapter(), "NOT-A");
+        let host = |h: &str| meow_common::Metadata {
+            host: h.into(),
+            ..Default::default()
+        };
+        let helper = meow_common::RuleMatchHelper;
+        assert!(rules[0].match_metadata(&host("bcd.example"), &helper));
+        assert!(!rules[0].match_metadata(&host("abc.example"), &helper));
+    }
+
     /// The payload check must not false-positive: legal payloads on every
     /// domain rule type load in strict mode without a warning —
     /// including `DOMAIN-WILDCARD`'s glob segments (but not `+.`, which

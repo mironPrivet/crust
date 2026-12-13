@@ -5407,6 +5407,33 @@ mod tests {
         }
     }
 
+    /// A look-ahead `DOMAIN-REGEX` (regexp2 in mihomo) is not lowerable to
+    /// the `regex` crate: it must stay on the fallback path and still route
+    /// like the legacy engine.
+    #[test]
+    fn lookahead_domain_regex_matches_like_legacy_engine() {
+        let rules: Vec<Box<dyn Rule>> = vec![
+            Box::new(DomainRegexRule::new("^(?!a)", "NotA").unwrap()),
+            Box::new(FinalRule::new("DIRECT")),
+        ];
+        let index = LegacyDomainIndex::build(&rules);
+        let compiled = CompiledRuleSet::build(&rules);
+        for (host, want) in [("bcd.example", "NotA"), ("abc.example", "DIRECT")] {
+            let metadata = Metadata {
+                host: host.into(),
+                dst_port: 443,
+                ..Default::default()
+            };
+            let legacy = match_engine::match_rules(&metadata, &rules, &index, &|_: &str| true)
+                .map(|m| (m.adapter_name, m.rule_type, m.rule_payload));
+            let got = compiled
+                .match_rules(&metadata, &rules, &|_: &str| true)
+                .map(|m| (m.adapter_name, m.rule_type, m.rule_payload));
+            assert_eq!(got, legacy, "metadata host={host}");
+            assert_eq!(got.expect("matched").0, want, "host={host}");
+        }
+    }
+
     #[test]
     fn compiled_rules_match_legacy_engine_for_lowered_and_fallback_rules() {
         let rules: Vec<Box<dyn Rule>> = vec![
