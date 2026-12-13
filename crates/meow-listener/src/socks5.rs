@@ -343,35 +343,45 @@ fn gate_domain(host: &str) -> DomainGate {
 async fn write_success_reply(
     stream: &mut TcpStream,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let reply = success_reply(stream.local_addr().ok());
-    stream.write_all(&reply).await?;
+    let (reply, len) = success_reply(stream.local_addr().ok());
+    stream.write_all(&reply[..len]).await?;
     Ok(())
 }
 
-fn success_reply(local: Option<SocketAddr>) -> Vec<u8> {
-    let mut reply = vec![SOCKS5_VERSION, REP_SUCCESS, 0x00];
-    match local {
+/// The reply and its length, in a stack buffer (the longest form is the
+/// 22-byte IPv6 one) — no heap allocation on every CONNECT.
+fn success_reply(local: Option<SocketAddr>) -> ([u8; 22], usize) {
+    let mut reply = [0u8; 22];
+    reply[0] = SOCKS5_VERSION;
+    reply[1] = REP_SUCCESS;
+    let len = match local {
         Some(addr) => {
             // `net.IP.To4()` also folds a v4-mapped v6 address.
             let ip = match addr.ip() {
                 IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
                 v4 => v4,
             };
-            match ip {
+            let at = match ip {
                 IpAddr::V4(v4) => {
-                    reply.push(ATYP_IPV4);
-                    reply.extend_from_slice(&v4.octets());
+                    reply[3] = ATYP_IPV4;
+                    reply[4..8].copy_from_slice(&v4.octets());
+                    8
                 }
                 IpAddr::V6(v6) => {
-                    reply.push(ATYP_IPV6);
-                    reply.extend_from_slice(&v6.octets());
+                    reply[3] = ATYP_IPV6;
+                    reply[4..20].copy_from_slice(&v6.octets());
+                    20
                 }
-            }
-            reply.extend_from_slice(&addr.port().to_be_bytes());
+            };
+            reply[at..at + 2].copy_from_slice(&addr.port().to_be_bytes());
+            at + 2
         }
-        None => reply.extend_from_slice(&[ATYP_IPV4, 0, 0, 0, 0, 0, 0]),
-    }
-    reply
+        None => {
+            reply[3] = ATYP_IPV4;
+            10
+        }
+    };
+    (reply, len)
 }
 
 /// Shared tail of a SOCKS CONNECT (v4/4a/5): the handshake reply is already
@@ -653,4 +663,52 @@ async fn read_exact_before(
         .await
         .map_err(|_| "SOCKS5 handshake timed out")??;
     Ok(())
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    /// The reply as the heap-allocating version built it: every output byte
+    /// must stay identical (parity with mihomo's BND.ADDR/BND.PORT).
+    fn reference(local: Option<SocketAddr>) -> Vec<u8> {
+        let mut reply = vec![SOCKS5_VERSION, REP_SUCCESS, 0x00];
+        match local {
+            Some(addr) => {
+                let ip = match addr.ip() {
+                    IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+                    v4 => v4,
+                };
+                match ip {
+                    IpAddr::V4(v4) => {
+                        reply.push(ATYP_IPV4);
+                        reply.extend_from_slice(&v4.octets());
+                    }
+                    IpAddr::V6(v6) => {
+                        reply.push(ATYP_IPV6);
+                        reply.extend_from_slice(&v6.octets());
+                    }
+                }
+                reply.extend_from_slice(&addr.port().to_be_bytes());
+            }
+            None => reply.extend_from_slice(&[ATYP_IPV4, 0, 0, 0, 0, 0, 0]),
+        }
+        reply
+    }
+
+    #[test]
+    fn success_reply_bytes_are_unchanged() {
+        let cases: [Option<SocketAddr>; 6] = [
+            None,
+            Some("127.0.0.1:17890".parse().unwrap()),
+            Some("0.0.0.0:0".parse().unwrap()),
+            Some("[::1]:443".parse().unwrap()),
+            Some("[::ffff:192.0.2.7]:65535".parse().unwrap()),
+            Some("[2001:db8::1]:1080".parse().unwrap()),
+        ];
+        for case in cases {
+            let (buf, len) = success_reply(case);
+            assert_eq!(&buf[..len], reference(case).as_slice(), "{case:?}");
+        }
+    }
 }
