@@ -2508,21 +2508,14 @@ async fn patch_configs_tcp_concurrent_lifecycle() {
         attempts += 1;
         assert!(attempts < 20, "writers kept resetting tcp-concurrent");
     }
-    // Omission resets to the meow-rs default `true` (upstream's default
-    // is `false` — the divergence is deliberate).
-    let mut attempts = 0;
-    loop {
-        let resp = put("mode: rule\nrules:\n  - MATCH,DIRECT\n").await;
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-        let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
-        if meow_common::dial::tcp_concurrent() {
-            assert!(get_concurrent(&state).await);
-            assert_eq!(state.raw_config.read().tcp_concurrent, None);
-            break;
-        }
-        attempts += 1;
-        assert!(attempts < 20, "writers kept resetting tcp-concurrent");
-    }
+    // Omission keeps the running value (a dashboard's bare reload payload
+    // must not flip a live policy; `GET /configs` after it shows what ran
+    // before): the previous PUT left `false`, so it stays `false`.
+    let resp = put("mode: rule\nrules:\n  - MATCH,DIRECT\n").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
+    assert!(!meow_common::dial::tcp_concurrent());
+    assert!(!get_concurrent(&state).await);
 }
 
 /// `find-process-mode` rides the same live-policy lane as
@@ -15067,4 +15060,54 @@ async fn patch_configs_drives_installed_inbounds() {
     let resp = patch_configs(&state, serde_json::json!({"mixed-port": 99999})).await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     assert_eq!(get_configs_json(&state).await["mixed-port"], 0);
+}
+
+/// A `PUT /configs` document that does not mention `ipv6` /
+/// `tcp-concurrent` keeps the running values (a dashboard's reload payload
+/// is usually a bare profile); an explicit key still wins.
+#[tokio::test]
+async fn put_configs_keeps_running_ipv6_and_tcp_concurrent() {
+    let _globals_lane = process_globals_lane().await;
+    use base64::Engine as _;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            meow_common::dial::set_tcp_concurrent(true);
+        }
+    }
+    let _reset = Reset;
+    let state = test_state(RawConfig {
+        ipv6: Some(true),
+        tcp_concurrent: Some(false),
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    });
+    let put = |yaml: &str| {
+        let payload = base64::engine::general_purpose::STANDARD.encode(yaml);
+        create_router(Arc::clone(&state)).oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/configs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"payload": payload}).to_string(),
+                ))
+                .unwrap(),
+        )
+    };
+    let resp = put("mode: global\nrules:\n  - MATCH,DIRECT\n").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["mode"], "global");
+    assert_eq!(json["ipv6"], true);
+    assert_eq!(json["tcp-concurrent"], false);
+    assert!(!meow_common::dial::tcp_concurrent());
+
+    let resp = put("ipv6: false\ntcp-concurrent: true\nrules:\n  - MATCH,DIRECT\n")
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["ipv6"], false);
+    assert_eq!(json["tcp-concurrent"], true);
 }

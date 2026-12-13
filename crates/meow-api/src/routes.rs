@@ -6431,6 +6431,19 @@ async fn put_configs(
     if raw_config.secret.is_none() {
         raw_config.secret = state.raw_config.read().secret.clone();
     }
+    // `ipv6` and `tcp-concurrent` are live process settings that `PATCH
+    // /configs` also drives: a reload document that leaves them out keeps
+    // the running value instead of resetting to the built-in default
+    // (`GET /configs` after a dashboard's reload shows what ran before).
+    {
+        let live = state.raw_config.read();
+        if raw_config.ipv6.is_none() {
+            raw_config.ipv6 = live.ipv6;
+        }
+        if raw_config.tcp_concurrent.is_none() {
+            raw_config.tcp_concurrent = live.tcp_concurrent;
+        }
+    }
     // Compare YAML fields to preserve reloads with a startup secret override.
     let secret_changed = {
         let live = state.raw_config.read();
