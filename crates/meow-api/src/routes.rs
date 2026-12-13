@@ -2545,7 +2545,11 @@ async fn update_configs(
                     .map(|p| p.parse::<ipnet::IpNet>().map_err(|_| ()))
                     .collect::<Result<Vec<_>, _>>()?
             };
-            Ok(Some(PrefixPatch { raw, nets }))
+            Ok(Some(PrefixPatch {
+                raw,
+                nets,
+                nil: false,
+            }))
         };
     let (Ok(lan_allowed), Ok(lan_disallowed), Ok(skip_auth)) = (
         prefixes("lan-allowed-ips", body.lan_allowed_ips.take(), true),
@@ -2796,6 +2800,9 @@ struct InboundPatch {
 struct PrefixPatch {
     raw: Vec<String>,
     nets: Vec<ipnet::IpNet>,
+    /// Report a nil slice (`null`) instead of `raw` — a document that does
+    /// not carry the key, applied by `PUT /configs?force=true`.
+    nil: bool,
 }
 
 /// Apply the inbound keys like mihomo's `patchConfigs`: swap the ACL /
@@ -2904,12 +2911,63 @@ async fn apply_inbound_patch(state: &AppState, patch: InboundPatch) {
             l.lan_allowed = n.raw;
         }
         if let Some(n) = patch.lan_disallowed {
-            l.lan_disallowed = Some(n.raw);
+            l.lan_disallowed = (!n.nil).then_some(n.raw);
         }
         if let Some(n) = patch.skip_auth {
-            l.skip_auth = Some(n.raw);
+            l.skip_auth = (!n.nil).then_some(n.raw);
         }
     });
+}
+
+/// `PUT /configs?force=true` in mihomo (`ApplyConfig(cfg, force)` →
+/// `updateListeners`) re-applies the document's inbound surface — ports,
+/// allow-lan, bind-address, LAN ACL and skip-auth prefixes — while a plain
+/// PUT leaves the running ones alone. Do the same from the committed
+/// document; a no-op without embedder-installed inbounds.
+async fn apply_document_inbound(state: &AppState, doc: &RawConfig) {
+    if state.inbound.handles().is_none() {
+        return;
+    }
+    let list = |entries: &Option<Vec<String>>, default: &[&str]| -> PrefixPatch {
+        let nil = entries.is_none() && default.is_empty();
+        let raw: Vec<String> = match entries {
+            Some(v) => v.clone(),
+            None => default.iter().map(ToString::to_string).collect(),
+        };
+        let nets = raw
+            .iter()
+            .filter_map(|p| p.parse::<ipnet::IpNet>().ok())
+            .collect();
+        PrefixPatch { raw, nets, nil }
+    };
+    // A document defect the admission gates let through under `force`
+    // simply leaves that list as it was.
+    let port = |p: Option<u16>| Some(i64::from(p.unwrap_or(0)));
+    apply_inbound_patch(
+        state,
+        InboundPatch {
+            ports: [
+                port(doc.port),
+                port(doc.socks_port),
+                port(doc.redir_port),
+                port(doc.tproxy_port),
+                port(doc.mixed_port),
+            ],
+            allow_lan: Some(doc.allow_lan.unwrap_or(false)),
+            bind_address: Some(doc.bind_address.clone().unwrap_or_else(|| "*".to_string())),
+            ipv6: None,
+            lan_allowed: Some(list(&doc.lan_allowed_ips, &["0.0.0.0/0", "::/0"])),
+            lan_disallowed: Some(list(
+                &doc.lan_disallowed_ips.clone().filter(|v| !v.is_empty()),
+                &[],
+            )),
+            skip_auth: Some(list(
+                &doc.skip_auth_prefixes.clone().filter(|v| !v.is_empty()),
+                &[],
+            )),
+        },
+    )
+    .await;
 }
 
 /// The PATCH fields `finish_patch_writes` installs and writes into the
@@ -7232,6 +7290,8 @@ async fn put_configs(
         )
         .field("error", forced.join("; "))
         .record();
+        let committed = state.raw_config.read().clone();
+        apply_document_inbound(&state, &committed).await;
         return StatusCode::NO_CONTENT.into_response();
     };
     let meow_config::RebuildResult {
@@ -7466,6 +7526,10 @@ async fn put_configs(
     .await;
     let reloaded = reload_succeeded(reload_counts, &forced, receipt.dropped);
     reloaded.record();
+    if force {
+        let committed = state.raw_config.read().clone();
+        apply_document_inbound(&state, &committed).await;
+    }
 
     StatusCode::NO_CONTENT.into_response()
 }

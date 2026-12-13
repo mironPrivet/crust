@@ -15190,3 +15190,105 @@ async fn plain_logs_stream_holds_head_until_first_event() {
     let text = String::from_utf8_lossy(&buf[..n]);
     assert!(text.starts_with("HTTP/1.1 200"), "got: {text}");
 }
+
+/// `PUT /configs?force=true` re-applies the document's inbound surface
+/// (mihomo `updateListeners` under `force`): ports, allow-lan,
+/// bind-address and the LAN lists come from the document, `null` where it
+/// carries none. A plain PUT leaves the running ones alone.
+#[tokio::test]
+async fn put_configs_force_reapplies_document_inbounds() {
+    let _globals_lane = process_globals_lane().await;
+    use base64::Engine as _;
+    use meow_api::inbound::{InboundLive, InboundPorts, InboundWant, Rebind};
+    use meow_common::{AuthConfig, Credentials, LanAcl};
+
+    let state = test_state(RawConfig {
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    });
+    let acl = Arc::new(LanAcl::new(vec!["10.0.0.0/8".parse().unwrap()], Vec::new()));
+    let auth = Arc::new(AuthConfig::new(
+        Arc::new(Credentials::new(HashMap::new())),
+        vec!["127.0.0.1/8".parse().unwrap()],
+    ));
+    let seen: Arc<std::sync::Mutex<Vec<InboundWant>>> = Default::default();
+    let rebind: Rebind = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |want| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                let port = |p: i64| u16::try_from(p).unwrap_or(0);
+                let ports = InboundPorts {
+                    http: port(want.http),
+                    socks: port(want.socks),
+                    redir: port(want.redir),
+                    tproxy: port(want.tproxy),
+                    mixed: port(want.mixed),
+                };
+                seen.lock().unwrap().push(want);
+                ports
+            })
+        })
+    };
+    state.inbound.install(
+        InboundLive {
+            ports: InboundPorts {
+                http: 7001,
+                socks: 7002,
+                redir: 0,
+                tproxy: 0,
+                mixed: 7003,
+            },
+            allow_lan: false,
+            bind_address: "*".into(),
+            lan_allowed: vec!["10.0.0.0/8".into()],
+            lan_disallowed: None,
+            skip_auth: Some(vec!["127.0.0.1/8".into()]),
+        },
+        Some(rebind),
+        Arc::clone(&acl),
+        Arc::clone(&auth),
+    );
+    let put = |yaml: &str, query: &str| {
+        let payload = base64::engine::general_purpose::STANDARD.encode(yaml);
+        create_router(Arc::clone(&state)).oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/configs{query}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"payload": payload}).to_string(),
+                ))
+                .unwrap(),
+        )
+    };
+    let doc = "mixed-port: 8003\nrules:\n  - MATCH,DIRECT\n";
+    // Plain PUT: running inbounds untouched.
+    let resp = put(doc, "").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(seen.lock().unwrap().is_empty());
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["mixed-port"], 7003);
+    assert_eq!(json["port"], 7001);
+
+    // force: the document is applied, keys it omits go back to defaults.
+    let resp = put(doc, "?force=true").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["mixed-port"], 8003);
+    assert_eq!(json["port"], 0);
+    assert_eq!(json["allow-lan"], false);
+    assert_eq!(json["bind-address"], "*");
+    assert_eq!(
+        json["lan-allowed-ips"],
+        serde_json::json!(["0.0.0.0/0", "::/0"])
+    );
+    assert!(json["lan-disallowed-ips"].is_null());
+    assert!(json["skip-auth-prefixes"].is_null());
+    assert!(
+        acl.allows("192.0.2.1".parse().unwrap()),
+        "default ACL admits all"
+    );
+    assert!(!auth.should_skip(&"127.0.0.1".parse().unwrap()));
+}
