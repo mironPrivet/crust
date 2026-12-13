@@ -327,6 +327,8 @@ impl DnsServer {
         if data.len() < 12 {
             return Err("DNS packet too short".into());
         }
+        let padded = pad_truncated_qclass(data);
+        let data = padded.as_deref().unwrap_or(data);
 
         let id = u16::from_be_bytes([data[0], data[1]]);
         let flags = u16::from_be_bytes([data[2], data[3]]);
@@ -348,25 +350,31 @@ impl DnsServer {
             return Ok(Self::build_notimp(id, flags, arcount > 0));
         }
 
-        if qdcount == 0 {
-            return Err("No questions in DNS query".into());
-        }
         // The hand-rolled response builders answer exactly one question, and
         // multi-question queries are wire-legal but unsupported by essentially
         // every real resolver. Answer FORMERR instead of emitting a response
-        // whose header counts don't match its body.
+        // whose header counts don't match its body. `qdcount == 0` is the
+        // same verdict: miekg/dns `MsgAcceptFunc` rejects `Qdcount != 1`
+        // and `serveDNS` answers FORMERR (the client does not wait out a
+        // timeout).
         if qdcount != 1 {
             return Ok(Self::build_formerr(id, flags, arcount > 0));
         }
 
-        // Parse the question name
-        let (domain, qtype, question_len) = Self::parse_question(&data[12..]).map_err(|e| {
-            debug!(
-                "DNS query parse_question failed: {e} | bytes: {}",
-                hex_prefix(&data[12..], 64)
-            );
-            e
-        })?;
+        // Parse the question name. An unpackable question (truncated label,
+        // reserved label type, compression loop, name past 255 octets) is
+        // what makes miekg/dns's `req.unpack` fail — `serveDNS` answers
+        // FORMERR for it rather than dropping the datagram.
+        let (domain, qtype, question_len) = match Self::parse_question(&data[12..]) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                debug!(
+                    "DNS query parse_question failed: {e} | bytes: {}",
+                    hex_prefix(&data[12..], 64)
+                );
+                return Ok(Self::build_formerr(id, flags, arcount > 0));
+            }
+        };
         debug!(
             "DNS query: id={id:#06x} flags={flags:#06x} arcount={arcount} domain={domain} qtype={qtype}"
         );
@@ -387,7 +395,7 @@ impl DnsServer {
         // per-hop identity rewritten. We deliberately stop short of
         // fake-IP synthesis here: only address records ever get a
         // synthetic answer.
-        if qtype != 1 && qtype != 28 {
+        if (qtype != 1 && qtype != 28) || !question_name_is_utf8(&data[12..], question_len) {
             return Self::handle_generic_forward(
                 id,
                 data,
@@ -531,9 +539,9 @@ impl DnsServer {
     /// non-query packets (QR=1) classify as [`LocalAnswer::Drop`] — a
     /// response packet gets wire silence on both paths — non-QUERY opcodes,
     /// non-IN classes and multi-question queries get the same header-only
-    /// error answers inline, `qdcount == 0` and malformed packets classify
-    /// as [`LocalAnswer::Drop`] so garbage under flood never spends a
-    /// permit, and the hosts trie is checked BEFORE the IPv6-disable
+    /// error answers inline, `qdcount != 1` and unpackable questions get
+    /// FORMERR inline (miekg/dns `serveDNS`; no permit spent), and the
+    /// hosts trie is checked BEFORE the IPv6-disable
     /// short-circuit (a hosts entry is an explicit user override that
     /// outranks the global toggle — including for AAAA).
     ///
@@ -543,6 +551,8 @@ impl DnsServer {
         if data.len() < 12 {
             return LocalAnswer::Drop; // handle_query errs — silently dropped
         }
+        let padded = pad_truncated_qclass(data);
+        let data = padded.as_deref().unwrap_or(data);
         let id = u16::from_be_bytes([data[0], data[1]]);
         let flags = u16::from_be_bytes([data[2], data[3]]);
         let qdcount = u16::from_be_bytes([data[4], data[5]]);
@@ -560,10 +570,7 @@ impl DnsServer {
                 arcount > 0,
             )));
         }
-        if qdcount == 0 {
-            return LocalAnswer::Drop; // handle_query errs — silently dropped
-        }
-        // Same rule as handle_query: multi-question queries get FORMERR.
+        // Same rule as handle_query: `qdcount != 1` (zero included) is FORMERR.
         if qdcount != 1 {
             return LocalAnswer::Answer(LocalResponse::plain(Self::build_formerr(
                 id,
@@ -572,10 +579,13 @@ impl DnsServer {
             )));
         }
         let Ok((domain, qtype, question_len)) = Self::parse_question(&data[12..]) else {
-            // Parity with handle_query's per-error debug log — the inline
-            // path would otherwise swallow malformed questions silently.
-            debug!("DNS query: malformed question section — dropped");
-            return LocalAnswer::Drop;
+            // Parity with handle_query: an unpackable question is FORMERR.
+            debug!("DNS query: malformed question section — FORMERR");
+            return LocalAnswer::Answer(LocalResponse::plain(Self::build_formerr(
+                id,
+                flags,
+                arcount > 0,
+            )));
         };
         // Same rule as handle_query: only class IN is served.
         let qclass = u16::from_be_bytes([data[12 + question_len - 2], data[12 + question_len - 1]]);
@@ -611,7 +621,7 @@ impl DnsServer {
             });
         }
 
-        if qtype != 1 && qtype != 28 {
+        if (qtype != 1 && qtype != 28) || !question_name_is_utf8(&data[12..], question_len) {
             // Generic queries escalate to the task path — the remaining
             // gates there (record-count FORMERR, hickory-parse FORMERR,
             // BADVERS) may not even reach upstream, and they are not
@@ -2079,7 +2089,8 @@ async fn answer_wire(
 /// and never falls back to an OS/public resolver. Mirrors the error
 /// taxonomy `handle_query` produces for header-level defects — a
 /// response packet (QR=1) or truncated frame earns silence, a
-/// non-QUERY opcode NOTIMP, multi-question FORMERR — so `None` means
+/// non-QUERY opcode NOTIMP, `qdcount != 1` or an unpackable question
+/// FORMERR — so `None` means
 /// "no answer owed", the same verdict the serve loop gives a drop.
 fn disabled_answer(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 12 {
@@ -2095,14 +2106,71 @@ fn disabled_answer(data: &[u8]) -> Option<Vec<u8>> {
     if flags & 0x7800 != 0 {
         return Some(DnsServer::build_notimp(id, flags, arcount > 0));
     }
-    if qdcount == 0 {
-        return None;
-    }
     if qdcount != 1 {
         return Some(DnsServer::build_formerr(id, flags, arcount > 0));
     }
-    let (_, _, question_len) = DnsServer::parse_question(&data[12..]).ok()?;
+    let Ok((_, _, question_len)) = DnsServer::parse_question(&data[12..]) else {
+        return Some(DnsServer::build_formerr(id, flags, arcount > 0));
+    };
     Some(DnsServer::build_servfail(id, data, flags, question_len))
+}
+
+/// miekg/dns `unpackQuestion` accepts a question whose QCLASS is missing or
+/// one byte short (`off == len(msg)` ends the read without an error), so
+/// mihomo answers such a packet; hickory and `parse_question` here refuse
+/// it. Pad the class to IN when the question is the very end of a
+/// single-question packet with no records, so it takes the normal path.
+fn pad_truncated_qclass(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 13 || u16::from_be_bytes([data[4], data[5]]) != 1 {
+        return None;
+    }
+    if data[6..12] != [0; 6] {
+        return None;
+    }
+    // Walk the name; it must be a plain root-terminated label sequence.
+    let mut pos = 12;
+    loop {
+        let len = usize::from(*data.get(pos)?);
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if len & 0xC0 != 0 {
+            return None;
+        }
+        pos += 1 + len;
+    }
+    // After the name: QTYPE in full plus 0 or 1 of the QCLASS bytes.
+    let tail = data.len().checked_sub(pos)?;
+    if !(2..=3).contains(&tail) {
+        return None;
+    }
+    let mut padded = data[..pos + 2].to_vec();
+    padded.extend_from_slice(&[0, 1]);
+    Some(padded)
+}
+
+/// Whether every label of the question name at the start of `question` is
+/// valid UTF-8. The A/AAAA pipeline keys on the lossy text form of the name,
+/// which would turn a label like `\xff\xfe` into replacement characters and
+/// ask the upstream about a different name; mihomo (miekg/dns) relays the
+/// wire-faithful name, so such queries take the generic forward path, which
+/// does the same.
+fn question_name_is_utf8(question: &[u8], question_len: usize) -> bool {
+    // `question_len` covers the name plus the 4-byte type/class tail.
+    let name = &question[..question_len.saturating_sub(4).min(question.len())];
+    let mut pos = 0;
+    while let Some(&len) = name.get(pos) {
+        if len == 0 {
+            return true;
+        }
+        let end = pos + 1 + usize::from(len);
+        match name.get(pos + 1..end) {
+            Some(label) if std::str::from_utf8(label).is_ok() => pos = end,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Reply ceiling a `type: dns` leaf honours per datagram (issue #974):
@@ -3295,33 +3363,29 @@ mod tests {
 
     #[tokio::test]
     async fn handle_query_rejects_malformed_packets_table() {
-        // Malformed inputs must be rejected outright — no response is emitted.
+        // A packet too short to carry an ID is dropped outright; a header
+        // with qdcount=0 is answered FORMERR (miekg/dns `MsgAcceptFunc`
+        // rejects `Qdcount != 1` and `serveDNS` replies).
         let short = vec![0u8; 5];
         let zero_questions = {
             // Valid 12-byte header but QDCOUNT (bytes [4..6]) left at zero.
             let mut q = vec![0u8; 12];
             q[0] = 0x12;
             q[1] = 0x34;
+            q[2] = 0x01; // RD
             q
         };
-        let cases: [(&str, &[u8]); 2] = [
-            ("packet shorter than the 12-byte header", &short),
-            ("valid header with qdcount=0", &zero_questions),
-        ];
-
         let resolver = empty_resolver();
-        // Collect rather than assert per-case, so a failure in one case does
-        // not stop the loop and hide the other case's result.
-        let mut failures = Vec::new();
-        for (label, packet) in cases {
-            if DnsServer::handle_query(packet, &resolver).await.is_ok() {
-                failures.push(label);
-            }
-        }
         assert!(
-            failures.is_empty(),
-            "handle_query must reject these malformed packets: {failures:?}"
+            DnsServer::handle_query(&short, &resolver).await.is_err(),
+            "packet shorter than the 12-byte header is dropped"
         );
+        let response = DnsServer::handle_query(&zero_questions, &resolver)
+            .await
+            .expect("qdcount=0 is answered");
+        assert_eq!(&response[0..2], &[0x12, 0x34], "ID echoed");
+        assert_eq!(response[2], 0x81, "QR + RD echoed, no AA");
+        assert_eq!(response[3] & 0x0F, 1, "RCODE=FORMERR");
     }
 
     #[tokio::test]
@@ -4088,19 +4152,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_query_drops_compressed_qname() {
+    async fn handle_query_answers_formerr_for_compressed_qname() {
         // A leading QNAME cannot legally contain a compression pointer —
         // there is nothing before it to point at. `parse_question` rejects
         // the top-two-bits length bytes so it cannot see a different name
-        // than hickory would on the same packet.
+        // than hickory would on the same packet; the client gets FORMERR
+        // (miekg/dns `serveDNS` answers an unpackable question) rather
+        // than a timeout.
         let mut q = sample_query(12, u16::from(RecordType::TXT));
         q[12] = 0xC0; // label-length byte becomes a pointer marker
-        assert!(
-            DnsServer::handle_query(&q, &empty_resolver())
-                .await
-                .is_err(),
-            "compressed qname is dropped like other malformed questions"
-        );
+        let response = DnsServer::handle_query(&q, &empty_resolver())
+            .await
+            .unwrap();
+        assert_eq!(response[3] & 0x0F, 1, "RCODE=FORMERR");
+        assert_eq!(&response[0..2], &q[0..2], "ID echoed");
     }
 
     #[tokio::test]
@@ -4699,14 +4764,31 @@ mod tests {
     }
 
     #[test]
-    fn try_answer_local_drops_malformed_without_permit() {
+    fn try_answer_local_answers_malformed_without_permit() {
         let resolver = empty_resolver();
-        // Every shape where handle_query errs (→ the task logs and drops)
-        // classifies as Drop — garbage must not spend a permit (issue #515).
+        // A truncated header has no ID to answer: silence.
+        assert!(matches!(
+            DnsServer::try_answer_local(&[0u8; 8], &resolver),
+            super::LocalAnswer::Drop
+        ));
+        // Everything miekg/dns fails to unpack (or rejects by `Qdcount != 1`)
+        // is answered FORMERR inline — `serveDNS` does not leave the client
+        // waiting — and never spends an upstream permit (issue #515).
+        let mut label64 = sample_query(1, 1)[..12].to_vec();
+        label64.push(64);
+        label64.extend_from_slice(&[b'a'; 64]);
+        label64.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let mut loop_ptr = sample_query(1, 1)[..12].to_vec();
+        loop_ptr.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1]);
         for (label, q) in [
-            ("truncated header", vec![0u8; 8]),
             ("zero questions", {
                 let mut q = sample_query(1, 1);
+                q[4] = 0;
+                q[5] = 0;
+                q
+            }),
+            ("header only, qdcount=0", {
+                let mut q = sample_query(1, 1)[..12].to_vec();
                 q[4] = 0;
                 q[5] = 0;
                 q
@@ -4716,20 +4798,64 @@ mod tests {
                 q.truncate(13); // question label chopped mid-length
                 q
             }),
+            ("label of 64 bytes", label64),
+            ("compression pointer at the name start", loop_ptr),
         ] {
-            assert!(
-                matches!(
-                    DnsServer::try_answer_local(&q, &resolver),
-                    super::LocalAnswer::Drop
-                ),
-                "{label} must classify as Drop"
-            );
+            let resp = answered(DnsServer::try_answer_local(&q, &resolver));
+            assert_eq!(resp[3] & 0x0f, 1, "{label}: FORMERR rcode");
+            assert_eq!(&resp[0..2], &q[0..2], "{label}: ID echoed");
+            assert_eq!(&resp[4..12], &[0; 8], "{label}: header only");
         }
         // Multi-question is wire-legal and gets FORMERR, not a drop.
         let mut q = sample_query(1, 1);
         q[5] = 2; // qdcount = 2
         let resp = answered(DnsServer::try_answer_local(&q, &resolver));
         assert_eq!(resp[3] & 0x0f, 1, "FORMERR rcode");
+    }
+
+    #[test]
+    fn question_missing_its_class_is_padded_like_miekg_unpack() {
+        // miekg/dns `unpackQuestion` stops cleanly at the end of the
+        // message: a QCLASS that is absent or one byte short is not an
+        // error. `\x05plain` + `00 01 00 01` is exactly that — the 00 is
+        // the root terminator, then QTYPE 0x0100 and a one-byte class.
+        let mut q = sample_query(5, 1)[..12].to_vec();
+        q.extend_from_slice(b"\x05plain");
+        q.extend_from_slice(&[0, 1, 0, 1]);
+        let padded = super::pad_truncated_qclass(&q).expect("padded");
+        assert_eq!(&padded[padded.len() - 4..], &[0x01, 0x00, 0, 1]);
+        // Whole question: nothing to pad.
+        assert!(super::pad_truncated_qclass(&sample_query(5, 1)).is_none());
+        // Records after the question: not a truncated tail.
+        let mut with_ar = q.clone();
+        with_ar[11] = 1;
+        assert!(super::pad_truncated_qclass(&with_ar).is_none());
+        // The padded query is then a normal (generic-forward) query, not
+        // FORMERR.
+        assert!(!matches!(
+            DnsServer::try_answer_local(&q, &empty_resolver()),
+            super::LocalAnswer::Drop
+        ));
+        if let super::LocalAnswer::Answer(a) = DnsServer::try_answer_local(&q, &empty_resolver()) {
+            assert_ne!(a.response[3] & 0x0f, 1, "not FORMERR");
+        }
+    }
+
+    #[test]
+    fn non_utf8_label_leaves_the_a_aaaa_fast_path() {
+        // `\xff\xfe\xfd.t`: the lossy text form would ask about a different
+        // name, so the query takes the wire-faithful generic forward.
+        let mut q = sample_query(1, 1)[..12].to_vec();
+        q.extend_from_slice(&[3, 0xff, 0xfe, 0xfd, 1, b't', 0, 0, 1, 0, 1]);
+        assert!(matches!(
+            DnsServer::try_answer_local(&q, &empty_resolver()),
+            super::LocalAnswer::Upstream
+        ));
+        assert!(super::question_name_is_utf8(
+            &sample_query(1, 1)[12..],
+            sample_query(1, 1).len() - 12
+        ));
+        assert!(!super::question_name_is_utf8(&q[12..], q.len() - 12));
     }
 
     #[test]
@@ -5554,7 +5680,8 @@ mod tests {
 
     /// `disabled_answer` mirrors `handle_query`'s taxonomy: silence for a
     /// response packet or a truncated frame, NOTIMP for a non-QUERY
-    /// opcode, FORMERR for a multi-question, SERVFAIL for a good query.
+    /// opcode, FORMERR for QDCOUNT != 1 or an unpackable question, SERVFAIL for
+    /// a good query.
     #[test]
     fn disabled_answer_matches_handle_query_taxonomy() {
         // Response packets and truncated frames earn silence.
@@ -5570,10 +5697,17 @@ mod tests {
             Message::from_vec(&reply).unwrap().metadata.response_code,
             ResponseCode::NotImp
         );
-        // QDCOUNT 0 is a no-answer; multi-question is FORMERR.
+        // QDCOUNT 0 and multi-question are FORMERR (miekg/dns rejects
+        // `Qdcount != 1`, `serveDNS` answers).
         let mut no_question = sample_query(3, 1);
         no_question[5] = 0;
-        assert!(disabled_answer(&no_question).is_none());
+        assert_eq!(
+            Message::from_vec(&disabled_answer(&no_question).unwrap())
+                .unwrap()
+                .metadata
+                .response_code,
+            ResponseCode::FormErr
+        );
         let mut two_questions = sample_query(4, 1);
         two_questions[5] = 2;
         assert_eq!(
