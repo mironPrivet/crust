@@ -230,6 +230,10 @@ pub struct AppState {
     /// embedder; tests can scope a missing-feature gate to one router
     /// instead of poisoning the process-global `OnceLock` for siblings.
     pub listener_gate: Option<crate::ListenerGate>,
+    /// Live top-level inbound surface (ports, allow-lan, bind-address,
+    /// LAN ACL, skip-auth) installed by the embedder; see
+    /// [`crate::inbound`].
+    pub inbound: Arc<crate::inbound::InboundControl>,
 }
 
 /// Handle to the running standalone DNS server (config `dns.listen`).
@@ -2054,18 +2058,41 @@ async fn get_crust_configs(State(state): State<Arc<AppState>>) -> Json<CrustConf
 
 async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse> {
     let tun_running = tun_is_running(&state);
+    // The running inbound surface when the embedder installed one (what
+    // mihomo's `GetGeneral` reads from its listener globals); the
+    // committed document otherwise.
+    let live = state.inbound.live();
     let raw = state.raw_config.read();
     Json(ConfigResponse {
         mode: state.tunnel.mode().to_string(),
-        log_level: raw.log_level.clone().unwrap_or_else(|| "info".to_string()),
-        mixed_port: raw.mixed_port.unwrap_or(0),
-        socks_port: raw.socks_port.unwrap_or(0),
-        http_port: raw.port.unwrap_or(0),
-        redir_port: raw.redir_port.unwrap_or(0),
-        tproxy_port: raw.tproxy_port.unwrap_or(0),
-        allow_lan: raw.allow_lan.unwrap_or(false),
+        // mihomo echoes the canonical lower-case level (`log.Level()`).
+        log_level: raw
+            .log_level
+            .as_deref()
+            .map_or_else(|| "info".to_string(), str::to_ascii_lowercase),
+        mixed_port: live
+            .as_ref()
+            .map_or_else(|| raw.mixed_port.unwrap_or(0), |l| l.ports.mixed),
+        socks_port: live
+            .as_ref()
+            .map_or_else(|| raw.socks_port.unwrap_or(0), |l| l.ports.socks),
+        http_port: live
+            .as_ref()
+            .map_or_else(|| raw.port.unwrap_or(0), |l| l.ports.http),
+        redir_port: live
+            .as_ref()
+            .map_or_else(|| raw.redir_port.unwrap_or(0), |l| l.ports.redir),
+        tproxy_port: live
+            .as_ref()
+            .map_or_else(|| raw.tproxy_port.unwrap_or(0), |l| l.ports.tproxy),
+        allow_lan: live
+            .as_ref()
+            .map_or_else(|| raw.allow_lan.unwrap_or(false), |l| l.allow_lan),
         // mihomo's default is `*`.
-        bind_address: raw.bind_address.clone().unwrap_or_else(|| "*".to_string()),
+        bind_address: live.as_ref().map_or_else(
+            || raw.bind_address.clone().unwrap_or_else(|| "*".to_string()),
+            |l| l.bind_address.clone(),
+        ),
         ipv6: meow_config::effective_ipv6(raw.ipv6),
         // The live setting, as mihomo reports `UnifiedDelay.Load()`.
         unified_delay: meow_proxy::health::unified_delay(),
@@ -2080,13 +2107,21 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
             || raw.tproxy_sni.unwrap_or(false),
             |s| s.enable.unwrap_or(false),
         ),
-        skip_auth_prefixes: raw.skip_auth_prefixes.clone().filter(|p| !p.is_empty()),
-        lan_allowed_ips: raw
-            .lan_allowed_ips
-            .clone()
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| vec!["0.0.0.0/0".to_string(), "::/0".to_string()]),
-        lan_disallowed_ips: raw.lan_disallowed_ips.clone().filter(|p| !p.is_empty()),
+        skip_auth_prefixes: match &live {
+            Some(l) => l.skip_auth.clone(),
+            None => raw.skip_auth_prefixes.clone().filter(|p| !p.is_empty()),
+        },
+        lan_allowed_ips: match &live {
+            Some(l) => l.lan_allowed.clone(),
+            None => raw
+                .lan_allowed_ips
+                .clone()
+                .unwrap_or_else(|| vec!["0.0.0.0/0".to_string(), "::/0".to_string()]),
+        },
+        lan_disallowed_ips: match &live {
+            Some(l) => l.lan_disallowed.clone(),
+            None => raw.lan_disallowed_ips.clone().filter(|p| !p.is_empty()),
+        },
         authentication: raw
             .authentication
             .as_ref()
@@ -2352,6 +2387,30 @@ struct UpdateConfigRequest {
     #[serde(rename = "disable-keep-alive")]
     disable_keep_alive: Option<bool>,
     tun: Option<TunFields>,
+    /// The top-level inbound surface (mihomo `configSchema`): applied live
+    /// through [`crate::inbound`] — `PATCH /configs` rebinds the listeners
+    /// for port / allow-lan / bind-address changes and swaps the LAN ACL
+    /// and skip-auth prefixes in place. Ports keep Go's `*int` width.
+    port: Option<i64>,
+    #[serde(rename = "socks-port")]
+    socks_port: Option<i64>,
+    #[serde(rename = "redir-port")]
+    redir_port: Option<i64>,
+    #[serde(rename = "tproxy-port")]
+    tproxy_port: Option<i64>,
+    #[serde(rename = "mixed-port")]
+    mixed_port: Option<i64>,
+    #[serde(rename = "allow-lan")]
+    allow_lan: Option<bool>,
+    #[serde(rename = "bind-address")]
+    bind_address: Option<String>,
+    ipv6: Option<bool>,
+    #[serde(rename = "lan-allowed-ips")]
+    lan_allowed_ips: Option<Vec<String>>,
+    #[serde(rename = "lan-disallowed-ips")]
+    lan_disallowed_ips: Option<Vec<String>>,
+    #[serde(rename = "skip-auth-prefixes")]
+    skip_auth_prefixes: Option<Vec<String>>,
 }
 
 /// Whether `value` is a JSON integer Go's `*int` takes: no fraction, no
@@ -2442,6 +2501,28 @@ async fn update_configs(
             return msg_err(StatusCode::BAD_REQUEST, e.to_string().as_str());
         }
     }
+
+    // Prefix lists (`lan-*-ips`, `skip-auth-prefixes`): parsed up front so a
+    // defect rejects the whole PATCH before anything is applied.
+    let prefixes =
+        |key: &str, list: Option<Vec<String>>, trunc: bool| -> Result<Option<PrefixPatch>, ()> {
+            let Some(raw) = list else { return Ok(None) };
+            let nets = if trunc {
+                meow_config::parse_prefix_list(key, &raw).map_err(|_| ())?
+            } else {
+                raw.iter()
+                    .map(|p| p.parse::<ipnet::IpNet>().map_err(|_| ()))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            Ok(Some(PrefixPatch { raw, nets }))
+        };
+    let (Ok(lan_allowed), Ok(lan_disallowed), Ok(skip_auth)) = (
+        prefixes("lan-allowed-ips", body.lan_allowed_ips.take(), true),
+        prefixes("lan-disallowed-ips", body.lan_disallowed_ips.take(), true),
+        prefixes("skip-auth-prefixes", body.skip_auth_prefixes.take(), false),
+    ) else {
+        return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
+    };
 
     // Enter the shared mutation lane before applying anything: a bare
     // `raw_config.write()` here would race a concurrent PUT /configs,
@@ -2572,6 +2653,27 @@ async fn update_configs(
             (raw.tun.as_ref() != Some(&tun)).then_some(tun)
         }
     };
+    // Inbound surface (ports / allow-lan / bind-address / ACL / skip-auth /
+    // ipv6): every 400 gate above has passed, so this is the first mutation.
+    apply_inbound_patch(
+        &state,
+        InboundPatch {
+            ports: [
+                body.port,
+                body.socks_port,
+                body.redir_port,
+                body.tproxy_port,
+                body.mixed_port,
+            ],
+            allow_lan: body.allow_lan,
+            bind_address: body.bind_address.take(),
+            ipv6: body.ipv6,
+            lan_allowed,
+            lan_disallowed,
+            skip_auth,
+        },
+    )
+    .await;
     // The remaining writes share one commit shape — packaged so the TUN
     // arm can carry the identical tail inside the owned task.
     let tail = PatchTail {
@@ -2644,6 +2746,139 @@ async fn update_configs(
         return response;
     }
     finish_patch_writes(&state, tail)
+}
+
+/// The inbound-surface half of a `PATCH /configs` (mihomo `patchConfigs`).
+struct InboundPatch {
+    /// `port`, `socks-port`, `redir-port`, `tproxy-port`, `mixed-port`.
+    ports: [Option<i64>; 5],
+    allow_lan: Option<bool>,
+    bind_address: Option<String>,
+    ipv6: Option<bool>,
+    lan_allowed: Option<PrefixPatch>,
+    lan_disallowed: Option<PrefixPatch>,
+    skip_auth: Option<PrefixPatch>,
+}
+
+/// A patched CIDR list: the spellings as sent (echoed back verbatim, as
+/// Go's `netip.Prefix` keeps host bits) and their parsed form.
+struct PrefixPatch {
+    raw: Vec<String>,
+    nets: Vec<ipnet::IpNet>,
+}
+
+/// Apply the inbound keys like mihomo's `patchConfigs`: swap the ACL /
+/// skip-auth lists, flip `ipv6`, then reconcile the listeners with the
+/// requested allow-lan / bind-address / ports (a key left out keeps its
+/// running value). The committed document follows the live values so the
+/// persisted/`PUT`-merged config agrees with what `GET /configs` reports.
+async fn apply_inbound_patch(state: &AppState, patch: InboundPatch) {
+    if let Some(ipv6) = patch.ipv6 {
+        // mihomo flips `resolver.DisableIPv6`. Switching it off always
+        // sticks; switching it on must not override an explicit
+        // `dns.ipv6: false`, which is its own switch here.
+        let dns_off = state.raw_config.read().dns.as_ref().and_then(|d| d.ipv6) == Some(false);
+        if !ipv6 || !dns_off {
+            state.tunnel.resolver().set_ipv6(ipv6);
+        }
+        state.raw_config.write().ipv6 = Some(ipv6);
+        info!("ipv6 changed to {ipv6}");
+    }
+    let touches_inbound = patch.allow_lan.is_some()
+        || patch.bind_address.is_some()
+        || patch.ports.iter().any(Option::is_some);
+    let Some(handles) = state.inbound.handles() else {
+        // No embedder-installed inbounds (library use): the document is the
+        // only state there is, so a PATCH edits it.
+        let mut raw = state.raw_config.write();
+        if let Some(v) = patch.allow_lan {
+            raw.allow_lan = Some(v);
+        }
+        if let Some(v) = patch.bind_address {
+            raw.bind_address = Some(v);
+        }
+        let port = |p: Option<i64>| p.map(|p| u16::try_from(p).unwrap_or(0));
+        let [http, socks, redir, tproxy, mixed] = patch.ports;
+        if let Some(p) = port(http) {
+            raw.port = Some(p);
+        }
+        if let Some(p) = port(socks) {
+            raw.socks_port = Some(p);
+        }
+        if let Some(p) = port(redir) {
+            raw.redir_port = Some(p);
+        }
+        if let Some(p) = port(tproxy) {
+            raw.tproxy_port = Some(p);
+        }
+        if let Some(p) = port(mixed) {
+            raw.mixed_port = Some(p);
+        }
+        if let Some(n) = patch.lan_allowed {
+            raw.lan_allowed_ips = Some(n.raw);
+        }
+        if let Some(n) = patch.lan_disallowed {
+            raw.lan_disallowed_ips = Some(n.raw);
+        }
+        if let Some(n) = patch.skip_auth {
+            raw.skip_auth_prefixes = Some(n.raw);
+        }
+        return;
+    };
+    if patch.lan_allowed.is_some() || patch.lan_disallowed.is_some() {
+        handles.acl.replace(
+            patch.lan_allowed.as_ref().map(|p| p.nets.clone()),
+            patch.lan_disallowed.as_ref().map(|p| p.nets.clone()),
+        );
+    }
+    if let Some(n) = &patch.skip_auth {
+        handles.auth.set_skip_prefixes(n.nets.clone());
+    }
+    let live = state.inbound.live();
+    let mut ports_now = live.as_ref().map(|l| l.ports);
+    let mut allow_lan = live.as_ref().is_some_and(|l| l.allow_lan);
+    let mut bind_address = live.as_ref().map(|l| l.bind_address.clone());
+    if touches_inbound {
+        if let Some(v) = patch.allow_lan {
+            allow_lan = v;
+        }
+        if let Some(v) = patch.bind_address.clone() {
+            bind_address = Some(v);
+        }
+        if let (Some(rebind), Some(cur), Some(bind_address)) =
+            (&handles.rebind, ports_now, bind_address.clone())
+        {
+            let [http, socks, redir, tproxy, mixed] = patch.ports;
+            let want = crate::inbound::InboundWant {
+                allow_lan,
+                bind_address,
+                http: http.unwrap_or_else(|| i64::from(cur.http)),
+                socks: socks.unwrap_or_else(|| i64::from(cur.socks)),
+                redir: redir.unwrap_or_else(|| i64::from(cur.redir)),
+                tproxy: tproxy.unwrap_or_else(|| i64::from(cur.tproxy)),
+                mixed: mixed.unwrap_or_else(|| i64::from(cur.mixed)),
+            };
+            ports_now = Some(rebind(want).await);
+        }
+    }
+    state.inbound.update(|l| {
+        if let Some(p) = ports_now {
+            l.ports = p;
+        }
+        l.allow_lan = allow_lan;
+        if let Some(b) = bind_address {
+            l.bind_address = b;
+        }
+        if let Some(n) = patch.lan_allowed {
+            l.lan_allowed = n.raw;
+        }
+        if let Some(n) = patch.lan_disallowed {
+            l.lan_disallowed = Some(n.raw);
+        }
+        if let Some(n) = patch.skip_auth {
+            l.skip_auth = Some(n.raw);
+        }
+    });
 }
 
 /// The PATCH fields `finish_patch_writes` installs and writes into the
@@ -8980,6 +9215,7 @@ mod outbound_flush_tests {
             dns_server: Default::default(),
             ui_storage: Default::default(),
             listener_gate: None,
+            inbound: Default::default(),
             cors: Default::default(),
         })
     }
@@ -9310,6 +9546,7 @@ mod global_route_binding_tests {
             dns_server: Default::default(),
             ui_storage: Default::default(),
             listener_gate: None,
+            inbound: Default::default(),
             cors: Default::default(),
         })
     }
@@ -9684,6 +9921,7 @@ mod listener_dead_target_tests {
             dns_server: Default::default(),
             ui_storage: Default::default(),
             listener_gate: None,
+            inbound: Default::default(),
             cors: Default::default(),
         })
     }
@@ -9911,6 +10149,7 @@ mod anytls_listeners_api_tests {
             dns_server: Default::default(),
             ui_storage: Default::default(),
             listener_gate: None,
+            inbound: Default::default(),
             cors: Default::default(),
         })
     }

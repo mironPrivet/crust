@@ -38,6 +38,7 @@ anyhow = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
+ipnet = { workspace = true }
 subtle = "2"
 uuid = { workspace = true }
 time = { workspace = true }

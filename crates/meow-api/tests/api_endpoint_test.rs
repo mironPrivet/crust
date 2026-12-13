@@ -64,6 +64,7 @@ fn test_state(cors: meow_config::ApiCorsConfig, secret: Option<&str>) -> Arc<App
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors,
     })
 }
@@ -1391,6 +1392,7 @@ async fn get_configs_never_echoes_controller_tls_keys() {
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     });
     let resp = create_router(state)

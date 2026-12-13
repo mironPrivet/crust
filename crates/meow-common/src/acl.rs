@@ -3,8 +3,8 @@
 //! connection (mihomo's `adapter/inbound/ipfilter` —
 //! `IsRemoteAddrDisAllowed`).
 //!
-//! The ACL is a startup snapshot: listeners hold a shared immutable copy
-//! resolved once at config load. A remote is admitted when it matches at
+//! Listeners share one ACL resolved at config load; `PATCH /configs` swaps
+//! its lists in place ([`LanAcl::replace`]). A remote is admitted when it matches at
 //! least one allow CIDR and no deny CIDR; there are no implicit
 //! exceptions — loopback and RFC 1918 are denied whenever the resolved
 //! lists do not cover them.
@@ -18,17 +18,45 @@ use std::net::IpAddr;
 /// (`meow_config::resolve_lan_acl`): an omitted allow list becomes
 /// `0.0.0.0/0` + `::/0`, so an *explicit* `lan-allowed-ips: []` stays
 /// distinguishable and admits nobody.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct LanAcl {
+    lists: parking_lot::RwLock<AclLists>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AclLists {
     /// CIDRs a remote must match at least one of.
     allowed: Vec<IpNet>,
     /// CIDRs a remote must not match.
     denied: Vec<IpNet>,
 }
 
+impl Clone for LanAcl {
+    fn clone(&self) -> Self {
+        Self {
+            lists: parking_lot::RwLock::new(self.lists.read().clone()),
+        }
+    }
+}
+
 impl LanAcl {
     pub fn new(allowed: Vec<IpNet>, denied: Vec<IpNet>) -> Self {
-        Self { allowed, denied }
+        Self {
+            lists: parking_lot::RwLock::new(AclLists { allowed, denied }),
+        }
+    }
+
+    /// Swap both lists in place (mihomo's `SetAllowedIPs` /
+    /// `SetDisAllowedIPs` via `PATCH /configs`): every listener sharing
+    /// this ACL sees the new lists on its next accept.
+    pub fn replace(&self, allowed: Option<Vec<IpNet>>, denied: Option<Vec<IpNet>>) {
+        let mut lists = self.lists.write();
+        if let Some(allowed) = allowed {
+            lists.allowed = allowed;
+        }
+        if let Some(denied) = denied {
+            lists.denied = denied;
+        }
     }
 
     /// The accept-loop admission check: require an allow match AND no
@@ -37,7 +65,9 @@ impl LanAcl {
     /// `Unmap` in `IsRemoteAddrDisAllowed`.
     pub fn allows(&self, src_ip: IpAddr) -> bool {
         let ip = src_ip.to_canonical();
-        self.allowed.iter().any(|n| n.contains(&ip)) && !self.denied.iter().any(|n| n.contains(&ip))
+        let lists = self.lists.read();
+        lists.allowed.iter().any(|n| n.contains(&ip))
+            && !lists.denied.iter().any(|n| n.contains(&ip))
     }
 }
 
@@ -96,5 +126,21 @@ mod tests {
         let a = acl(&["0.0.0.0/0", "::/0"], &["169.254.0.0/16"]);
         assert!(a.allows("192.0.2.1".parse().unwrap()));
         assert!(!a.allows("169.254.1.1".parse().unwrap()));
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    #[test]
+    fn replace_swaps_only_the_given_lists() {
+        let a = LanAcl::new(vec!["0.0.0.0/0".parse().unwrap()], Vec::new());
+        a.replace(None, Some(vec!["10.0.0.0/8".parse().unwrap()]));
+        assert!(!a.allows("10.1.1.1".parse().unwrap()));
+        assert!(a.allows("192.0.2.1".parse().unwrap()));
+        a.replace(Some(vec!["192.0.2.0/24".parse().unwrap()]), None);
+        assert!(a.allows("192.0.2.1".parse().unwrap()));
+        assert!(!a.allows("198.51.100.1".parse().unwrap()));
     }
 }

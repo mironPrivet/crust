@@ -401,8 +401,9 @@ pub struct Resolver {
     /// background retry of a failed exchange needs an owned resolver.
     retry_self: std::sync::OnceLock<std::sync::Weak<Resolver>>,
     /// Whether IPv6 resolution is enabled. Driven by the top-level `ipv6`
-    /// config flag and fixed at construction time.
-    ipv6: bool,
+    /// config flag; `PATCH /configs` flips it live (mihomo's
+    /// `resolver.DisableIPv6`), see [`Resolver::set_ipv6`].
+    ipv6: std::sync::atomic::AtomicBool,
     /// Dedicated resolver built from `dns.direct-nameserver` (mihomo
     /// `DirectHostResolver`). Carried by this generation so a config swap
     /// replaces main and direct lookups together.
@@ -443,7 +444,7 @@ impl Resolver {
     pub(crate) fn response_fake_ip(&self, host: &str, qtype: u16) -> Option<IpAddr> {
         match qtype {
             1 => self.fakeip_v4.as_ref().map(|pool| pool.lookup(host)),
-            28 if self.ipv6 => self.fakeip_v6.as_ref().map(|pool| pool.lookup(host)),
+            28 if self.ipv6_enabled() => self.fakeip_v6.as_ref().map(|pool| pool.lookup(host)),
             _ => None,
         }
     }
@@ -939,7 +940,7 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             fallback_lazy_query: false,
             retry_self: std::sync::OnceLock::new(),
-            ipv6,
+            ipv6: std::sync::atomic::AtomicBool::new(ipv6),
             direct: None,
         }
     }
@@ -1236,13 +1237,23 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             fallback_lazy_query: false,
             retry_self: std::sync::OnceLock::new(),
-            ipv6,
+            ipv6: std::sync::atomic::AtomicBool::new(ipv6),
             direct: None,
         })
     }
 
     pub fn ipv6_enabled(&self) -> bool {
+        self.ipv6.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Flip IPv6 resolution live, on this generation and its
+    /// `direct-nameserver` sibling (mihomo `PATCH /configs ipv6`).
+    pub fn set_ipv6(&self, enabled: bool) {
         self.ipv6
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        if let Some(direct) = &self.direct {
+            direct.set_ipv6(enabled);
+        }
     }
 
     /// The nameserver-policy matcher built from `dns.nameserver-policy`,
@@ -1485,7 +1496,7 @@ impl Resolver {
         } else {
             host
         };
-        let required = if self.ipv6 {
+        let required = if self.ipv6_enabled() {
             QueryFamilies::BOTH
         } else {
             QueryFamilies::IPV4
@@ -1802,7 +1813,7 @@ impl Resolver {
     /// IPv6-disable short-circuit, hosts trie, fake-IP synthesis, and fresh
     /// cache entries (issue #515).
     pub(crate) fn lookup_ipv6_local<'a>(&'a self, host: &'a str) -> LocalLookup<'a> {
-        if !self.ipv6 {
+        if !self.ipv6_enabled() {
             return LocalLookup::Decided(AddressLookupResult::NoData(Negative::bare()));
         }
         if self.use_hosts {
@@ -2014,7 +2025,7 @@ impl Resolver {
         let ips: Vec<_> = ips
             .iter()
             .copied()
-            .filter(|ip| self.ipv6 || ip.is_ipv4())
+            .filter(|ip| self.ipv6_enabled() || ip.is_ipv4())
             .filter(|ip| !self.in_fake_ip_range(*ip))
             .collect();
         (!ips.is_empty()).then_some(ips)
@@ -2183,7 +2194,7 @@ impl Resolver {
             if entry.nameservers.is_empty() {
                 Self::note_empty_exclusive_pool(host);
             }
-            return query_pool_set(&entry.nameservers, host, want, self.ipv6).await;
+            return query_pool_set(&entry.nameservers, host, want, self.ipv6_enabled()).await;
         }
 
         // Domain-gate: skip primary entirely, go straight to fallback.
@@ -2204,7 +2215,7 @@ impl Resolver {
         .then(|| {
             let clients = self.fallback.clone().unwrap_or_default();
             let host = host.to_owned();
-            let ipv6 = self.ipv6;
+            let ipv6 = self.ipv6_enabled();
             tokio::spawn(async move { query_pool_set(&clients, &host, want, ipv6).await })
         });
 
@@ -2218,7 +2229,8 @@ impl Resolver {
         // Nameserver-policy lookup.
         if let Some((entry, _)) = matched {
             conn_note!(Dns, "nameserver-policy matched {host}");
-            let (set, err) = query_pool_set(&entry.nameservers, host, want, self.ipv6).await;
+            let (set, err) =
+                query_pool_set(&entry.nameservers, host, want, self.ipv6_enabled()).await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
                 if set.has_positive() {
@@ -2246,7 +2258,7 @@ impl Resolver {
 
         // Global nameservers (parallel, first-positive / first-definitive-negative).
         {
-            let (set, err) = query_pool_set(&self.main, host, want, self.ipv6).await;
+            let (set, err) = query_pool_set(&self.main, host, want, self.ipv6_enabled()).await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
                 if set.has_positive() {
@@ -2307,7 +2319,7 @@ impl Resolver {
         want: QueryFamilies,
     ) -> (Option<FamilySet>, Option<ClientError>) {
         match self.fallback.as_deref() {
-            Some(clients) => query_pool_set(clients, host, want, self.ipv6).await,
+            Some(clients) => query_pool_set(clients, host, want, self.ipv6_enabled()).await,
             None => (None, None),
         }
     }
@@ -2500,7 +2512,7 @@ impl Resolver {
             // (lookup_ipv6_local), even without an explicit fake-ip rule.
             (
                 28,
-                self.ipv6 && (self.fakeip_v6.is_some() || self.fakeip_v4.is_some()),
+                self.ipv6_enabled() && (self.fakeip_v6.is_some() || self.fakeip_v4.is_some()),
             ),
         ]
         .into_iter()

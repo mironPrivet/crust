@@ -98,6 +98,7 @@ fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<A
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     })
 }
@@ -141,6 +142,7 @@ fn test_state_with_route(raw: RawConfig, named: Vec<(&str, Arc<dyn Proxy>)>) -> 
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     })
 }
@@ -191,6 +193,7 @@ fn test_state_with_secret(secret: &str) -> Arc<AppState> {
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     })
 }
@@ -862,6 +865,7 @@ async fn external_ui_serves_static_directory() {
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     });
     let app = create_router(state);
@@ -935,6 +939,7 @@ async fn external_ui_serves_nested_dashboard_subdir() {
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     });
     let app = create_router(state);
@@ -6564,6 +6569,7 @@ mod delay_support {
             dns_server: Default::default(),
             ui_storage: Default::default(),
             listener_gate: None,
+            inbound: Default::default(),
             cors: Default::default(),
         })
     }
@@ -6626,6 +6632,7 @@ mod delay_support {
             dns_server: Default::default(),
             ui_storage: Default::default(),
             listener_gate: None,
+            inbound: Default::default(),
             cors: Default::default(),
         })
     }
@@ -8085,6 +8092,7 @@ fn test_state_with_hosts_entry() -> Arc<AppState> {
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     })
 }
@@ -8130,6 +8138,7 @@ fn dns_state_with_upstream(upstream_addr: std::net::SocketAddr) -> Arc<AppState>
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     })
 }
@@ -10681,9 +10690,8 @@ async fn put_configs_lan_acl_rejected_before_commit() {
         );
     }
 
-    // PATCH is not an ACL surface (the ACL is a startup snapshot): the
-    // keys are simply not modeled by the patch schema, so this is a
-    // no-op that leaves the committed document alone.
+    // PATCH is an ACL surface, as in mihomo (`inbound.SetAllowedIPs`): the
+    // new list replaces the committed one.
     let resp = create_router(Arc::clone(&state))
         .oneshot(
             Request::builder()
@@ -10702,8 +10710,8 @@ async fn put_configs_lan_acl_rejected_before_commit() {
         let raw = state.raw_config.read();
         assert_eq!(
             raw.lan_allowed_ips.as_deref(),
-            Some(&["10.0.0.0/8".to_string(), "fd00::/8".to_string()][..]),
-            "PATCH must not touch the committed ACL"
+            Some(&["1.2.3.0/24".to_string()][..]),
+            "PATCH replaces the committed ACL"
         );
     }
 }
@@ -14879,4 +14887,184 @@ async fn unknown_rule_provider_is_json_404_for_any_method() {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method}");
         assert_eq!(body_json(resp).await["message"], "Resource not found");
     }
+}
+
+/// `PATCH /configs` on the top-level inbound keys must show in the next
+/// `GET /configs` (mihomo reads them back from its listener/ACL globals);
+/// with no embedder-installed inbounds the committed document is the state.
+#[tokio::test]
+async fn patch_configs_inbound_keys_read_back_from_document() {
+    let state = test_state(test_raw_config());
+    let body = serde_json::json!({
+        "ipv6": true,
+        "allow-lan": true,
+        "bind-address": "127.0.0.1",
+        "lan-allowed-ips": ["10.0.0.0/8"],
+        "lan-disallowed-ips": ["10.1.0.0/16"],
+        "skip-auth-prefixes": ["127.0.0.1/8"],
+        "port": 7001,
+        "socks-port": 7002,
+        "mixed-port": 7003,
+        "redir-port": 7004,
+        "tproxy-port": 7005,
+        "log-level": "warning",
+    });
+    assert_eq!(
+        patch_configs(&state, body).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["ipv6"], true);
+    assert_eq!(json["allow-lan"], true);
+    assert_eq!(json["bind-address"], "127.0.0.1");
+    assert_eq!(json["lan-allowed-ips"], serde_json::json!(["10.0.0.0/8"]));
+    assert_eq!(
+        json["lan-disallowed-ips"],
+        serde_json::json!(["10.1.0.0/16"])
+    );
+    assert_eq!(
+        json["skip-auth-prefixes"],
+        serde_json::json!(["127.0.0.1/8"])
+    );
+    for (key, port) in [
+        ("port", 7001),
+        ("socks-port", 7002),
+        ("mixed-port", 7003),
+        ("redir-port", 7004),
+        ("tproxy-port", 7005),
+    ] {
+        assert_eq!(json[key], port, "{key}");
+    }
+    assert_eq!(json["log-level"], "warning");
+
+    // Go's `*int` takes a negative port; the listener just does not bind.
+    let resp = patch_configs(&state, serde_json::json!({"port": -1})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(get_configs_json(&state).await["port"], 0);
+    // An untouched key keeps its value; ipv6 flips back.
+    let resp = patch_configs(&state, serde_json::json!({"ipv6": false})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["ipv6"], false);
+    assert_eq!(json["mixed-port"], 7003);
+}
+
+/// `log-level` echoes mihomo's canonical lower-case spelling.
+#[tokio::test]
+async fn patch_configs_log_level_reads_back_lowercase() {
+    let state = test_state(test_raw_config());
+    let resp = patch_configs(&state, serde_json::json!({"log-level": "WARNING"})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(get_configs_json(&state).await["log-level"], "warning");
+    let resp = patch_configs(&state, serde_json::json!({"log-level": "info"})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+/// With an embedder-installed inbound surface, `PATCH /configs` swaps the
+/// LAN ACL / skip-auth lists in place, asks the rebind hook for the merged
+/// want (unmentioned keys keep their running value) and `GET /configs`
+/// reports what the hook says is bound.
+#[tokio::test]
+async fn patch_configs_drives_installed_inbounds() {
+    use meow_api::inbound::{InboundLive, InboundPorts, InboundWant, Rebind};
+    use meow_common::{AuthConfig, Credentials, LanAcl};
+
+    let state = test_state(test_raw_config());
+    let acl = Arc::new(LanAcl::new(vec!["0.0.0.0/0".parse().unwrap()], Vec::new()));
+    let auth = Arc::new(AuthConfig::new(
+        Arc::new(Credentials::new(HashMap::new())),
+        Vec::new(),
+    ));
+    let seen: Arc<std::sync::Mutex<Vec<InboundWant>>> = Default::default();
+    let rebind: Rebind = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |want| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                // The "OS" binds what was asked for, except an invalid port.
+                let port = |p: i64| u16::try_from(p).unwrap_or(0);
+                let ports = InboundPorts {
+                    http: port(want.http),
+                    socks: port(want.socks),
+                    redir: port(want.redir),
+                    tproxy: port(want.tproxy),
+                    mixed: port(want.mixed),
+                };
+                seen.lock().unwrap().push(want);
+                ports
+            })
+        })
+    };
+    state.inbound.install(
+        InboundLive {
+            ports: InboundPorts {
+                http: 0,
+                socks: 7002,
+                redir: 0,
+                tproxy: 0,
+                mixed: 7003,
+            },
+            allow_lan: false,
+            bind_address: "*".into(),
+            lan_allowed: vec!["0.0.0.0/0".into(), "::/0".into()],
+            lan_disallowed: None,
+            skip_auth: None,
+        },
+        Some(rebind),
+        Arc::clone(&acl),
+        Arc::clone(&auth),
+    );
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["socks-port"], 7002);
+    assert_eq!(json["mixed-port"], 7003);
+
+    let resp = patch_configs(
+        &state,
+        serde_json::json!({
+            "port": 7001,
+            "allow-lan": true,
+            "bind-address": "127.0.0.2",
+            "lan-allowed-ips": ["10.0.0.0/8"],
+            "lan-disallowed-ips": ["10.1.0.0/16"],
+            "skip-auth-prefixes": ["192.168.0.0/16"],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let want = &seen[0];
+        assert!(want.allow_lan);
+        assert_eq!(want.bind_address, "127.0.0.2");
+        // `port` asked for; the others keep their running value.
+        assert_eq!((want.http, want.socks, want.mixed), (7001, 7002, 7003));
+    }
+    // The ACL and skip-auth lists changed in place.
+    assert!(acl.allows("10.2.0.1".parse().unwrap()));
+    assert!(!acl.allows("10.1.0.1".parse().unwrap()));
+    assert!(!acl.allows("192.0.2.1".parse().unwrap()));
+    assert!(auth.should_skip(&"192.168.1.1".parse().unwrap()));
+    assert!(!auth.should_skip(&"10.0.0.1".parse().unwrap()));
+
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["port"], 7001);
+    assert_eq!(json["socks-port"], 7002);
+    assert_eq!(json["allow-lan"], true);
+    assert_eq!(json["bind-address"], "127.0.0.2");
+    assert_eq!(json["lan-allowed-ips"], serde_json::json!(["10.0.0.0/8"]));
+    assert_eq!(
+        json["skip-auth-prefixes"],
+        serde_json::json!(["192.168.0.0/16"])
+    );
+
+    // A patch without inbound keys does not rebind.
+    let resp = patch_configs(&state, serde_json::json!({"mode": "global"})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // A failed bind (port 0 reported back) is what GET reports.
+    let resp = patch_configs(&state, serde_json::json!({"mixed-port": 99999})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(get_configs_json(&state).await["mixed-port"], 0);
 }

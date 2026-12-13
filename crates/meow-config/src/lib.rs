@@ -9432,6 +9432,19 @@ fn parse_lan_cidr(s: &str) -> Result<ipnet::IpNet, anyhow::Error> {
         .map_err(|e| anyhow::anyhow!("'{s}': {e}"))
 }
 
+/// Parse a CIDR list the way `lan-allowed-ips` is read (`PATCH /configs`
+/// applies them live); the error names the offending element.
+pub fn parse_prefix_list(
+    key: &str,
+    entries: &[String],
+) -> Result<Vec<ipnet::IpNet>, anyhow::Error> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, s)| parse_lan_cidr(s).map_err(|e| anyhow::anyhow!("{key}[{i}]: {e}")))
+        .collect()
+}
+
 /// Resolve `lan-allowed-ips`/`lan-disallowed-ips` into the shared
 /// immutable [`meow_common::LanAcl`] the mixed/HTTP/SOCKS TCP accept
 /// loops consult (mihomo's `adapter/inbound/ipfilter`): admit = at
