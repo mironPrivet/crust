@@ -880,15 +880,46 @@ where
 {
     type Rejection = Response;
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let bytes = axum::body::Bytes::from_request(req, state)
-            .await
-            .map_err(IntoResponse::into_response)?;
-        decode_go_json(&bytes)
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        use futures::StreamExt as _;
+        // Like Go's `json.NewDecoder(r.Body).Decode`: read only until the
+        // first JSON value is complete. Bytes after it are never looked at,
+        // so a chunked body whose framing breaks after the value still
+        // decodes (Go answers 204 where buffering the whole body fails).
+        let mut stream = req.into_body().into_data_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            match serde_json::Deserializer::from_slice(&buf)
+                .into_iter::<serde_json::Value>()
+                .next()
+            {
+                // A complete first value (an incomplete one is an EOF error).
+                Some(Ok(_)) => break,
+                Some(Err(e)) if !e.is_eof() => break,
+                _ => {}
+            }
+            match stream.next().await {
+                Some(Ok(chunk)) => {
+                    if buf.len() + chunk.len() > GO_JSON_BODY_LIMIT {
+                        return Err(msg_err(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "length limit exceeded",
+                        ));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                // Out of bytes (or a read error) before a complete value.
+                Some(Err(_)) | None => break,
+            }
+        }
+        decode_go_json(&buf)
             .map(GoJson)
             .ok_or_else(|| msg_err(StatusCode::BAD_REQUEST, "Body invalid"))
     }
 }
+
+/// axum's default request-body cap, kept for the bodies `GoJson` reads.
+const GO_JSON_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 fn decode_go_json<T: serde::de::DeserializeOwned + Default>(bytes: &[u8]) -> Option<T> {
     let first = serde_json::Deserializer::from_slice(bytes)
@@ -7703,7 +7734,26 @@ async fn get_logs(
         });
     }
 
-    let stream = futures::stream::unfold(rx, move |mut rx| async move {
+    // mihomo sets the headers but only writes the response head with the
+    // first line it streams, so a plain GET stays silent until a log event
+    // passes the level filter — hold the head the same way.
+    let first = loop {
+        match rx.recv().await {
+            Ok(msg) if msg.level >= level => break Some(msg),
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => break None,
+        }
+    };
+    let Some(first) = first else {
+        return Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::empty())
+            .expect("valid log stream response");
+    };
+    let head = futures::stream::once(futures::future::ready(
+        Ok::<String, std::convert::Infallible>(format!("{}\n", log_json(&first, structured))),
+    ));
+    let tail = futures::stream::unfold(rx, move |mut rx| async move {
         loop {
             match rx.recv().await {
                 Ok(msg) if msg.level >= level => {
@@ -7722,7 +7772,7 @@ async fn get_logs(
     });
     Response::builder()
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from_stream(stream))
+        .body(Body::from_stream(futures::StreamExt::chain(head, tail)))
         .expect("valid log stream response")
 }
 

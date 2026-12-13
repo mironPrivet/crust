@@ -15095,7 +15095,9 @@ async fn put_configs_keeps_running_ipv6_and_tcp_concurrent() {
                 .unwrap(),
         )
     };
-    let resp = put("mode: global\nrules:\n  - MATCH,DIRECT\n").await.unwrap();
+    let resp = put("mode: global\nrules:\n  - MATCH,DIRECT\n")
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     let json = get_configs_json(&state).await;
     assert_eq!(json["mode"], "global");
@@ -15110,4 +15112,81 @@ async fn put_configs_keeps_running_ipv6_and_tcp_concurrent() {
     let json = get_configs_json(&state).await;
     assert_eq!(json["ipv6"], false);
     assert_eq!(json["tcp-concurrent"], true);
+}
+
+/// Go's `PUT /proxies/{name}` decodes the first JSON value of a chunked
+/// body and answers 204; the buffering extractor used to 400 when the
+/// chunked framing broke after the value (the harness sends the body
+/// without a final chunk terminator the server waits for).
+#[tokio::test]
+async fn chunked_put_body_decodes_first_json_value() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let state = test_state(RawConfig {
+        proxy_groups: Some(vec![RawProxyGroup {
+            name: "sel".into(),
+            group_type: "select".into(),
+            proxies: Some(vec!["DIRECT".into()]),
+            ..Default::default()
+        }]),
+        rules: Some(vec!["MATCH,sel".into()]),
+        ..Default::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = create_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    c.write_all(
+        format!("PUT /proxies/sel HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n12\r\n{{\"name\":\"DIRECT\"}}\r\n0\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), c.read_to_end(&mut out)).await;
+    let head = String::from_utf8_lossy(&out);
+    assert!(head.starts_with("HTTP/1.1 204"), "got: {head}");
+}
+
+/// A plain (non-WebSocket) `GET /logs` stays silent until a log event
+/// passes the level filter, as mihomo's handler writes the response head
+/// with its first streamed line: an idle stream sees no bytes.
+#[tokio::test]
+async fn plain_logs_stream_holds_head_until_first_event() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let state = test_state(test_raw_config());
+    let tx = state.log_tx.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = create_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    c.write_all(format!("GET /logs?level=info HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut buf = [0u8; 512];
+    let idle = tokio::time::timeout(std::time::Duration::from_millis(400), c.read(&mut buf)).await;
+    assert!(idle.is_err(), "no head before the first event");
+    // A below-level event does not release it either.
+    let msg = |level, text: &str| meow_api::log_stream::LogMessage {
+        level,
+        payload: text.to_string(),
+        time: time::OffsetDateTime::now_utc(),
+    };
+    tx.send(msg(meow_api::log_stream::LogLevel::Debug, "quiet"))
+        .unwrap();
+    let idle = tokio::time::timeout(std::time::Duration::from_millis(300), c.read(&mut buf)).await;
+    assert!(idle.is_err(), "below-level event must not release the head");
+    tx.send(msg(meow_api::log_stream::LogLevel::Info, "hello"))
+        .unwrap();
+    let n = tokio::time::timeout(std::time::Duration::from_secs(3), c.read(&mut buf))
+        .await
+        .expect("head after the first matching event")
+        .unwrap();
+    let text = String::from_utf8_lossy(&buf[..n]);
+    assert!(text.starts_with("HTTP/1.1 200"), "got: {text}");
 }
