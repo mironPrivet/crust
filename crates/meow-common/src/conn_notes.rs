@@ -137,10 +137,15 @@ impl ConnNotes {
 
     /// Run `fut` with `notes` as the current connection's notes. `None` runs
     /// it unchanged, so a disabled connection pays nothing per poll.
-    pub async fn scope<F: Future>(notes: Option<Self>, fut: F) -> F::Output {
+    ///
+    /// Returns the scoped future directly (an `Either`, one copy of `fut`)
+    /// instead of wrapping it in an `async fn`: the wrapper's state kept the
+    /// inner future twice (as the captured upvar and as the awaitee), which
+    /// doubled the size of every connection's task.
+    pub fn scope<F: Future>(notes: Option<Self>, fut: F) -> impl Future<Output = F::Output> {
         match notes {
-            Some(notes) => CURRENT.scope(notes, fut).await,
-            None => fut.await,
+            Some(notes) => futures::future::Either::Left(CURRENT.scope(notes, fut)),
+            None => futures::future::Either::Right(fut),
         }
     }
 }
@@ -269,6 +274,21 @@ mod tests {
         })
         .await;
         assert_eq!(notes.texts(), ["matched MATCH"]);
+    }
+
+    /// `scope` must hold the inner future once. The old `async fn` wrapper
+    /// kept it as both the captured upvar and the awaitee, doubling the
+    /// size of every connection's task.
+    #[test]
+    fn scope_does_not_duplicate_the_inner_future() {
+        let big = async {
+            let pad = [0u8; 4096];
+            tokio::task::yield_now().await;
+            std::hint::black_box(&pad);
+        };
+        let inner = std::mem::size_of_val(&big);
+        let with = std::mem::size_of_val(&ConnNotes::scope(Some(ConnNotes::new()), big));
+        assert!(with < inner + 512, "{with} B around a {inner} B future");
     }
 
     #[tokio::test]
