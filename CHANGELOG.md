@@ -8,6 +8,35 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-14 (CRUST)
+
+#### Что нового
+- Поведение ядра выровнено с оригинальным mihomo v1.19.30: ответы REST API, DNS-сервера, входящих
+  listener'ов (HTTP, SOCKS4/4a/5, mixed), правил и групп совпадают с Go-версией. Сверка шла
+  дифференциальным тестом против бинарника mihomo: 2900 случаев, расхождения в API, DNS,
+  маршрутизации, listener'ах и конфиге закрыты, остаток описан ниже.
+- Безопасность: `users:` у listener'ов `mixed`/`http`/`socks` раньше игнорировался и порт работал
+  без авторизации. Теперь авторизация включена, как в mihomo.
+- DNS: многозаписные ответы и цепочки CNAME, секции SOA/authority, флаги, TTL, `fake-ip-filter`
+  (`rule-set:`, `geosite:`), `fallback-filter` (включая `geosite`), параллельный `fallback`.
+- REST API: ключи JSON, `/group`, `/proxies`, `/providers`, `/dns/query`, WebSocket-эндпоинты,
+  `PATCH`/`PUT /configs` (в том числе смена портов и ACL без перезапуска), `/connections`
+  с `inboundName`/`inboundPort`/`remoteDestination`, `/rules` с `missCount`.
+- Конфиг: числа в кавычках, диапазоны портов listener'ов, `geoip.metadb`, `#proxy&k=v` в nameserver.
+  Конфиг с опечатками чинится в памяти и запускается (см. `docs/config-validation.md`),
+  в логе остаётся `config repaired: ...`; `strict: true` возвращает прежние отказы.
+- Группы: `load-balance` по умолчанию consistent-hashing, повтор dial до 10 раз как в Go,
+  health-check считает живым любой HTTP-ответ без `expected-status`, `disable-udp`.
+- Производительность: меньше аллокаций на горячем пути, меньше размер задачи на соединение.
+
+#### Осознанные отличия от mihomo
+- Имя хоста приводится к нижнему регистру перед выбором правила (Go сравнивает как есть).
+- SOCKS5-домен 254–255 байт отвергается, а не роняет процесс.
+- Защитные проверки на входе (огромные заголовки/URI, голый LF, `Content-Length` вместе с
+  `Transfer-Encoding`, управляющие байты, `@ / ?` в цели CONNECT) отвечают 400.
+- Невалидный конфиг запускается с исправлением, а не отказом (см. выше).
+- Типы listener'ов snell, vmess, trojan, hysteria2, tuic и др. принимаются, но не обслуживаются.
+
 ### Changed
 
 - Config repair instead of refusal (CF-05..CF-08): typo-level defects and configs Go
