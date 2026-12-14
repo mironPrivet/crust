@@ -38,11 +38,11 @@
 //! `client-fingerprint`). A field written in `quicParams` is applied *after*
 //! the profile and overrides its value; it is the user's explicit choice.
 
-pub use xcommon::finalmask::udp::UdpLayers;
 pub use xcommon::finalmask::params::{
-    parse_bandwidth, parse_int32_range, BbrProfile, Congestion, PortList, QuicParams, QuicTransport, QuicUdpHop,
-    UdpHopSettings,
+    parse_bandwidth, parse_int32_range, BbrProfile, Congestion, PortList, QuicParams,
+    QuicTransport, QuicUdpHop, UdpHopSettings,
 };
+pub use xcommon::finalmask::udp::UdpLayers;
 
 /// The knobs of one client connection that `quicParams` sets. `None` leaves
 /// crust's default alone.
@@ -403,16 +403,22 @@ mod tests {
         std::fs::write(&c, cert.cert.pem()).unwrap();
         std::fs::write(&k, cert.key_pair.serialize_pem()).unwrap();
         let mut server_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
-        server_cfg.load_cert_chain_from_pem_file(c.to_str().unwrap()).unwrap();
-        server_cfg.load_priv_key_from_pem_file(k.to_str().unwrap()).unwrap();
+        server_cfg
+            .load_cert_chain_from_pem_file(c.to_str().unwrap())
+            .unwrap();
+        server_cfg
+            .load_priv_key_from_pem_file(k.to_str().unwrap())
+            .unwrap();
         server_cfg.set_application_protos(&[b"h3"]).unwrap();
         server_cfg.set_initial_max_data(1 << 20);
         server_cfg.set_initial_max_streams_bidi(16);
         server_cfg.set_initial_max_stream_data_bidi_remote(1 << 16);
         server_cfg.enable_dgram(true, 16, 16);
 
-        let (ca, sa): (std::net::SocketAddr, std::net::SocketAddr) =
-            ("127.0.0.1:1111".parse().unwrap(), "127.0.0.1:2222".parse().unwrap());
+        let (ca, sa): (std::net::SocketAddr, std::net::SocketAddr) = (
+            "127.0.0.1:1111".parse().unwrap(),
+            "127.0.0.1:2222".parse().unwrap(),
+        );
         let scid = quiche::ConnectionId::from_ref(&[1u8; quiche::MAX_CONN_ID_LEN]);
         let mut client =
             quiche::connect(Some("localhost"), &scid, ca, sa, &mut client_cfg).unwrap();
@@ -430,8 +436,14 @@ mod tests {
                 break;
             }
         }
-        assert!(server.is_established(), "in-memory handshake did not finish");
-        server.peer_transport_params().cloned().expect("client params")
+        assert!(
+            server.is_established(),
+            "in-memory handshake did not finish"
+        );
+        server
+            .peer_transport_params()
+            .cloned()
+            .expect("client params")
     }
 
     #[test]

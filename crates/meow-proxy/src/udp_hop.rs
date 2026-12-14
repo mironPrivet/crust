@@ -103,11 +103,7 @@ impl Schedule {
     }
 
     /// Hops if due, scheduling the next one.
-    pub fn rotate(
-        &mut self,
-        now: Instant,
-        rng: &mut impl FnMut() -> u64,
-    ) -> Option<Rotation> {
+    pub fn rotate(&mut self, now: Instant, rng: &mut impl FnMut() -> u64) -> Option<Rotation> {
         if !self.is_due(now) {
             return None;
         }
@@ -133,7 +129,11 @@ impl Schedule {
         let port_ok = from.port() == self.canonical.port()
             || (!ports.is_empty() && ports.contains(from.port()));
         let ip_ok = from.ip() == self.canonical.ip()
-            || self.settings.remote_ips.iter().any(|n| n.contains(&from.ip()));
+            || self
+                .settings
+                .remote_ips
+                .iter()
+                .any(|n| n.contains(&from.ip()));
         if port_ok && ip_ok {
             self.canonical
         } else {
@@ -161,7 +161,12 @@ impl HopSocket {
 
     /// A socket that follows `settings` towards `canonical`.
     pub fn hopping(socket: UdpSocket, settings: UdpHopSettings, canonical: SocketAddr) -> Self {
-        let hop = Schedule::new(settings, canonical, Instant::now(), &mut rand::random::<u64>);
+        let hop = Schedule::new(
+            settings,
+            canonical,
+            Instant::now(),
+            &mut rand::random::<u64>,
+        );
         Self {
             cur: socket,
             prev: None,
@@ -286,7 +291,13 @@ mod tests {
         // Due: rotates the local socket only, next draw 5 + 9 % 6 = 8.
         let now = t0 + Duration::from_secs(8);
         let r = hop.rotate(now, &mut script(&[9])).expect("due");
-        assert_eq!(r, Rotation { local: true, remote: None });
+        assert_eq!(
+            r,
+            Rotation {
+                local: true,
+                remote: None
+            }
+        );
         assert_eq!(hop.deadline(), Some(now + Duration::from_secs(8)));
         assert_eq!(hop.remote(), addr("203.0.113.1:443"));
     }
@@ -334,7 +345,12 @@ mod tests {
             "mode": "perConnRemote", "remoteIPs": ["198.51.100.0/24", "2001:db8::/32"]
         }));
         // select 0 -> the /24; host bits from the last draw (0x2a).
-        let hop = Schedule::new(cfg.clone(), addr("203.0.113.1:443"), t0, &mut script(&[0, 0, 0, 0x2a]));
+        let hop = Schedule::new(
+            cfg.clone(),
+            addr("203.0.113.1:443"),
+            t0,
+            &mut script(&[0, 0, 0, 0x2a]),
+        );
         assert_eq!(hop.remote(), addr("198.51.100.42:443"));
         // select 1 -> the v6 prefix, unusable over a v4 socket: dialled IP stays.
         let hop = Schedule::new(cfg, addr("203.0.113.1:443"), t0, &mut script(&[0, 1, 0, 1]));
@@ -352,8 +368,14 @@ mod tests {
         assert_eq!(hop.normalize_source(addr("203.0.113.1:20005")), canonical);
         assert_eq!(hop.normalize_source(addr("203.0.113.1:443")), canonical);
         // Another host, or a port outside the set, is passed through.
-        assert_eq!(hop.normalize_source(addr("198.51.100.9:20005")), addr("198.51.100.9:20005"));
-        assert_eq!(hop.normalize_source(addr("203.0.113.1:9999")), addr("203.0.113.1:9999"));
+        assert_eq!(
+            hop.normalize_source(addr("198.51.100.9:20005")),
+            addr("198.51.100.9:20005")
+        );
+        assert_eq!(
+            hop.normalize_source(addr("203.0.113.1:9999")),
+            addr("203.0.113.1:9999")
+        );
         // intervalLocal never rewrites sources.
         let local = Schedule::new(
             settings(json!({"mode": "intervalLocal", "interval": 5})),
@@ -361,7 +383,10 @@ mod tests {
             t0,
             &mut script(&[0]),
         );
-        assert_eq!(local.normalize_source(addr("203.0.113.1:20005")), addr("203.0.113.1:20005"));
+        assert_eq!(
+            local.normalize_source(addr("203.0.113.1:20005")),
+            addr("203.0.113.1:20005")
+        );
     }
 
     #[test]

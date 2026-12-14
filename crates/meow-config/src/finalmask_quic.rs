@@ -107,11 +107,15 @@ pub(crate) fn parse(
             if let Value::Object(map) = &mut value {
                 let has_up = map.keys().any(|k| k.eq_ignore_ascii_case("brutalUp"));
                 if !has_up {
-                    map.insert("brutalUp".into(), Value::from(mihomo_up_bytes.saturating_mul(8)));
+                    map.insert(
+                        "brutalUp".into(),
+                        Value::from(mihomo_up_bytes.saturating_mul(8)),
+                    );
                 }
             }
         }
-        let params = QuicParams::from_value(&value).map_err(|e| format!("finalmask.quicParams: {e}"))?;
+        let params =
+            QuicParams::from_value(&value).map_err(|e| format!("finalmask.quicParams: {e}"))?;
         for key in QuicParams::unknown_fields(&value) {
             tracing::warn!("{name}: finalmask.quicParams.{key} is not a known field, ignored");
         }
@@ -156,7 +160,9 @@ fn parse_udp_list(name: &str, fm: &Value, out: &mut FinalmaskQuic) -> Result<(),
             .map(str::to_lowercase)
             .unwrap_or_default()
     };
-    let hops: Vec<usize> = (0..list.len()).filter(|&i| kind(&list[i]) == "udphop").collect();
+    let hops: Vec<usize> = (0..list.len())
+        .filter(|&i| kind(&list[i]) == "udphop")
+        .collect();
     let salamanders = list.iter().filter(|e| kind(e) == "salamander").count();
     if hops.len() > 1 {
         return Err("finalmask.udp: duplicate udphop".into());
@@ -210,7 +216,10 @@ fn parse_salamander(settings: &Value) -> Result<UdpObfs, String> {
             if hi <= 0 {
                 None
             } else if lo <= 0 || hi > 2048 {
-                return Err("finalmask.udp salamander.packetSize: gecko: invalid min/max packet size".into());
+                return Err(
+                    "finalmask.udp salamander.packetSize: gecko: invalid min/max packet size"
+                        .into(),
+                );
             } else {
                 Some((lo as u16, hi as u16))
             }
@@ -232,7 +241,10 @@ pub(crate) fn warn_ignored(name: &str, config: &HashMap<String, Value>, transpor
         .get("udp")
         .and_then(Value::as_array)
         .is_some_and(|l| !l.is_empty());
-    let has_quic = fm.get("quicParams").or_else(|| fm.get("quic-params")).is_some();
+    let has_quic = fm
+        .get("quicParams")
+        .or_else(|| fm.get("quic-params"))
+        .is_some();
     if has_udp || has_quic {
         tracing::warn!(
             "{name}: finalmask.udp / quicParams do nothing on {transport} (no UDP path); ignored"
@@ -286,4 +298,289 @@ pub(crate) fn apply_to_xhttp_h3(
         .with_quic_params(fm.knobs)
         .with_obfs(fm.obfs)
         .with_udphop(fm.udphop))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy_parser::parse_hysteria2;
+    use meow_proxy::quic_params::Congestion;
+    use std::sync::Arc;
+
+    fn node(yaml: &str) -> HashMap<String, Value> {
+        serde_saphyr::from_str(yaml).unwrap()
+    }
+
+    const HY2: &str = "name: hy\ntype: hysteria2\nserver: 198.51.100.1\nport: 443\npassword: secret\nskip-cert-verify: true\n";
+
+    fn hy2(extra: &str) -> Result<meow_proxy::Hy2Adapter, String> {
+        let dialer: Arc<dyn meow_proxy::dialer::TcpDialer> =
+            Arc::new(meow_proxy::dialer::DirectDialer);
+        parse_hysteria2("hy", &node(&format!("{HY2}{extra}")), &dialer, None)
+    }
+
+    fn fm(yaml: &str, t: QuicTransport) -> Result<FinalmaskQuic, String> {
+        parse("n", &node(yaml), t, 0)
+    }
+
+    #[test]
+    fn quic_params_camel_and_kebab_spellings_agree() {
+        let camel = "finalmask:\n  quicParams:\n    maxIdleTimeout: 20\n    keepAlivePeriod: 6\n    initStreamReceiveWindow: 1048576\n    initConnectionReceiveWindow: 4194304\n    disablePathMTUDiscovery: true\n";
+        let kebab = "finalmask:\n  quicParams:\n    max-idle-timeout: 20\n    keep-alive-period: 6\n    initial-stream-receive-window: 1048576\n    initial-connection-receive-window: 4194304\n    disable-path-mtu-discovery: true\n";
+        let a = fm(camel, QuicTransport::Hysteria).unwrap();
+        let b = fm(kebab, QuicTransport::Hysteria).unwrap();
+        assert_eq!(a.knobs, b.knobs);
+        assert_eq!(a.knobs.max_idle_secs, Some(20));
+        assert_eq!(a.knobs.keep_alive_secs, Some(6));
+        assert_eq!(a.knobs.init_stream_window, Some(1_048_576));
+        assert_eq!(a.knobs.init_conn_window, Some(4_194_304));
+        assert_eq!(a.knobs.discover_pmtu, Some(false));
+        // `quic-params` is accepted for `quicParams`.
+        let alias = fm(
+            "finalmask:\n  quic-params:\n    maxIdleTimeout: 20\n",
+            QuicTransport::Hysteria,
+        )
+        .unwrap();
+        assert_eq!(alias.knobs.max_idle_secs, Some(20));
+    }
+
+    #[test]
+    fn quic_params_invalid_values_are_config_errors() {
+        let cases = [
+            ("maxIdleTimeout: 3", "MaxIdleTimeout"),
+            ("keepAlivePeriod: 1", "KeepAlivePeriod"),
+            ("brutalUp: 1 kbps", "BrutalUp"),
+            ("congestion: cubic", "unknown congestion"),
+            ("congestion: force-brutal", "requires up"),
+            ("bbrProfile: wild", "bbr profile"),
+        ];
+        for (field, want) in cases {
+            let yaml = format!("finalmask:\n  quicParams:\n    {field}\n");
+            for t in [QuicTransport::Hysteria, QuicTransport::XhttpH3] {
+                let err = fm(&yaml, t).unwrap_err();
+                assert!(err.contains(want), "{field}: {err}");
+            }
+        }
+        // `brutal` has no negotiation over XHTTP/3.
+        let yaml = "finalmask:\n  quicParams:\n    congestion: brutal\n";
+        assert!(fm(yaml, QuicTransport::XhttpH3).is_err());
+        assert!(fm(yaml, QuicTransport::Hysteria).is_ok());
+    }
+
+    #[test]
+    fn udphop_and_salamander_table() {
+        let ok = |udp: &str| {
+            fm(
+                &format!("finalmask:\n  udp:\n{udp}"),
+                QuicTransport::XhttpH3,
+            )
+        };
+        let sal = "    - type: salamander\n      settings:\n        password: swordfish\n";
+        let gecko = "    - type: salamander\n      settings:\n        password: swordfish\n        packetSize: 600-1200\n";
+        let hop = "    - type: udphop\n      settings:\n        mode: intervalLocal\n        interval: 5-10\n";
+
+        let r = ok(sal).unwrap();
+        assert_eq!(
+            r.obfs,
+            Some(UdpObfs {
+                password: "swordfish".into(),
+                gecko: None
+            })
+        );
+        let r = ok(gecko).unwrap();
+        assert_eq!(r.obfs.unwrap().gecko, Some((600, 1200)));
+        // Order: salamander first, udphop last.
+        let r = ok(&format!("{sal}{hop}")).unwrap();
+        let h = r.udphop.unwrap();
+        assert!(h.local && !h.remote && (h.interval_min, h.interval_max) == (5, 10));
+        assert!(r.obfs.is_some());
+
+        let errs = [
+            (format!("{hop}{sal}"), "udphop must be the last"),
+            (format!("{hop}{hop}"), "duplicate udphop"),
+            (format!("{sal}{sal}"), "duplicate salamander"),
+            ("    - type: salamander\n      settings:\n        password: abc\n".to_string(), "PSK"),
+            ("    - type: salamander\n      settings:\n        password: swordfish\n        packetSize: 100-9000\n".to_string(), "gecko"),
+            ("    - type: udphop\n      settings:\n        mode: intervalLocal\n        interval: 4\n".to_string(), "at least 5"),
+            ("    - type: udphop\n      settings:\n        mode: sideways\n".to_string(), "invalid mode"),
+        ];
+        for (udp, want) in errs {
+            let err = ok(&udp).unwrap_err();
+            assert!(err.contains(want), "{udp}: {err}");
+        }
+    }
+
+    #[test]
+    fn udphop_remote_modes_parse_with_ports_and_ips() {
+        let r = fm(
+            "finalmask:\n  udp:\n    - type: udphop\n      settings:\n        mode: intervalLocal,intervalRemote\n        interval: 5\n        remotePorts: 20000-20100,443\n        remoteIPs: [198.51.100.0/24]\n",
+            QuicTransport::XhttpH3,
+        )
+        .unwrap();
+        let h = r.udphop.unwrap();
+        assert!(h.local && h.remote && !h.remote_once);
+        assert_eq!(h.remote_ports.to_string(), "20000-20100,443");
+        assert_eq!(h.remote_ips.len(), 1);
+    }
+
+    #[test]
+    fn quic_udp_hop_native_to_hysteria_only() {
+        let y =
+            "finalmask:\n  quicParams:\n    udpHop:\n      ports: 20000-20100\n      interval: 7\n";
+        let r = fm(y, QuicTransport::Hysteria).unwrap();
+        assert_eq!(r.native_hop, Some(("20000-20100".into(), 7)));
+        let r = fm(y, QuicTransport::XhttpH3).unwrap();
+        assert!(r.native_hop.is_none());
+        let bad =
+            "finalmask:\n  quicParams:\n    udpHop:\n      ports: 20000-20100\n      interval: 2\n";
+        assert!(fm(bad, QuicTransport::Hysteria)
+            .unwrap_err()
+            .contains("at least 5"));
+    }
+
+    // -- precedence on a real hysteria2 block --------------------------------
+
+    #[test]
+    fn mihomo_windows_beat_quic_params() {
+        let a = hy2("initial-stream-receive-window: 2000000\nfinalmask:\n  quicParams:\n    initStreamReceiveWindow: 1000000\n    maxStreamReceiveWindow: 3000000\n").unwrap();
+        let w = a.config_for_test().windows;
+        // Explicit mihomo key wins; the field mihomo left unset takes quicParams.
+        assert_eq!(w.initial_stream, Some(2_000_000));
+        assert_eq!(w.max_stream, Some(3_000_000));
+        assert_eq!(w.initial_conn, None);
+        // Neither set: crust's own defaults stay (None here).
+        let b = hy2("").unwrap();
+        assert_eq!(b.config_for_test().windows, Default::default());
+    }
+
+    #[test]
+    fn mihomo_obfs_ports_and_hop_interval_beat_finalmask() {
+        let y = "obfs: salamander\nobfs-password: mihomo-pw\nports: 30000-30100\nhop-interval: 11\nfinalmask:\n  quicParams:\n    udpHop:\n      ports: 40000-40100\n      interval: 9\n  udp:\n    - type: salamander\n      settings:\n        password: finalmask-pw\n";
+        let a = hy2(y).unwrap();
+        let c = a.config_for_test();
+        assert_eq!(c.hop_ports, "30000-30100");
+        assert_eq!(c.hop_interval_min_secs, 11);
+        match c.obfs.as_ref().unwrap() {
+            meow_proxy::ObfsConfigForTest::Salamander { password } => {
+                assert_eq!(password, "mihomo-pw")
+            }
+            other => panic!("unexpected obfs {other:?}"),
+        }
+    }
+
+    #[test]
+    fn finalmask_fills_what_mihomo_left_unset() {
+        let y = "finalmask:\n  quicParams:\n    udpHop:\n      ports: 40000-40100\n      interval: 9\n  udp:\n    - type: salamander\n      settings:\n        password: finalmask-pw\n        packetSize: 600-1200\n";
+        let a = hy2(y).unwrap();
+        let c = a.config_for_test();
+        assert_eq!(c.hop_ports, "40000-40100");
+        assert_eq!((c.hop_interval_min_secs, c.hop_interval_max_secs), (9, 9));
+        assert!(matches!(
+            c.obfs,
+            Some(meow_proxy::ObfsConfigForTest::Gecko {
+                min_packet_size: 600,
+                max_packet_size: 1200,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn force_brutal_uses_mihomo_up_first_then_brutal_up() {
+        // mihomo `up` (Mbps) satisfies "force-brutal requires up".
+        let a = hy2("up: 40\nfinalmask:\n  quicParams:\n    congestion: force-brutal\n").unwrap();
+        let q = &a.config_for_test().quic;
+        assert_eq!(q.congestion, Some(Congestion::ForceBrutal));
+        assert_eq!(q.rate_cap_bytes, Some(5_000_000));
+        // Both written: mihomo's `up` wins over brutalUp.
+        let b = hy2("up: 40\nfinalmask:\n  quicParams:\n    congestion: force-brutal\n    brutalUp: 80 mbps\n").unwrap();
+        assert_eq!(b.config_for_test().quic.rate_cap_bytes, Some(5_000_000));
+        // Only brutalUp.
+        let c =
+            hy2("finalmask:\n  quicParams:\n    congestion: force-brutal\n    brutalUp: 80 mbps\n")
+                .unwrap();
+        assert_eq!(c.config_for_test().quic.rate_cap_bytes, Some(10_000_000));
+        // Plain `brutal` (the hysteria2 default) never caps: BBR + the old warning.
+        let d = hy2("up: 40\n").unwrap();
+        assert_eq!(d.config_for_test().quic.rate_cap_bytes, None);
+    }
+
+    #[test]
+    fn down_and_brutal_down_set_the_advertised_rate() {
+        let a = hy2("finalmask:\n  quicParams:\n    brutalDown: 80 mbps\n").unwrap();
+        assert_eq!(a.config_for_test().rx_bps, 10_000_000);
+        // mihomo `down` (Mbps) wins.
+        let b = hy2("down: 20\nfinalmask:\n  quicParams:\n    brutalDown: 80 mbps\n").unwrap();
+        assert_eq!(b.config_for_test().rx_bps, 2_500_000);
+    }
+
+    #[test]
+    fn hysteria2_udphop_handoff() {
+        // intervalRemote + remotePorts (no remoteIPs) rides the native hop.
+        let a = hy2("finalmask:\n  udp:\n    - type: udphop\n      settings:\n        mode: intervalRemote\n        interval: 6-9\n        remotePorts: 50000-50050\n").unwrap();
+        let c = a.config_for_test();
+        assert_eq!(c.hop_ports, "50000-50050");
+        assert_eq!((c.hop_interval_min_secs, c.hop_interval_max_secs), (6, 9));
+        assert!(c.udphop.is_none(), "fully consumed by the native hop");
+        // intervalLocal stays a socket rotation, with native ports beside it.
+        let b = hy2("ports: 30000-30010\nfinalmask:\n  udp:\n    - type: udphop\n      settings:\n        mode: intervalLocal\n        interval: 5\n").unwrap();
+        let c = b.config_for_test();
+        assert_eq!(c.hop_ports, "30000-30010");
+        assert!(c.udphop.as_ref().unwrap().local);
+    }
+
+    #[test]
+    fn unsupported_quic_params_do_not_fail_the_config() {
+        let a = hy2("finalmask:\n  quicParams:\n    bbrProfile: aggressive\n    maxIncomingStreams: 64\n    disableStatelessReset: true\n    brutalDisableLossCompensation: true\n    disableGSO: true\n").unwrap();
+        assert!(a.config_for_test().quic.is_empty());
+    }
+
+    // -- vless -----------------------------------------------------------------
+
+    #[cfg(feature = "vless")]
+    const VLESS_H3: &str = "name: v\ntype: vless\nserver: 198.51.100.1\nport: 443\nuuid: 11111111-1111-1111-1111-111111111111\ntls: true\nservername: up.example.com\nalpn: [h3]\nnetwork: xhttp\nxhttp-opts:\n  path: /up\n  mode: stream-one\n";
+
+    #[cfg(feature = "vless")]
+    fn vless(yaml: &str) -> Result<Arc<dyn meow_common::Proxy>, String> {
+        crate::proxy_parser::parse_proxy(&node(yaml), true)
+    }
+
+    #[cfg(feature = "vless")]
+    #[test]
+    fn vless_xhttp_h3_accepts_quic_params_salamander_and_udphop() {
+        let y = format!(
+            "{VLESS_H3}finalmask:\n  quicParams:\n    congestion: force-brutal\n    brutalUp: 60 mbps\n    maxIdleTimeout: 30\n    bbrProfile: aggressive\n  udp:\n    - type: salamander\n      settings:\n        password: swordfish\n        packetSize: 600-1200\n    - type: udphop\n      settings:\n        mode: intervalLocal\n        interval: 5-10\n"
+        );
+        assert!(vless(&y).is_ok());
+    }
+
+    #[cfg(feature = "vless")]
+    #[test]
+    fn vless_xhttp_h3_rejects_brutal_and_bad_masks() {
+        let cases = [
+            ("quicParams:\n    congestion: brutal\n", "force-brutal"),
+            ("quicParams:\n    maxIdleTimeout: 3\n", "MaxIdleTimeout"),
+            ("quicParams:\n    keepAlivePeriod: 1\n", "KeepAlivePeriod"),
+            ("quicParams:\n    brutalUp: 1 kbps\n", "BrutalUp"),
+            ("udp:\n    - type: udphop\n      settings:\n        mode: intervalLocal\n        interval: 4\n", "at least 5"),
+            ("udp:\n    - type: salamander\n      settings:\n        password: ab\n", "PSK"),
+        ];
+        for (body, want) in cases {
+            let err = vless(&format!("{VLESS_H3}finalmask:\n  {body}"))
+                .err()
+                .expect(body);
+            assert!(err.contains(want), "{body}: {err}");
+        }
+    }
+
+    /// No UDP path (TCP, xhttp over h2): the config still loads, with a warn.
+    #[cfg(feature = "vless")]
+    #[test]
+    fn vless_without_a_udp_path_ignores_quic_masks() {
+        let tcp = "name: v\ntype: vless\nserver: 198.51.100.1\nport: 443\nuuid: 11111111-1111-1111-1111-111111111111\ntls: true\nservername: a.example.com\nfinalmask:\n  quicParams:\n    maxIdleTimeout: 3\n  udp:\n    - type: udphop\n      settings:\n        mode: intervalLocal\n";
+        assert!(vless(tcp).is_ok(), "{:?}", vless(tcp).err());
+        let h2 = VLESS_H3.replace("alpn: [h3]\n", "alpn: [h2]\n");
+        let y = format!("{h2}finalmask:\n  udp:\n    - type: salamander\n      settings:\n        password: swordfish\n");
+        assert!(vless(&y).is_ok(), "{:?}", vless(&y).err());
+    }
 }

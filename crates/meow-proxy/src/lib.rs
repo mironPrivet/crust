@@ -47,6 +47,10 @@ pub mod quic_params;
 pub mod udp_hop;
 #[cfg(feature = "hysteria2")]
 pub use hysteria2::ReceiveWindows as Hy2ReceiveWindows;
+/// Parser tests read the resolved obfuscation back from the adapter config.
+#[cfg(feature = "hysteria2")]
+#[doc(hidden)]
+pub use hysteria2::ObfsConfig as ObfsConfigForTest;
 /// Test seam for `meow-abi` (the real Salamander/Gecko codecs).
 #[cfg(feature = "hysteria2")]
 #[doc(hidden)]

@@ -2417,7 +2417,7 @@ fn reject_unsupported_anytls_options(
 ///
 /// upstream: `adapter/outbound/hysteria2.go`
 #[cfg(feature = "hysteria2")]
-fn parse_hysteria2(
+pub(crate) fn parse_hysteria2(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
     dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,

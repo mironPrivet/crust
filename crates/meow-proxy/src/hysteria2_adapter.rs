@@ -184,6 +184,13 @@ pub struct Hy2Adapter {
 }
 
 impl Hy2Adapter {
+    /// The resolved connection config, for parser tests (precedence of the
+    /// mihomo keys over `finalmask`).
+    #[doc(hidden)]
+    pub fn config_for_test(&self) -> &crate::hysteria2::Config {
+        self.client.config()
+    }
+
     /// `dialer` is the injected `dialer-proxy` dialer, when one is
     /// configured: `Some` only for a real chain (`is_proxy()`), and the
     /// QUIC connection then rides the front's UDP association — a

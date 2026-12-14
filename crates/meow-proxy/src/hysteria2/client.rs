@@ -75,6 +75,11 @@ pub struct ReconnectableClient {
 }
 
 impl ReconnectableClient {
+    /// The connection config (for tests of what the parser produced).
+    pub(crate) fn config(&self) -> &Config {
+        &self.cfg
+    }
+
     /// `connections` is the pool width (`quic-connections`): 1 reproduces
     /// the legacy behaviour — every stream and UDP session multiplexes on
     /// one QUIC connection.
