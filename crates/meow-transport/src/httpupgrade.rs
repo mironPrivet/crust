@@ -92,9 +92,8 @@ impl Transport for HttpUpgradeLayer {
             .iter()
             .map(|(k, v)| k.len() + v.len() + 4)
             .sum();
-        let mut request = String::with_capacity(
-            64 + self.config.path.len() + host.len() + extra_cap,
-        );
+        let mut request =
+            String::with_capacity(64 + self.config.path.len() + host.len() + extra_cap);
         request.push_str("GET ");
         request.push_str(&self.config.path);
         request.push_str(" HTTP/1.1\r\nHost: ");

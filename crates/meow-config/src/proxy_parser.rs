@@ -5114,7 +5114,7 @@ fn parse_fragment_opts(
             .get("type")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-        if kind == "fragment" {
+        if kind.eq_ignore_ascii_case("fragment") {
             if found.is_some() {
                 return Err("finalmask.tcp: more than one fragment entry".into());
             }

@@ -430,7 +430,7 @@ func listCases() []listCase {
 		{"filter-anywhere", u(flt, mk, flt), "server", ""},
 		{"unknown-udp", u(`{"type":"bogus"}`), "client", ""},
 		{"no-type", u(`{"settings":{}}`), "client", ""},
-		{"type-case", u(`{"type":"MKCP-LEGACY","settings":{"header":"srtp"}}`), "client", "validate_case"},
+		{"type-case", u(`{"type":"MKCP-LEGACY","settings":{"header":"srtp"}}`), "client", ""},
 		{"settings-array", u(`{"type":"mkcp-legacy","settings":[1]}`), "client", ""},
 		{"udphop-bad-settings", u(`{"type":"udphop","settings":{"mode":"nope"}}`), "client", ""},
 		{"udphop-bad-interval", u(`{"type":"udphop","settings":{"mode":"intervalLocal","interval":2}}`), "client", ""},
@@ -528,22 +528,12 @@ func TestParamsMaskListRulesAgree(t *testing.T) {
 			}
 			// crust's own (stricter) rule set.
 			rr := Params(tc.cfg, tc.role, "xrust")
-			wantOK := !goReject && (tc.xrustOnly == "" || tc.xrustOnly == "validate_case")
+			wantOK := !goReject && tc.xrustOnly == ""
 			if rr.OK() != wantOK {
 				t.Fatalf("xrust compat: go reject=%v, rust ok=%v want %v (%s)", goReject, rr.OK(), wantOK, rr.Err())
 			}
-			if tc.xrustOnly != "" && tc.xrustOnly != "validate_case" {
+			if tc.xrustOnly != "" {
 				t.Logf("DOCUMENTED DEVIATION (%s): go accepts, crust refuses: %s", tc.xrustOnly, rr.Err())
-			}
-			// and the validate entry point (the path crust takes) follows the xrust rules
-			if tc.xrustOnly == "validate_case" {
-				v := FinalmaskValidate(tc.cfg, tc.role)
-				if v.OK() || !rr.OK() {
-					t.Fatalf("expected: params accepts the upper-case type (rr ok=%v), validate refuses (v ok=%v)", rr.OK(), v.OK())
-				}
-				t.Logf("DISAGREEMENT (Go-compatible mask type): Go lowercases `type` (LoadWithID) and accepts %q, xcommon params accepts it, "+
-					"but crust's compile_udp/compile_tcp are case-sensitive: %s", "MKCP-LEGACY", v.Err())
-				return
 			}
 			if v := FinalmaskValidate(tc.cfg, tc.role); v.OK() != wantOK && tc.name != "salamander-short-password" {
 				t.Errorf("validate ok=%v want %v (%s)", v.OK(), wantOK, v.Err())
@@ -595,6 +585,7 @@ func TestMaskTypeCaseDisagreement(t *testing.T) {
 		gaps = append(gaps, fmt.Sprintf("%s: %s", tc.name, v.Err()))
 	}
 	if len(gaps) > 0 {
-		t.Skipf("KNOWN GAP (disagreement): Go accepts a mixed-case mask type, crust's compile_tcp/compile_udp refuse it: %v", gaps)
+		t.Errorf("Go accepts a mixed-case mask type, crust refuses it: %v", gaps)
 	}
+
 }

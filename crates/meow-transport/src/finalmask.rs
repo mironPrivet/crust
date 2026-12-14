@@ -99,10 +99,13 @@ fn is_udp_only(kind: &str) -> bool {
 pub fn compile_tcp(list: &[serde_json::Value]) -> std::result::Result<TcpMasks, String> {
     let mut masks = Vec::new();
     for entry in list {
+        // Xray lowercases `type` when loading a mask.
         let kind = entry
             .get("type")
             .and_then(serde_json::Value::as_str)
-            .ok_or("finalmask.tcp entry without a type")?;
+            .ok_or("finalmask.tcp entry without a type")?
+            .to_ascii_lowercase();
+        let kind = kind.as_str();
         if kind == "fragment" {
             continue;
         }
@@ -135,10 +138,13 @@ pub fn compile_udp(
 ) -> std::result::Result<UdpLayers, String> {
     let mut layers = Vec::new();
     for entry in list {
+        // Xray lowercases `type` when loading a mask.
         let kind = entry
             .get("type")
             .and_then(serde_json::Value::as_str)
-            .ok_or("finalmask.udp entry without a type")?;
+            .ok_or("finalmask.udp entry without a type")?
+            .to_ascii_lowercase();
+        let kind = kind.as_str();
         if matches!(kind, "salamander" | "udphop") {
             continue;
         }
@@ -577,6 +583,29 @@ mod tests {
         assert_eq!(masks.masks().len(), 1);
         assert!(compile_tcp(&[serde_json::json!({"type": "lua"})]).is_err());
         assert!(compile_tcp(&[serde_json::json!({"settings": {}})]).is_err());
+    }
+
+    #[test]
+    fn mask_type_is_case_insensitive_like_xray() {
+        let tcp = serde_json::json!([
+            {"type": "FRAGMENT", "settings": {"packets": "tlshello"}},
+            {"type": "Filter", "settings": {"allowedSourceIPs": ["127.0.0.1"]}}
+        ]);
+        assert_eq!(
+            compile_tcp(tcp.as_array().unwrap()).unwrap().masks().len(),
+            1
+        );
+        let udp = serde_json::json!([
+            {"type": "SALAMANDER", "settings": {"password": "pw"}},
+            {"type": "Header-Srtp", "settings": {}}
+        ]);
+        assert_eq!(
+            compile_udp(udp.as_array().unwrap(), true)
+                .unwrap()
+                .layers
+                .len(),
+            1
+        );
     }
 
     #[test]
