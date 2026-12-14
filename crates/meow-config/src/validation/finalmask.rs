@@ -252,9 +252,7 @@ fn check_block(c: &Carrier, block: &Value) -> Result<(), String> {
         Value::Null => return Ok(()),
         Value::Object(m) => m,
         _ => {
-            return Err(
-                "finalmask must be a mapping with the keys tcp, udp and quicParams".into(),
-            )
+            return Err("finalmask must be a mapping with the keys tcp, udp and quicParams".into())
         }
     };
     check_block_keys(map)?;
@@ -278,13 +276,11 @@ pub(crate) fn check_node(
     name: &str,
     config: &HashMap<String, Value>,
 ) -> Result<(), String> {
-    let Some(block) = config.get("finalmask") else {
-        return Ok(());
-    };
-    let Some(carrier) = carrier_for(proxy_type, config) else {
-        return Ok(());
-    };
-    check_block(&carrier, block).map_err(|e| format!("{proxy_type}[{name}]: {e}"))?;
+    if let Some(block) = config.get("finalmask") {
+        if let Some(carrier) = carrier_for(proxy_type, config) {
+            check_block(&carrier, block).map_err(|e| format!("{proxy_type}[{name}]: {e}"))?;
+        }
+    }
     check_xhttp_download(proxy_type, name, config)
 }
 

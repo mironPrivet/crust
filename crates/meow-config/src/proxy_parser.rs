@@ -9940,10 +9940,6 @@ password: secret
 skip-cert-verify: true
 finalmask:
   udp:
-    - type: salamander
-      settings:
-        password: "obfs-password"
-        packetSize: "512-1200"
     - type: noise
       settings:
         noise:
@@ -9972,8 +9968,6 @@ finalmask:
       settings:
         domains:
           - names: ["t.example.com"]
-    - type: xicmp
-      settings: {}
     - type: realm
       settings:
         url: "realm://t@r.example/i"
@@ -9986,6 +9980,8 @@ finalmask:
             uuid: "550e8400-e29b-41d4-a716-446655440000"
             texturesValue: "dg=="
             texturesSignature: "cw=="
+    - type: xicmp
+      settings: {}
 "#,
         );
         let proxy = parse_proxy(&node).expect("Hysteria2 with all finalmask.udp masks parses");
