@@ -242,6 +242,58 @@ impl FragmentConfig {
         }
     }
 
+    /// The configured delay range for segment `index` (clamped to the last
+    /// entry; `0-0` when no delays are configured).
+    pub fn delay_range_for_chunk(&self, index: usize) -> FragmentRange {
+        match self.delays.len() {
+            0 => FragmentRange::default(),
+            n => self.delays[index.min(n - 1)],
+        }
+    }
+
+    /// What this config does with the caller's `write_index`-th (1-based)
+    /// write of `buf`: `None` when it goes through untouched, else the writes
+    /// that replace it, in order. Pure apart from the random lengths and
+    /// delays; [`FragmentStream`] queues exactly this plan.
+    pub fn plan_write(&self, write_index: u64, buf: &[u8]) -> Option<Vec<PlannedWrite>> {
+        if !self.applies_to_write(write_index) {
+            return None;
+        }
+        let at = |bytes: Vec<u8>, idx: usize| PlannedWrite {
+            bytes,
+            delay: self.delay_for_chunk(idx),
+            delay_range: self.delay_range_for_chunk(idx),
+        };
+        let unpaced = |bytes: Vec<u8>| PlannedWrite {
+            bytes,
+            delay: Duration::ZERO,
+            delay_range: FragmentRange::default(),
+        };
+        let mut plan = Vec::new();
+        match self.packets {
+            FragmentPackets::TlsHello => {
+                let (records, rest) = self.split_tls_hello(buf)?;
+                if self.merge_tls_hello_segments() {
+                    plan.push(unpaced(records.concat()));
+                } else {
+                    plan.extend(records.into_iter().enumerate().map(|(i, r)| at(r, i)));
+                }
+                if !rest.is_empty() {
+                    plan.push(unpaced(rest.to_vec()));
+                }
+            }
+            FragmentPackets::All | FragmentPackets::Range { .. } => {
+                plan.extend(
+                    self.split_raw(buf)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, c)| at(c, i)),
+                );
+            }
+        }
+        Some(plan)
+    }
+
     /// Inter-chunk delay for segment `index` (clamped to the last entry).
     pub fn delay_for_chunk(&self, index: usize) -> Duration {
         if self.delays.is_empty() {
@@ -254,6 +306,17 @@ impl FragmentConfig {
             Duration::from_millis(u64::from(range.random()))
         }
     }
+}
+
+/// One write [`FragmentConfig::plan_write`] decided on: the bytes, the delay
+/// drawn for after them, and the configured range the delay came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedWrite {
+    pub bytes: Vec<u8>,
+    /// Pause after `bytes` (drawn at random from `delay_range`).
+    pub delay: Duration,
+    /// The configured delay range (`0-0` when the segment has no delay).
+    pub delay_range: FragmentRange,
 }
 
 /// Composable [`Transport`] layer that wraps an underlying stream with
@@ -421,46 +484,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragmentStream<S> {
         }
 
         this.write_count = this.write_count.saturating_add(1);
-        let should_fragment = this.config.applies_to_write(this.write_count);
-
-        if should_fragment {
-            let queued = match this.config.packets {
-                FragmentPackets::TlsHello => {
-                    if let Some((records, rest)) = this.config.split_tls_hello(buf) {
-                        if this.config.merge_tls_hello_segments() {
-                            this.pending.push_back((records.concat(), Duration::ZERO));
-                        } else {
-                            for (idx, record) in records.into_iter().enumerate() {
-                                let delay = this.config.delay_for_chunk(idx);
-                                this.pending.push_back((record, delay));
-                            }
-                        }
-                        if !rest.is_empty() {
-                            this.pending.push_back((rest.to_vec(), Duration::ZERO));
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                }
-                FragmentPackets::All | FragmentPackets::Range { .. } => {
-                    for (idx, chunk) in this.config.split_raw(buf).into_iter().enumerate() {
-                        let delay = this.config.delay_for_chunk(idx);
-                        this.pending.push_back((chunk, delay));
-                    }
-                    true
+        if let Some(plan) = this.config.plan_write(this.write_count, buf) {
+            this.pending
+                .extend(plan.into_iter().map(|w| (w.bytes, w.delay)));
+            return match this.poll_drain(cx)? {
+                Poll::Ready(()) => Poll::Ready(Ok(buf.len())),
+                Poll::Pending => {
+                    this.pending_write_len = Some(buf.len());
+                    Poll::Pending
                 }
             };
-
-            if queued {
-                return match this.poll_drain(cx)? {
-                    Poll::Ready(()) => Poll::Ready(Ok(buf.len())),
-                    Poll::Pending => {
-                        this.pending_write_len = Some(buf.len());
-                        Poll::Pending
-                    }
-                };
-            }
         }
 
         Pin::new(&mut this.inner).poll_write(cx, buf)

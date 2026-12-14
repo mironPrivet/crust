@@ -313,6 +313,43 @@ impl Gecko {
     }
 }
 
+/// Seam for the `meow-abi` differential tests: the real `Salamander`/`Gecko`
+/// codecs behind a small public surface. Not part of any API.
+#[doc(hidden)]
+pub mod abi_hook {
+    use super::{gecko_packet_sizes, Obfs, ObfsConfig};
+    use std::net::SocketAddr;
+
+    pub struct AbiObfs(Obfs);
+
+    impl AbiObfs {
+        pub fn salamander(password: &str) -> Self {
+            Self(Obfs::new(&ObfsConfig::Salamander {
+                password: password.to_string(),
+            }))
+        }
+
+        /// `min`/`max` of `0` select the defaults, as in the client.
+        pub fn gecko(password: &str, min: u16, max: u16) -> Result<Self, String> {
+            let (min_packet_size, max_packet_size) = gecko_packet_sizes(min, max)?;
+            Ok(Self(Obfs::new(&ObfsConfig::Gecko {
+                password: password.to_string(),
+                min_packet_size,
+                max_packet_size,
+            })))
+        }
+
+        /// The wire datagrams carrying one QUIC datagram.
+        pub fn encode(&mut self, packet: &[u8]) -> Vec<Vec<u8>> {
+            self.0.encode(packet).datagrams().to_vec()
+        }
+
+        pub fn decode(&mut self, datagram: &[u8], from: SocketAddr) -> Option<Vec<u8>> {
+            self.0.decode(datagram, from)
+        }
+    }
+}
+
 /// Port-hopping state (hysteria2 `ports`/`hop-interval`). The server listens on
 /// a set of ports and expects the client to rotate the destination port
 /// periodically; replies may arrive from any of them, so the incoming source is

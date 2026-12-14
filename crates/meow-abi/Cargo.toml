@@ -1,0 +1,37 @@
+[package]
+name = "meow-abi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+description = "C ABI over crust's finalmask for differential tests against Go Xray-core (not part of the meow binary)"
+publish = false
+
+# Differential-test layer. Nothing depends on this crate and it is not in any
+# feature of another crate, so the release `meow` binary never links it.
+# Build the shared library with `cargo build -p meow-abi` and run the Go
+# harness in `abi_tests/` (see the header comment of `abi_tests/abi.go`).
+
+[lib]
+name = "crust_abi"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["hy2-obfs"]
+# Salamander / Gecko through crust's real hysteria2 `obfs.rs`. That module is
+# private to meow-proxy and only reachable with its `hysteria2` feature
+# (quiche + BoringSSL), hence the opt-out: without it `crust_abi_obfs_*`
+# answer `{"ok":false,...}`.
+hy2-obfs = ["dep:meow-proxy"]
+
+[dependencies]
+xcommon = { workspace = true }
+meow-transport = { workspace = true, features = ["finalmask"] }
+meow-proxy = { workspace = true, features = ["hysteria2"], optional = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+
+[lints]
+workspace = true

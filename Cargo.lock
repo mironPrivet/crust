@@ -2179,6 +2179,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "meow-abi"
+version = "0.32.0"
+dependencies = [
+ "hex",
+ "meow-proxy",
+ "meow-transport",
+ "serde_json",
+ "xcommon",
+]
+
+[[package]]
 name = "meow-api"
 version = "0.32.0"
 dependencies = [

@@ -17,6 +17,8 @@ members = [
     "crates/meow-app",
     "crates/meow-bench",
     "crates/meow-cli",
+    # Differential-test C ABI (cdylib) against Go Xray-core; nothing depends on it.
+    "crates/meow-abi",
 ]
 # Shared verbatim with xrust (canonical copy there); it has its own empty
 # `[workspace]`, so it is a path dependency, not a member. Check the copy
