@@ -102,7 +102,7 @@ sniffer:
   enable: true
   timeout: 100                    # milliseconds, default 100
   parse-pure-ip: true
-  override-destination: false
+  override-destination: true
   force-dns-mapping: false        # accepted and ignored (see divergence)
   sniff:
     TLS:
@@ -126,7 +126,7 @@ Field semantics (ordered by spec impact, not alphabetically):
 | `timeout` | integer (ms) | `100` | Hard cap on the initial `peek()` call. A client that connects and sends nothing within this window causes the sniffer to return empty-handed; the listener proceeds with the unsniffed flow. Bounds silent-client DoS — without this, every silent TCP connection pins a listener task indefinitely in `peek`. Range: 1–60000. |
 | `sniff` | map | empty | Which protocol to sniff per port. `TLS`, `HTTP`, and `QUIC` are supported — `QUIC` reads the client Initial's SNI on TUN UDP flows only (divergence 2). Unknown keys warn and are ignored. Empty `sniff` map with `enable: true` is a config error (400 equivalent at parse time). |
 | `parse-pure-ip` | bool | `true` | When `true`, sniffer runs only if `Metadata.host` is empty or parses as an `IpAddr`. When `false`, runs unconditionally. |
-| `override-destination` | bool | `false` | When `true`, a successful sniff overwrites `Metadata.host` in addition to `sniff_host`. Affects outbound TLS SNI / HTTP Host rewrites. See **Trojan cert-validation gotcha** below. |
+| `override-destination` | bool | `true` | When `true`, a successful sniff overwrites `Metadata.host` in addition to `sniff_host`. Affects outbound TLS SNI / HTTP Host rewrites. See **Trojan cert-validation gotcha** below. |
 | `force-domain` | list<glob> | empty | Domains in this list bypass `parse-pure-ip`'s "skip if already a hostname" short-circuit. Useful for domains whose Happy-Eyeballs DNS resolved locally but you still want routed by the *real* SNI seen on the wire. |
 | `skip-domain` | list<glob> | empty | Domains in this list are never sniffed even if eligible. Applied *after* extraction — if the sniffed SNI matches a `skip-domain` entry, the result is discarded and `sniff_host` is left empty. |
 | `force-dns-mapping` | bool | `false` | **Accepted and ignored.** Upstream uses it to reuse fake-ip reverse mappings when sniffing. meow-rs implements fake-ip, but the sniffer never consults its reverse table — `TunnelInner::pre_handle_metadata` already rewrites fake IPs back to their hostnames after sniffing, before the dial — so the flag is inert; parser warns once on `true` and proceeds. Divergence documented here so config compat stays. |
@@ -158,7 +158,11 @@ keeps the authority — the CDN-front contract.
 
 ### Trojan cert-validation gotcha (documented loudly)
 
-With `override-destination: false` (the default, matching upstream), a
+The default is `override-destination: true`, as in upstream's
+`DefaultRawConfig`: a successful sniff replaces `host` and clears the
+destination address (`replaceDomain`), so the outbound dials the name.
+
+With `override-destination: false` (an explicit opt-out), a
 successful sniff only populates `Metadata.sniff_host` for rule matching
 and leaves `Metadata.host` unchanged. Outbound adapters read `host` for
 their own TLS SNI — so for an IP-literal destination, Trojan will hand
@@ -166,12 +170,10 @@ the peer an IP-literal SNI (or none), which typically causes peer
 certificate validation failure unless the server cert is explicitly
 valid for that IP or `skip-cert-verify: true` is set on the proxy.
 
-**Most users who turn sniffing on also want `override-destination: true`.**
-We match upstream's `false` default to preserve config compatibility,
-but this gotcha is the #1 "why is Trojan broken after I enabled the
-sniffer" support question on the upstream tracker. If your YAML has
-`sniffer.enable: true` and any Trojan outbound, set
-`override-destination: true` unless you have a specific reason not to.
+Keep the `true` default when your YAML has `sniffer.enable: true` and
+any Trojan outbound unless you have a specific reason not to; this
+gotcha is the #1 "why is Trojan broken after I enabled the sniffer"
+support question on the upstream tracker.
 
 ### Deprecated alias: `experimental.sniff-tls-sni` / listener `enable-sni`
 

@@ -29,6 +29,7 @@ use meow_trie::DomainTrie;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
@@ -126,8 +127,9 @@ impl Store for MemoryStore {
     }
     fn put(&self, host: &str, ip: IpAddr) {
         let mut inner = self.inner.lock();
-        inner.by_host.put(SmolStr::from(host), ip);
-        inner.by_ip.put(ip, SmolStr::from(host));
+        let host = SmolStr::from(host);
+        inner.by_host.put(host.clone(), ip);
+        inner.by_ip.put(ip, host);
         // Manual cap enforcement (LRUs are unbounded — see `MemoryInner::cap`).
         // Evict the LRU pair from both directions so the two maps stay
         // consistent — bounded LRUs would evict each side independently.
@@ -548,10 +550,11 @@ impl Pool {
         })
     }
 
-    /// Lookup or allocate a fake IP for `host`. Lowercases the host before
-    /// any work — callers may pass mixed-case.
+    /// Lookup or allocate a fake IP for `host`. Normalizes the host (strips
+    /// trailing dots and lowercases ASCII) before any work — callers may pass
+    /// mixed-case or FQDN forms.
     pub fn lookup(&self, host: &str) -> IpAddr {
-        let host = host.to_ascii_lowercase();
+        let host = normalize_host(host);
         // Hold the pool mutex across BOTH the store read and the allocation
         // (mirrors upstream Go mihomo, whose `Pool.Lookup` holds `p.mux`
         // across the store read and `p.get()`). A check-then-act gap here
@@ -560,10 +563,10 @@ impl Pool {
         // cursor later wraps onto the orphaned first address, destroying
         // the host's live forward mapping via `del_by_ip` (issue #434).
         let mut inner = self.inner.lock();
-        if let Some(existing) = self.store.get_by_host(&host) {
+        if let Some(existing) = self.store.get_by_host(host.as_ref()) {
             return existing;
         }
-        self.allocate(&mut inner, &host)
+        self.allocate(&mut inner, host.as_ref())
     }
 
     /// Reverse lookup: host that `ip` was allocated to, if any. Excludes
@@ -721,6 +724,15 @@ fn addr_less(a: IpAddr, b: IpAddr) -> bool {
     }
 }
 
+fn normalize_host(host: &str) -> Cow<'_, str> {
+    let host = host.trim_end_matches('.');
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
+}
+
 fn contained_in_range(ip: IpAddr, first: IpAddr, last: IpAddr) -> bool {
     !addr_less(ip, first) && addr_less(ip, last)
 }
@@ -730,19 +742,30 @@ fn contained_in_range(ip: IpAddr, first: IpAddr, last: IpAddr) -> bool {
 // ----------------------------------------------------------------------------
 
 /// Filter mode: BlackList (default) bypasses fake-ip when the host matches;
-/// WhiteList bypasses when it does NOT match.
+/// WhiteList bypasses when it does NOT match; Rule evaluates an ordered
+/// `<rule>,<fake-ip|real-ip>` list (see [`Skipper::with_rules`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SkipperMode {
     #[default]
     BlackList,
     WhiteList,
+    Rule,
 }
+
+/// A host predicate built from a `geosite:` / `rule-set:` filter entry or a
+/// `rule` mode rule.
+pub type HostMatcher = Arc<dyn Fn(&str) -> bool + Send + Sync + 'static>;
 
 /// Decides whether a hostname should bypass fake-IP synthesis and resolve
 /// normally instead.
 pub struct Skipper {
     trie: DomainTrie<()>,
     mode: SkipperMode,
+    /// `geosite:` / `rule-set:` entries (mihomo `Skipper.Host` matchers
+    /// beyond the domain set); any hit counts as a filter match.
+    matchers: Vec<HostMatcher>,
+    /// `rule` mode: first matching rule decides; `true` = real-ip (skip).
+    rules: Vec<(HostMatcher, bool)>,
     /// `+.*` covers any single-label apex and all its subdomains.
     match_all: bool,
     /// True if no patterns were configured. WhiteList with an empty trie is
@@ -790,21 +813,50 @@ impl Skipper {
         Self {
             trie,
             mode,
+            matchers: Vec::new(),
+            rules: Vec::new(),
             match_all,
             empty,
         }
     }
 
+    /// Add `geosite:` / `rule-set:` matchers next to the plain patterns
+    /// (mihomo `parseDomain` appends one `DomainMatcher` per such entry).
+    pub fn with_matchers(mut self, matchers: Vec<HostMatcher>) -> Self {
+        if !matchers.is_empty() {
+            self.empty = false;
+        }
+        self.matchers = matchers;
+        self
+    }
+
+    /// `fake-ip-filter-mode: rule`: ordered rules, first match wins, the
+    /// bool is "real-ip" (bypass fake-ip). No match means fake-ip, and an
+    /// empty list never skips (mihomo `Skipper.ShouldSkipped`).
+    pub fn with_rules(rules: Vec<(HostMatcher, bool)>) -> Self {
+        let mut skipper = Self::new(&[], SkipperMode::Rule);
+        skipper.rules = rules;
+        skipper
+    }
+
     /// True if `host` should bypass fake-IP and go to a real resolver.
     pub fn should_skip(&self, host: &str) -> bool {
+        if self.mode == SkipperMode::Rule {
+            return self
+                .rules
+                .iter()
+                .find(|(matcher, _)| matcher(host))
+                .is_some_and(|(_, real_ip)| *real_ip);
+        }
         if self.empty {
             // Empty filter ⇒ never skip (BlackList semantics by default).
             return false;
         }
         let matched = (self.match_all && !host.trim_end_matches('.').is_empty())
-            || self.trie.search(host).is_some();
+            || self.trie.search(host).is_some()
+            || self.matchers.iter().any(|matcher| matcher(host));
         match self.mode {
-            SkipperMode::BlackList => matched,
+            SkipperMode::BlackList | SkipperMode::Rule => matched,
             SkipperMode::WhiteList => !matched,
         }
     }
@@ -822,6 +874,17 @@ mod tests {
     fn make_pool_v4() -> Pool {
         let net = IpNet::from_str("198.18.0.0/16").unwrap();
         Pool::new(net, Arc::new(MemoryStore::new(1024))).unwrap()
+    }
+
+    #[test]
+    fn lookup_normalizes_case_and_trailing_dot() {
+        let pool = make_pool_v4();
+        let ip1 = pool.lookup("Example.COM.");
+        let ip2 = pool.lookup("example.com");
+        let ip3 = pool.lookup("EXAMPLE.com..");
+        assert_eq!(ip1, ip2);
+        assert_eq!(ip2, ip3);
+        assert_eq!(pool.look_back(ip1).as_deref(), Some("example.com"));
     }
 
     #[test]

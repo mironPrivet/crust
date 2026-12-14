@@ -59,7 +59,10 @@ pub(crate) const MAX_CHAIN_HOPS: usize = 16;
 /// which reports the member the next dial takes (Selector, URLTest and
 /// Fallback deterministically; round-robin while no other dial commits in
 /// between) without advancing counters or recording group use.
-fn connection_chain(adapter: &dyn ProxyAdapter, metadata: &Metadata) -> SmallVec<[Arc<str>; 1]> {
+pub(crate) fn connection_chain(
+    adapter: &dyn ProxyAdapter,
+    metadata: &Metadata,
+) -> SmallVec<[Arc<str>; 1]> {
     let mut chain: SmallVec<[Arc<str>; 1]> = smallvec![Arc::from(adapter.name())];
     let mut next = adapter.unwrap_proxy(metadata, false);
     while let Some(hop) = next {
@@ -559,9 +562,27 @@ async fn route_inbound_tcp_scoped<C>(
                 proxy.adapter_type()
             );
             let started = std::time::Instant::now();
+            // Upstream `handleTCPConn`: a `hosts:` entry is dialed by its
+            // address — the name stays on the tracked flow as a label and
+            // the outbound is handed no host (`dialMetadata.Pure()`), so a
+            // proxy sees an IP target rather than resolving the name.
+            // Boxed: an inline `Metadata` copy (272 B) would sit in every
+            // state of this future, and thereby in every connection's task,
+            // for a case that only a `hosts:` entry produces.
+            let by_address: Option<Box<Metadata>> = (metadata.dns_mode
+                == meow_common::DnsMode::Hosts
+                && metadata.dst_ip.is_some()
+                && !metadata.host.is_empty())
+            .then(|| {
+                Box::new(Metadata {
+                    host: SmolStr::default(),
+                    ..metadata.clone()
+                })
+            });
+            let dial_metadata: &Metadata = by_address.as_deref().unwrap_or(&metadata);
             let (dial, pick) = meow_proxy::group::watch_dial_pick(with_dial_timeout(
                 proxy.name(),
-                proxy.dial_tcp(&metadata),
+                dial_with_retry(proxy.as_ref(), dial_metadata),
             ))
             .await;
             // All chained front hops resolved during the dial — release the
@@ -570,6 +591,15 @@ async fn route_inbound_tcp_scoped<C>(
             match dial {
                 Ok(mut remote) => {
                     conn_note!(Dial, "Connected in {} ms", started.elapsed().as_millis());
+                    // `/connections` `remoteDestination`: where the dial
+                    // actually landed (`conn.RemoteDestination()` — the
+                    // peer's address), else the leaf adapter's own address
+                    // host when the transport has no socket to ask.
+                    guard.counters().set_remote_destination(&remote_destination(
+                        &*remote,
+                        proxy.as_ref(),
+                        &metadata,
+                    ));
                     let up = Arc::clone(guard.counters());
                     let dn = Arc::clone(guard.counters());
                     // Re-emit any bytes the listener already read past the handshake
@@ -652,6 +682,13 @@ async fn route_inbound_tcp_scoped<C>(
                         "Failed after {} ms: {e}",
                         started.elapsed().as_millis()
                     );
+                    // mihomo's `Peek` already pulled what the client sent
+                    // while the dial retried, so its close is a FIN; bytes
+                    // still unread in the kernel would turn ours into an RST.
+                    if let Some(tcp) = inbound_tcp_view(&*conn) {
+                        let mut sink = [0u8; 4096];
+                        while matches!(tcp.try_read(&mut sink), Ok(n) if n > 0) {}
+                    }
                 }
             }
         })
@@ -659,6 +696,115 @@ async fn route_inbound_tcp_scoped<C>(
     if outcome.is_none() {
         conn_note!(Connection, "Closed by the API or a config reload");
     }
+}
+
+/// Upstream `conn.RemoteDestination()`: the peer address of the dialed
+/// socket, falling back to the host half of the adapter's own address.
+fn remote_destination(
+    remote: &dyn ProxyConn,
+    proxy: &dyn ProxyAdapter,
+    metadata: &Metadata,
+) -> String {
+    let own = remote.remote_destination();
+    if !own.is_empty() {
+        return own;
+    }
+    if let Some(peer) = remote.tcp_stream().and_then(|tcp| tcp.peer_addr().ok()) {
+        return peer.ip().to_canonical().to_string();
+    }
+    adapter_addr_host(proxy, metadata)
+}
+
+/// The host half of the leaf adapter's own address — upstream's
+/// `adapterAddr` fallback and `packetConn.RemoteDestination`.
+pub(crate) fn adapter_addr_host(proxy: &dyn ProxyAdapter, metadata: &Metadata) -> String {
+    let addr = leaf_proxy(proxy, metadata)
+        .map_or_else(|| proxy.addr().to_owned(), |leaf| leaf.addr().to_owned());
+    let host = match addr.rsplit_once(':') {
+        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => addr.as_str(),
+    };
+    host.trim_matches(|c| c == '[' || c == ']').to_owned()
+}
+
+/// mihomo `tunnel.retry`: up to 10 dial attempts, a `slowdown` back-off
+/// between them (10 ms doubling to 1 s, jittered), all inside the one
+/// `C.DefaultTCPTimeout` budget the caller's `with_dial_timeout` enforces
+/// (the deadline cuts a wait or an attempt short and the last error
+/// stands). Name-resolution failures and capability refusals stop at once
+/// (`shouldStopRetry`); everything else, including a rejected password,
+/// is retried against the same proxy.
+///
+/// Like `retry`, a failure of the last attempt still waits one more back-off
+/// before the error is returned (`s.Wait` runs after every failed attempt
+/// that is not a stop error), so a client sees the close ~0.9 s after the
+/// last dial, not at it.
+#[doc(hidden)]
+pub async fn dial_with_retry<P: ProxyAdapter + ?Sized>(
+    proxy: &P,
+    metadata: &Metadata,
+) -> meow_common::Result<Box<dyn ProxyConn>> {
+    // The first attempt succeeds in the overwhelming case. The retry loop
+    // (its error, back-off timer and log state) lives in a boxed cold
+    // future, so a first-try dial costs the caller's task a 16-byte slot
+    // instead of the loop's whole state, which the `with_dial_timeout` /
+    // `watch_dial_pick` nesting would otherwise copy several times over.
+    match proxy.dial_tcp(metadata).await {
+        Ok(conn) => Ok(conn),
+        Err(err) => Box::pin(retry_failed_dial(proxy, metadata, err)).await,
+    }
+}
+
+/// The attempts after a failed first one: the same loop as upstream
+/// `retry`, entered with the first attempt's error.
+async fn retry_failed_dial<P: ProxyAdapter + ?Sized>(
+    proxy: &P,
+    metadata: &Metadata,
+    first_err: meow_common::MeowError,
+) -> meow_common::Result<Box<dyn ProxyConn>> {
+    use meow_common::MeowError;
+    const ATTEMPTS: u32 = 10;
+    let mut attempt = 0u32;
+    let mut err = first_err;
+    loop {
+        attempt += 1;
+        if err.is_capability_error()
+            || matches!(err, MeowError::Dns(_) | MeowError::NoProxyAvailable)
+        {
+            return Err(err);
+        }
+        if attempt >= ATTEMPTS {
+            tokio::time::sleep(retry_backoff(attempt - 1)).await;
+            return Err(err);
+        }
+        debug!(
+            "{} {} dial attempt {attempt} failed: {err}",
+            metadata.conn_type,
+            metadata.remote_address()
+        );
+        tokio::time::sleep(retry_backoff(attempt - 1)).await;
+        err = match proxy.dial_tcp(metadata).await {
+            Ok(conn) => return Ok(conn),
+            Err(e) => e,
+        };
+    }
+}
+
+/// `slowdown.Backoff{Min: 10ms, Max: 1s, Factor: 2, Jitter: true}` for the
+/// zero-based `attempt`: uniform in `[min, min * 2^attempt]`, capped at max.
+fn retry_backoff(attempt: u32) -> std::time::Duration {
+    use std::time::Duration;
+    const MIN: f64 = 10.0;
+    const MAX: f64 = 1000.0;
+    let ceil = MIN * 2f64.powi(attempt as i32);
+    let unit = {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(attempt);
+        (h.finish() >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let ms = (unit * (ceil - MIN) + MIN).clamp(MIN, MAX);
+    Duration::from_secs_f64(ms / 1000.0)
 }
 
 /// The first note of an inbound flow: what arrived, from where, and the app
@@ -717,6 +863,173 @@ mod tests {
             false,
             false,
         )))
+    }
+
+    /// Upstream `adapterAddr` fallback: the host half of the adapter's
+    /// own address — `host:port`, `[v6]:port` or a bare host.
+    #[test]
+    fn adapter_addr_host_strips_the_port() {
+        struct At(&'static str);
+        #[async_trait::async_trait]
+        impl meow_common::ProxyAdapter for At {
+            fn name(&self) -> &str {
+                "at"
+            }
+            fn adapter_type(&self) -> meow_common::AdapterType {
+                meow_common::AdapterType::Socks5
+            }
+            fn addr(&self) -> &str {
+                self.0
+            }
+            fn support_udp(&self) -> bool {
+                false
+            }
+            async fn dial_tcp(&self, _m: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+                unreachable!()
+            }
+            async fn dial_udp(
+                &self,
+                _m: &Metadata,
+            ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+                unreachable!()
+            }
+            fn health(&self) -> &meow_common::ProxyHealth {
+                unreachable!()
+            }
+        }
+        let m = Metadata::default();
+        assert_eq!(adapter_addr_host(&At("127.0.0.1:1080"), &m), "127.0.0.1");
+        assert_eq!(adapter_addr_host(&At("[::1]:1080"), &m), "::1");
+        assert_eq!(adapter_addr_host(&At("proxy.example"), &m), "proxy.example");
+        assert_eq!(adapter_addr_host(&At(""), &m), "");
+    }
+
+    struct FlakyDial {
+        health: meow_common::ProxyHealth,
+        fails: usize,
+        dials: std::sync::atomic::AtomicUsize,
+        err: fn() -> meow_common::MeowError,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for FlakyDial {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Direct
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(&self, _m: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+            let n = self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < self.fails {
+                Err((self.err)())
+            } else {
+                Ok(Box::new(meow_proxy::StreamConn(Box::new(
+                    tokio::io::duplex(8).0,
+                ))))
+            }
+        }
+        async fn dial_udp(
+            &self,
+            _m: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            Err(meow_common::MeowError::UdpNotSupported)
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    #[test]
+    fn retry_backoff_stays_within_slowdown_bounds() {
+        for attempt in 0..12 {
+            for _ in 0..50 {
+                let d = retry_backoff(attempt);
+                let cap = (10u64 << attempt.min(10)).min(1000);
+                assert!(
+                    d.as_millis() >= 10 && d.as_millis() <= cap as u128 + 1,
+                    "{attempt}: {d:?}"
+                );
+            }
+        }
+    }
+
+    /// The first-try path must not carry the retry loop's state: the
+    /// future is nested inside `with_dial_timeout` and `watch_dial_pick`
+    /// in every connection's task, so each byte here is paid several times
+    /// per connection.
+    #[test]
+    fn dial_with_retry_future_stays_small() {
+        let p = FlakyDial {
+            health: Default::default(),
+            fails: 0,
+            dials: Default::default(),
+            err: || meow_common::MeowError::ProxyAuthFailed,
+        };
+        let m = metadata();
+        let fut = dial_with_retry(&p, &m);
+        let size = std::mem::size_of_val(&fut);
+        assert!(size <= 160, "dial_with_retry future is {size} B");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_retries_up_to_ten_attempts() {
+        let p = FlakyDial {
+            health: Default::default(),
+            fails: usize::MAX,
+            dials: Default::default(),
+            err: || meow_common::MeowError::ProxyAuthFailed,
+        };
+        let r = with_dial_timeout("flaky", dial_with_retry(&p, &metadata())).await;
+        assert!(r.is_err());
+        assert_eq!(p.dials.load(std::sync::atomic::Ordering::SeqCst), 10);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_retries_wait_one_last_backoff_before_failing() {
+        let p = FlakyDial {
+            health: Default::default(),
+            fails: usize::MAX,
+            dials: Default::default(),
+            err: || meow_common::MeowError::Io(std::io::ErrorKind::ConnectionRefused.into()),
+        };
+        let started = tokio::time::Instant::now();
+        assert!(dial_with_retry(&p, &metadata()).await.is_err());
+        // Ten attempts, ten back-offs: the ten-th (capped at 1 s, at least
+        // 10 ms) still runs after the last failure like mihomo's `s.Wait`.
+        let waits: u128 = started.elapsed().as_millis();
+        assert!(waits >= 10 * 10, "{waits} ms");
+        assert_eq!(p.dials.load(std::sync::atomic::Ordering::SeqCst), 10);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_recovers_from_a_flaky_upstream() {
+        let p = FlakyDial {
+            health: Default::default(),
+            fails: 3,
+            dials: Default::default(),
+            err: || meow_common::MeowError::Io(std::io::ErrorKind::ConnectionRefused.into()),
+        };
+        assert!(dial_with_retry(&p, &metadata()).await.is_ok());
+        assert_eq!(p.dials.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_failure_is_not_retried() {
+        let p = FlakyDial {
+            health: Default::default(),
+            fails: usize::MAX,
+            dials: Default::default(),
+            err: || meow_common::MeowError::Dns("no address".into()),
+        };
+        assert!(dial_with_retry(&p, &metadata()).await.is_err());
+        assert_eq!(p.dials.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -116,8 +116,11 @@ async fn socks5_connect_proxies_bytes_to_echo_server() {
         .expect("handle_socks5 task panicked");
 }
 
+/// RT-07/LS-02: mihomo ignores the method list. A lone `0x02` offered to a
+/// listener without `users:` switches on an accept-everything authenticator:
+/// `05 02`, the sub-negotiation succeeds for any credentials.
 #[tokio::test]
-async fn socks5_rejects_no_auth_when_client_does_not_offer_it() {
+async fn socks5_lone_userpass_offer_on_open_listener_is_always_valid() {
     let (server_stream, mut client_stream) = loopback_pair().await;
     let tunnel = direct_tunnel();
     let server_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -137,15 +140,76 @@ async fn socks5_rejects_no_auth_when_client_does_not_offer_it() {
     });
 
     client_stream.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
-
     let mut reply = [0u8; 2];
     client_stream.read_exact(&mut reply).await.unwrap();
-    assert_eq!(reply, [0x05, 0xFF]);
+    assert_eq!(reply, [0x05, 0x02]);
+    client_stream
+        .write_all(&[0x01, 0x03, b'b', b'o', b'b', 0x01, b'x'])
+        .await
+        .unwrap();
+    client_stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [0x01, 0x00]);
+    drop(client_stream);
 
     tokio::time::timeout(Duration::from_secs(2), handle)
         .await
         .expect("handle_socks5 task did not finish in time")
         .expect("handle_socks5 task panicked");
+}
+
+/// RT-07/LS-02: the method list is not consulted otherwise: an open listener
+/// answers `05 00` to a gssapi-only offer, an authenticating one `05 02` to a
+/// no-auth-only offer (the client then stalls in the sub-negotiation).
+#[tokio::test]
+async fn socks5_method_list_is_ignored_like_mihomo() {
+    let (server_stream, mut client_stream) = loopback_pair().await;
+    let tunnel = direct_tunnel();
+    let server_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    tokio::spawn(async move {
+        meow_listener::socks5::handle_socks5(
+            &tunnel,
+            server_stream,
+            server_addr,
+            None,
+            None,
+            "test",
+            0,
+            None,
+            None,
+        )
+        .await;
+    });
+    client_stream.write_all(&[0x05, 0x01, 0x01]).await.unwrap();
+    let mut reply = [0u8; 2];
+    client_stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [0x05, 0x00]);
+
+    let (server_stream, mut client_stream) = loopback_pair().await;
+    let tunnel = direct_tunnel();
+    let auth = AuthConfig::new(
+        Arc::new(Credentials::new(HashMap::from([(
+            "alice".to_string(),
+            "pw".to_string(),
+        )]))),
+        Vec::new(),
+    );
+    tokio::spawn(async move {
+        meow_listener::socks5::handle_socks5(
+            &tunnel,
+            server_stream,
+            "127.0.0.2:1".parse().unwrap(),
+            None,
+            Some(&auth),
+            "test",
+            0,
+            None,
+            None,
+        )
+        .await;
+    });
+    client_stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    client_stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [0x05, 0x02]);
 }
 
 #[tokio::test]
@@ -237,4 +301,179 @@ async fn socks5_rejects_invalid_utf8_auth_credentials() {
         .await
         .expect("handle_socks5 task did not finish in time")
         .expect("handle_socks5 task panicked");
+}
+
+/// Spawn `handle_socks5` over a fresh loopback pair; returns the client end.
+async fn spawn_socks5(auth: Option<AuthConfig>, src: &str) -> TcpStream {
+    let (server_stream, client_stream) = loopback_pair().await;
+    let tunnel = direct_tunnel();
+    let src: SocketAddr = src.parse().unwrap();
+    tokio::spawn(async move {
+        meow_listener::socks5::handle_socks5(
+            &tunnel,
+            server_stream,
+            src,
+            None,
+            auth.as_ref(),
+            "test",
+            0,
+            None,
+            None,
+        )
+        .await;
+    });
+    client_stream
+}
+
+fn alice_auth() -> AuthConfig {
+    AuthConfig::new(
+        Arc::new(Credentials::new(HashMap::from([(
+            "alice".to_string(),
+            "pw".to_string(),
+        )]))),
+        Vec::new(),
+    )
+}
+
+/// Read to EOF; a clean FIN (not an RST) is part of the assertion.
+async fn expect_clean_close(c: &mut TcpStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut out))
+        .await
+        .expect("connection stayed open")
+        .expect("connection was reset instead of closed");
+    out
+}
+
+/// LS-05: mihomo reads `VER CMD RSV` without checking VER or RSV, answers
+/// nothing to BIND / unknown commands (it just closes), and the pipelined
+/// bytes it never read do not turn that close into an RST.
+#[tokio::test]
+async fn socks5_unsupported_command_closes_silently_and_cleanly() {
+    for cmd in [0x02u8, 0x00, 0x09] {
+        let mut c = spawn_socks5(None, "127.0.0.1:1").await;
+        c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        c.write_all(&[0x05, cmd, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x50])
+            .await
+            .unwrap();
+        // The greeting reply, then nothing: no `05 07 ...` reply.
+        assert_eq!(expect_clean_close(&mut c).await, [0x05, 0x00], "cmd {cmd}");
+    }
+}
+
+#[tokio::test]
+async fn socks5_request_version_and_rsv_are_not_checked() {
+    let echo = spawn_echo_server().await;
+    let mut c = spawn_socks5(None, "127.0.0.1:1").await;
+    c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut greet = [0u8; 2];
+    c.read_exact(&mut greet).await.unwrap();
+    // VER=4, RSV=7: still a CONNECT.
+    let mut req = vec![0x04, 0x01, 0x07, 0x01, 127, 0, 0, 1];
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    c.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 10];
+    c.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply[..4], [0x05, 0x00, 0x00, 0x01]);
+    c.write_all(b"ping").await.unwrap();
+    let mut got = [0u8; 4];
+    c.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"ping");
+}
+
+/// LS-05: an invalid ATYP closes cleanly with no reply, also when the client
+/// pipelined bytes behind it.
+#[tokio::test]
+async fn socks5_invalid_atyp_closes_cleanly() {
+    for atyp in [0x00u8, 0x02, 0x05, 0xff] {
+        let mut c = spawn_socks5(None, "127.0.0.1:1").await;
+        c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        c.write_all(&[0x05, 0x01, 0x00, atyp, 127, 0, 0, 1, 0x00, 0x50])
+            .await
+            .unwrap();
+        assert_eq!(
+            expect_clean_close(&mut c).await,
+            [0x05, 0x00],
+            "atyp {atyp}"
+        );
+    }
+}
+
+/// A request sent without a greeting: mihomo takes the first two bytes as
+/// `VER NMETHODS`, swallows that many method bytes, answers `05 00`, then
+/// reads the rest as the request.
+#[tokio::test]
+async fn socks5_request_without_greeting_is_answered_with_method_reply() {
+    let mut c = spawn_socks5(None, "127.0.0.1:1").await;
+    c.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x50])
+        .await
+        .unwrap();
+    // nmethods=1 swallows 0x00; the next bytes `01 7f 00 00` read as
+    // VER CMD RSV ATYP=0: an unknown ATYP, closed cleanly after `05 00`.
+    assert_eq!(expect_clean_close(&mut c).await, [0x05, 0x00]);
+}
+
+/// RFC 1929 sub-negotiation as mihomo reads it: the version byte is not
+/// checked, an empty username or password is `01 01` + close.
+#[tokio::test]
+async fn socks5_userpass_subnegotiation_like_mihomo() {
+    // Bad subneg version byte, valid credentials: accepted.
+    let mut c = spawn_socks5(Some(alice_auth()), "127.0.0.2:1").await;
+    c.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+    let mut r = [0u8; 2];
+    c.read_exact(&mut r).await.unwrap();
+    assert_eq!(r, [0x05, 0x02]);
+    c.write_all(&[0x07, 0x05, b'a', b'l', b'i', b'c', b'e', 0x02, b'p', b'w'])
+        .await
+        .unwrap();
+    c.read_exact(&mut r).await.unwrap();
+    assert_eq!(r, [0x01, 0x00]);
+
+    // Empty username / empty password: `01 01` then a clean close.
+    for body in [
+        vec![0x01, 0x00],                                     // ulen 0
+        vec![0x01, 0x05, b'a', b'l', b'i', b'c', b'e', 0x00], // plen 0
+    ] {
+        let mut c = spawn_socks5(Some(alice_auth()), "127.0.0.2:1").await;
+        c.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        c.write_all(&body).await.unwrap();
+        c.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+            .await
+            .unwrap();
+        assert_eq!(
+            expect_clean_close(&mut c).await,
+            [0x05, 0x02, 0x01, 0x01],
+            "{body:?}"
+        );
+    }
+}
+
+/// LS-05: the CONNECT success reply carries the listener's local address
+/// (`rw.LocalAddr()`), not zeros.
+#[tokio::test]
+async fn socks5_connect_reply_bnd_is_the_local_address() {
+    let echo = spawn_echo_server().await;
+    let (server_stream, mut c) = loopback_pair().await;
+    let local = server_stream.local_addr().unwrap();
+    let tunnel = direct_tunnel();
+    tokio::spawn(async move {
+        meow_listener::socks5::handle_socks5(
+            &tunnel,
+            server_stream,
+            "127.0.0.1:1".parse().unwrap(),
+            None,
+            None,
+            "test",
+            0,
+            None,
+            None,
+        )
+        .await;
+    });
+    c.write_all(&socks5_connect_ipv4(echo)).await.unwrap();
+    let mut buf = [0u8; 12];
+    c.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf[2..6], [0x05, 0x00, 0x00, 0x01]);
+    assert_eq!(&buf[6..10], [127, 0, 0, 1]);
+    assert_eq!(u16::from_be_bytes([buf[10], buf[11]]), local.port());
 }

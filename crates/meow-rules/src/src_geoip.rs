@@ -27,7 +27,7 @@ pub struct SrcGeoIpRule {
 impl SrcGeoIpRule {
     pub fn new(country: &str, adapter: &str, ranges: CountryRanges) -> Self {
         Self {
-            country: country.to_uppercase().into(),
+            country: country.to_lowercase().into(),
             adapter: intern_adapter(adapter),
             ranges,
         }
@@ -59,6 +59,9 @@ impl Rule for SrcGeoIpRule {
 
     /// Same range count [`crate::geoip::GeoIpRule::size`] reports.
     fn size(&self) -> i64 {
+        if crate::geoip::is_lan_country(&self.country) {
+            return 0;
+        }
         let (v4, v6) = self.ranges.interval_counts();
         (v4 + v6) as i64
     }

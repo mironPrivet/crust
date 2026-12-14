@@ -158,7 +158,8 @@ impl WsLayer {
             .host_header
             .as_deref()
             .expect("host_header checked above");
-        let uri = format!("ws://{}{}", host, config.path);
+        let path = normalize_ws_path(&config.path);
+        let uri = format!("ws://{host}{path}");
         let early_header = config
             .early_data_header_name
             .as_deref()
@@ -200,7 +201,8 @@ impl Transport for WsLayer {
             .as_deref()
             .expect("host_header validated at WsLayer::new")
             .to_owned();
-        let uri = format!("ws://{}{}", host, self.config.path);
+        let path = normalize_ws_path(&self.config.path);
+        let uri = format!("ws://{host}{path}");
 
         // Strip any Host from extra_headers; we add it explicitly.
         let extra: Vec<(String, String)> = self
@@ -261,6 +263,16 @@ impl Transport for WsLayer {
 }
 
 // ─── Request builder ─────────────────────────────────────────────────────────
+
+/// Ensure the WebSocket request path begins with `'/'`, matching upstream
+/// `transport/vmess/websocket.go` (`if !strings.HasPrefix(uri.Path, "/")`).
+fn normalize_ws_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.starts_with('/') {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        std::borrow::Cow::Owned(format!("/{path}"))
+    }
+}
 
 fn build_request(
     uri: &str,
@@ -2052,6 +2064,14 @@ mod io_preserve_tests {
             TransportError::Io(io) => assert_eq!(io.raw_os_error(), Some(105)),
             other => panic!("io-bearing upgrade failure must surface as Io, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn normalize_ws_path_prepends_leading_slash() {
+        assert_eq!(normalize_ws_path(""), "/");
+        assert_eq!(normalize_ws_path("ws"), "/ws");
+        assert_eq!(normalize_ws_path("/ws"), "/ws");
+        assert_eq!(normalize_ws_path("/ws?ed=2048"), "/ws?ed=2048");
     }
 
     #[test]

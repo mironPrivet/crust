@@ -260,7 +260,7 @@ async function loadOverview() {
     document.querySelectorAll('#mode-selector button').forEach(b => {
       b.classList.toggle('active', b.textContent.toLowerCase() === cfg.mode);
     });
-    document.getElementById('stat-connections').textContent = conns.connections.length;
+    document.getElementById('stat-connections').textContent = (conns.connections || []).length;
     // Listeners
     const li = document.getElementById('listeners-info');
     li.innerHTML = '';
@@ -611,7 +611,7 @@ setInterval(async () => {
   if (!document.getElementById('tab-overview').classList.contains('hidden')) {
     try {
       const conns = await api('/connections');
-      document.getElementById('stat-connections').textContent = conns.connections.length;
+      document.getElementById('stat-connections').textContent = (conns.connections || []).length;
     } catch (e) {}
   }
 }, 2000);

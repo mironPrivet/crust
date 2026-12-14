@@ -12,8 +12,8 @@ use tokio::net::TcpStream;
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{debug, error, info, warn};
 
-/// TTL stamped on regular (non-fake-IP) A/AAAA answers built by this server.
-const DEFAULT_ANSWER_TTL_SECS: u32 = 60;
+/// TTL stamped on `hosts:` answers (mihomo `withHosts` hard-codes 10 s).
+const DEFAULT_ANSWER_TTL_SECS: u32 = 10;
 
 /// Hard bound on concurrent upstream-bound query tasks (issue #515).
 /// Queries decidable from local state (hosts, fake-IP, fresh cache) are
@@ -47,6 +47,95 @@ const OPT_RECORD: &[u8] = &[
     0x00, 0x00, 0x00, 0x00, // TTL: ext-rcode=0, version=0, DO=0
     0x00, 0x00, // RDLENGTH: 0
 ];
+
+/// How mihomo dresses a response, which differs per path it is built on.
+/// Header bits and the OPT record follow from it (`response_flags`,
+/// `append_opt`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Dress {
+    /// The upstream message `withResolver` hands on (and `withFakeIP`'s /
+    /// `handleMsgWithEmptyAnswer`'s synthesised replies): QR, AA forced, RD/CD
+    /// echoed, RA as the upstream set it. `Service.ServeMsg` answers an
+    /// OPT-bearing query with a fresh 1232-byte OPT.
+    Relay { ra: bool },
+    /// `r.Copy()` replies (`withHosts`, fake-IP): the request's own header
+    /// bits ride back with AA and RA forced on, and so does its OPT.
+    Local,
+    /// `ServeDNS`'s SERVFAIL on a fresh message: QR, RD, CD; no OPT.
+    Fail,
+    /// The accept-func rejections (FORMERR / NOTIMP): the request header
+    /// alone, AA and Z cleared; no question, no OPT.
+    Reject,
+}
+
+/// Where the query's OPT record sits and whether it asked for DNSSEC.
+struct RequestOpt {
+    start: usize,
+    end: usize,
+    dnssec_ok: bool,
+}
+
+/// Skip one (possibly compressed) owner name at `pos`.
+fn skip_name(data: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let len = *data.get(pos)?;
+        match len {
+            0 => return Some(pos + 1),
+            l if l & 0xC0 == 0xC0 => return (pos + 2 <= data.len()).then_some(pos + 2),
+            l if l & 0xC0 == 0 => pos += 1 + usize::from(l),
+            _ => return None,
+        }
+    }
+}
+
+/// Find the OPT record in the additional section of `query` (its question
+/// is `question_len` bytes at offset 12), without allocating.
+fn request_opt(query: &[u8], question_len: usize) -> Option<RequestOpt> {
+    let arcount = usize::from(u16::from_be_bytes([*query.get(10)?, *query.get(11)?]));
+    if arcount == 0 {
+        return None;
+    }
+    let skip = usize::from(u16::from_be_bytes([query[6], query[7]]))
+        + usize::from(u16::from_be_bytes([query[8], query[9]]));
+    let mut pos = 12 + question_len;
+    for index in 0..skip + arcount {
+        let start = pos;
+        pos = skip_name(query, pos)?;
+        let fixed = query.get(pos..pos + 10)?;
+        let rtype = u16::from_be_bytes([fixed[0], fixed[1]]);
+        let rdlen = usize::from(u16::from_be_bytes([fixed[8], fixed[9]]));
+        pos += 10 + rdlen;
+        if pos > query.len() {
+            return None;
+        }
+        if index >= skip && rtype == 41 {
+            return Some(RequestOpt {
+                start,
+                end: pos,
+                dnssec_ok: fixed[6] & 0x80 != 0,
+            });
+        }
+    }
+    None
+}
+
+/// `SetEdns0(1232, do)`: version 0, 1232-byte payload (the 2020 DNS flag day
+/// size), DO echoed, no options.
+fn relay_opt(dnssec_ok: bool) -> [u8; 11] {
+    [
+        0x00,
+        0x00,
+        0x29,
+        0x04,
+        0xD0,
+        0x00,
+        0x00,
+        if dnssec_ok { 0x80 } else { 0x00 },
+        0x00,
+        0x00,
+        0x00,
+    ]
+}
 
 /// One published resolver generation: the resolver itself plus whether
 /// the `dns:` section that produced it is enabled (issue #974). A
@@ -238,6 +327,8 @@ impl DnsServer {
         if data.len() < 12 {
             return Err("DNS packet too short".into());
         }
+        let padded = pad_truncated_qclass(data);
+        let data = padded.as_deref().unwrap_or(data);
 
         let id = u16::from_be_bytes([data[0], data[1]]);
         let flags = u16::from_be_bytes([data[2], data[3]]);
@@ -259,25 +350,31 @@ impl DnsServer {
             return Ok(Self::build_notimp(id, flags, arcount > 0));
         }
 
-        if qdcount == 0 {
-            return Err("No questions in DNS query".into());
-        }
         // The hand-rolled response builders answer exactly one question, and
         // multi-question queries are wire-legal but unsupported by essentially
         // every real resolver. Answer FORMERR instead of emitting a response
-        // whose header counts don't match its body.
+        // whose header counts don't match its body. `qdcount == 0` is the
+        // same verdict: miekg/dns `MsgAcceptFunc` rejects `Qdcount != 1`
+        // and `serveDNS` answers FORMERR (the client does not wait out a
+        // timeout).
         if qdcount != 1 {
             return Ok(Self::build_formerr(id, flags, arcount > 0));
         }
 
-        // Parse the question name
-        let (domain, qtype, question_len) = Self::parse_question(&data[12..]).map_err(|e| {
-            debug!(
-                "DNS query parse_question failed: {e} | bytes: {}",
-                hex_prefix(&data[12..], 64)
-            );
-            e
-        })?;
+        // Parse the question name. An unpackable question (truncated label,
+        // reserved label type, compression loop, name past 255 octets) is
+        // what makes miekg/dns's `req.unpack` fail — `serveDNS` answers
+        // FORMERR for it rather than dropping the datagram.
+        let (domain, qtype, question_len) = match Self::parse_question(&data[12..]) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                debug!(
+                    "DNS query parse_question failed: {e} | bytes: {}",
+                    hex_prefix(&data[12..], 64)
+                );
+                return Ok(Self::build_formerr(id, flags, arcount > 0));
+            }
+        };
         debug!(
             "DNS query: id={id:#06x} flags={flags:#06x} arcount={arcount} domain={domain} qtype={qtype}"
         );
@@ -298,7 +395,7 @@ impl DnsServer {
         // per-hop identity rewritten. We deliberately stop short of
         // fake-IP synthesis here: only address records ever get a
         // synthetic answer.
-        if qtype != 1 && qtype != 28 {
+        if (qtype != 1 && qtype != 28) || !question_name_is_utf8(&data[12..], question_len) {
             return Self::handle_generic_forward(
                 id,
                 data,
@@ -342,36 +439,18 @@ impl DnsServer {
             // over the global ipv6 toggle. Only fall through to the
             // empty-answer short-circuit below when the hosts table has no
             // matching entry at all.
-            let ip = if qtype == 1 {
-                all_ips.iter().find(|ip| ip.is_ipv4()).copied()
+            let ips = Self::hosts_family_ips(all_ips, qtype);
+            return Ok(if ips.is_empty() {
+                Self::build_noerror_empty(id, data, flags, question_len, Dress::Local)
             } else {
-                all_ips.iter().find(|ip| ip.is_ipv6()).copied()
-            };
-            return Ok(match ip {
-                Some(addr) => {
-                    // The answer hook runs on the blocking pool (it can
-                    // wait on a netlink ack); awaiting it here keeps the
-                    // ordering — the element is in before this answer is
-                    // sent.
-                    if let Some(work) = crate::answer_hook::pending(
-                        resolver,
-                        &domain,
-                        addr,
-                        std::time::Duration::from_secs(u64::from(DEFAULT_ANSWER_TTL_SECS)),
-                    ) {
-                        crate::answer_hook::run_blocking(work, charge.clone()).await;
-                    }
-                    Self::build_response(
-                        id,
-                        data,
-                        flags,
-                        question_len,
-                        qtype,
-                        addr,
-                        DEFAULT_ANSWER_TTL_SECS,
-                    )
+                // The answer hook runs on the blocking pool (it can wait on
+                // a netlink ack); awaiting it here keeps the ordering — the
+                // element is in before this answer is sent.
+                let ttl = std::time::Duration::from_secs(u64::from(DEFAULT_ANSWER_TTL_SECS));
+                if let Some(work) = crate::answer_hook::pending_all(resolver, &domain, &ips, ttl) {
+                    crate::answer_hook::run_blocking(work, charge.clone()).await;
                 }
-                None => Self::build_noerror_empty(id, data, flags, question_len),
+                Self::build_hosts_response(id, data, flags, question_len, qtype, ips)
             });
         }
 
@@ -380,7 +459,13 @@ impl DnsServer {
         // filtered anyway. This comes *after* the hosts check so a hosts
         // override for the disabled family is still honored.
         if qtype == 28 && !resolver.ipv6_enabled() {
-            return Ok(Self::build_noerror_empty(id, data, flags, question_len));
+            return Ok(Self::build_noerror_empty(
+                id,
+                data,
+                flags,
+                question_len,
+                Dress::Relay { ra: true },
+            ));
         }
 
         // Resolve using our resolver (cache + upstream + fake-IP synthesis).
@@ -401,13 +486,45 @@ impl DnsServer {
                 if let Some(work) = crate::answer_hook::pending(resolver, &domain, addr, ttl) {
                     crate::answer_hook::run_blocking(work, charge.clone()).await;
                 }
-                // Sub-second remainders round up to 1 — a 0-TTL answer means
-                // "never cache", which is stricter than the entry deserves.
-                let ttl_secs = ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32;
-                Self::build_response(id, data, flags, question_len, qtype, addr, ttl_secs)
+                // The TTL is the upstream's own, 0 included ("do not cache");
+                // the resolver floors cache hits at 1 like mihomo's `updateTTL`.
+                let ttl_secs = ttl.as_secs().min(u64::from(u32::MAX)) as u32;
+                let dress = Dress::Relay { ra: true };
+                Self::build_response(id, data, flags, question_len, qtype, addr, ttl_secs, dress)
             }
-            AddressLookupResult::NoData => Self::build_noerror_empty(id, data, flags, question_len),
-            AddressLookupResult::NxDomain => Self::build_nxdomain(id, data, flags, question_len),
+            AddressLookupResult::Local(addr, ttl) => {
+                if let Some(work) = crate::answer_hook::pending(resolver, &domain, addr, ttl) {
+                    crate::answer_hook::run_blocking(work, charge.clone()).await;
+                }
+                let ttl_secs = ttl.as_secs().min(u64::from(u32::MAX)) as u32;
+                Self::build_response(
+                    id,
+                    data,
+                    flags,
+                    question_len,
+                    qtype,
+                    addr,
+                    ttl_secs,
+                    Dress::Local,
+                )
+            }
+            AddressLookupResult::Set(set) => {
+                if let Some(work) =
+                    crate::answer_hook::pending_all(resolver, &domain, &set.ips, set.ttl)
+                {
+                    crate::answer_hook::run_blocking(work, charge.clone()).await;
+                }
+                Self::build_set_response(id, data, flags, question_len, &set)
+            }
+            AddressLookupResult::NoData(negative) => {
+                Self::build_negative(id, data, flags, question_len, false, &negative)
+            }
+            AddressLookupResult::NxDomain(negative) => {
+                Self::build_negative(id, data, flags, question_len, true, &negative)
+            }
+            AddressLookupResult::Rcode(code) => {
+                Self::build_error_rcode(id, data, flags, question_len, code)
+            }
             AddressLookupResult::Failed => Self::build_servfail(id, data, flags, question_len),
         })
     }
@@ -422,9 +539,9 @@ impl DnsServer {
     /// non-query packets (QR=1) classify as [`LocalAnswer::Drop`] — a
     /// response packet gets wire silence on both paths — non-QUERY opcodes,
     /// non-IN classes and multi-question queries get the same header-only
-    /// error answers inline, `qdcount == 0` and malformed packets classify
-    /// as [`LocalAnswer::Drop`] so garbage under flood never spends a
-    /// permit, and the hosts trie is checked BEFORE the IPv6-disable
+    /// error answers inline, `qdcount != 1` and unpackable questions get
+    /// FORMERR inline (miekg/dns `serveDNS`; no permit spent), and the
+    /// hosts trie is checked BEFORE the IPv6-disable
     /// short-circuit (a hosts entry is an explicit user override that
     /// outranks the global toggle — including for AAAA).
     ///
@@ -434,6 +551,8 @@ impl DnsServer {
         if data.len() < 12 {
             return LocalAnswer::Drop; // handle_query errs — silently dropped
         }
+        let padded = pad_truncated_qclass(data);
+        let data = padded.as_deref().unwrap_or(data);
         let id = u16::from_be_bytes([data[0], data[1]]);
         let flags = u16::from_be_bytes([data[2], data[3]]);
         let qdcount = u16::from_be_bytes([data[4], data[5]]);
@@ -451,10 +570,7 @@ impl DnsServer {
                 arcount > 0,
             )));
         }
-        if qdcount == 0 {
-            return LocalAnswer::Drop; // handle_query errs — silently dropped
-        }
-        // Same rule as handle_query: multi-question queries get FORMERR.
+        // Same rule as handle_query: `qdcount != 1` (zero included) is FORMERR.
         if qdcount != 1 {
             return LocalAnswer::Answer(LocalResponse::plain(Self::build_formerr(
                 id,
@@ -463,10 +579,13 @@ impl DnsServer {
             )));
         }
         let Ok((domain, qtype, question_len)) = Self::parse_question(&data[12..]) else {
-            // Parity with handle_query's per-error debug log — the inline
-            // path would otherwise swallow malformed questions silently.
-            debug!("DNS query: malformed question section — dropped");
-            return LocalAnswer::Drop;
+            // Parity with handle_query: an unpackable question is FORMERR.
+            debug!("DNS query: malformed question section — FORMERR");
+            return LocalAnswer::Answer(LocalResponse::plain(Self::build_formerr(
+                id,
+                flags,
+                arcount > 0,
+            )));
         };
         // Same rule as handle_query: only class IN is served.
         let qclass = u16::from_be_bytes([data[12 + question_len - 2], data[12 + question_len - 1]]);
@@ -502,7 +621,7 @@ impl DnsServer {
             });
         }
 
-        if qtype != 1 && qtype != 28 {
+        if (qtype != 1 && qtype != 28) || !question_name_is_utf8(&data[12..], question_len) {
             // Generic queries escalate to the task path — the remaining
             // gates there (record-count FORMERR, hickory-parse FORMERR,
             // BADVERS) may not even reach upstream, and they are not
@@ -518,38 +637,32 @@ impl DnsServer {
             // suppresses v6 first, which is correct for name resolution but
             // not on the wire.)
             if let Some(all_ips) = resolver.lookup_hosts_all(&domain) {
-                let ip = if qtype == 1 {
-                    all_ips.iter().find(|ip| ip.is_ipv4()).copied()
+                let ips = Self::hosts_family_ips(all_ips, qtype);
+                LocalAnswer::Answer(if ips.is_empty() {
+                    LocalResponse::plain(Self::build_noerror_empty(
+                        id,
+                        data,
+                        flags,
+                        question_len,
+                        Dress::Local,
+                    ))
                 } else {
-                    all_ips.iter().find(|ip| ip.is_ipv6()).copied()
-                };
-                LocalAnswer::Answer(match ip {
                     // The hook's `(domain, addr, ttl)` is captured for the
                     // caller to run off the loop — the response bytes are
                     // built here as usual.
-                    Some(addr) => LocalResponse {
-                        response: Self::build_response(
+                    let ttl = std::time::Duration::from_secs(u64::from(DEFAULT_ANSWER_TTL_SECS));
+                    let hook = crate::answer_hook::pending_all(resolver, &domain, &ips, ttl);
+                    LocalResponse {
+                        response: Self::build_hosts_response(
                             id,
                             data,
                             flags,
                             question_len,
                             qtype,
-                            addr,
-                            DEFAULT_ANSWER_TTL_SECS,
+                            ips,
                         ),
-                        hook: crate::answer_hook::pending(
-                            resolver,
-                            &domain,
-                            addr,
-                            std::time::Duration::from_secs(u64::from(DEFAULT_ANSWER_TTL_SECS)),
-                        ),
-                    },
-                    None => LocalResponse::plain(Self::build_noerror_empty(
-                        id,
-                        data,
-                        flags,
-                        question_len,
-                    )),
+                        hook,
+                    }
                 })
             } else if qtype == 28 && !resolver.ipv6_enabled() {
                 LocalAnswer::Answer(LocalResponse::plain(Self::build_noerror_empty(
@@ -557,6 +670,7 @@ impl DnsServer {
                     data,
                     flags,
                     question_len,
+                    Dress::Relay { ra: true },
                 )))
             } else {
                 // lookup_*_local covers the remaining local decisions:
@@ -570,8 +684,14 @@ impl DnsServer {
                 match local {
                     crate::resolver::LocalLookup::Decided(lookup) => {
                         LocalAnswer::Answer(match lookup {
-                            AddressLookupResult::Answer(addr, ttl) => {
-                                let ttl_secs = ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32;
+                            AddressLookupResult::Answer(addr, ttl)
+                            | AddressLookupResult::Local(addr, ttl) => {
+                                let ttl_secs = ttl.as_secs().min(u64::from(u32::MAX)) as u32;
+                                let dress = if matches!(lookup, AddressLookupResult::Local(..)) {
+                                    Dress::Local
+                                } else {
+                                    Dress::Relay { ra: true }
+                                };
                                 LocalResponse {
                                     response: Self::build_response(
                                         id,
@@ -581,15 +701,45 @@ impl DnsServer {
                                         qtype,
                                         addr,
                                         ttl_secs,
+                                        dress,
                                     ),
                                     hook: crate::answer_hook::pending(resolver, &domain, addr, ttl),
                                 }
                             }
-                            AddressLookupResult::NoData => LocalResponse::plain(
-                                Self::build_noerror_empty(id, data, flags, question_len),
-                            ),
-                            AddressLookupResult::NxDomain => LocalResponse::plain(
-                                Self::build_nxdomain(id, data, flags, question_len),
+                            AddressLookupResult::Set(set) => LocalResponse {
+                                response: Self::build_set_response(
+                                    id,
+                                    data,
+                                    flags,
+                                    question_len,
+                                    &set,
+                                ),
+                                hook: crate::answer_hook::pending_all(
+                                    resolver, &domain, &set.ips, set.ttl,
+                                ),
+                            },
+                            AddressLookupResult::NoData(negative) => {
+                                LocalResponse::plain(Self::build_negative(
+                                    id,
+                                    data,
+                                    flags,
+                                    question_len,
+                                    false,
+                                    &negative,
+                                ))
+                            }
+                            AddressLookupResult::NxDomain(negative) => {
+                                LocalResponse::plain(Self::build_negative(
+                                    id,
+                                    data,
+                                    flags,
+                                    question_len,
+                                    true,
+                                    &negative,
+                                ))
+                            }
+                            AddressLookupResult::Rcode(code) => LocalResponse::plain(
+                                Self::build_error_rcode(id, data, flags, question_len, code),
                             ),
                             // Local probes never yield `Failed` today (they
                             // produce `Upstream` instead); kept so a future
@@ -617,8 +767,8 @@ impl DnsServer {
     /// all travel intact so negative-cache SOAs, MX/SRV glue and upstream
     /// flag semantics (AA, and AD for clients that asked) survive the hop
     /// (issue #632). The rewrites are per-hop identity (transaction id,
-    /// opcode, question echo, RD/CD echo, EDNS), plus `recursion_available`
-    /// forced on, the RFC 6840 AD gate, hop-level TSIG/SIG stripping and
+    /// opcode, question echo, RD/CD echo, EDNS), plus AA forced on (RA stays the
+    /// upstream's), the RFC 6840 AD gate, hop-level TSIG/SIG stripping and
     /// fake-IP SVC hint stripping. Impossible declared record counts are
     /// FORMERR-ed before the hickory decode can reserve memory for them,
     /// requests hickory rejects get FORMERR, EDNS versions newer than 0
@@ -654,6 +804,18 @@ impl DnsServer {
             }
         }
 
+        if matches!(record_type, RecordType::HTTPS | RecordType::SVCB)
+            && resolver.fake_ip_answers_svc_empty(domain)
+        {
+            return Ok(Self::build_noerror_empty(
+                id,
+                query,
+                flags,
+                question_len,
+                Dress::Relay { ra: true },
+            ));
+        }
+
         // The name sent upstream is the wire-faithful `Name` hickory decoded
         // from the client's question — a label containing a literal '.'
         // byte or non-UTF-8 bytes would be re-split or mangled if the
@@ -682,9 +844,9 @@ impl DnsServer {
                 // client's values, not whatever our own forward query sent.
                 l.metadata.recursion_desired = req.metadata.recursion_desired;
                 l.metadata.checking_disabled = req.metadata.checking_disabled;
-                // This server does recursion for the client regardless of
-                // what the upstream asserted about itself.
-                l.metadata.recursion_available = true;
+                // mihomo's `withResolver` forces AA on the upstream message
+                // and leaves RA as the upstream set it.
+                l.metadata.authoritative = true;
                 // AD asserts "the data authenticated"; RFC 6840 §5.8 only
                 // lets it reach a client that asked for DNSSEC processing
                 // (AD or DO bit). Our upstream query never carries DO, so
@@ -708,6 +870,24 @@ impl DnsServer {
                 // the same way, and unrelated glue keeps its hints. The
                 // ipv6 hint additionally drops whenever the client cannot
                 // use IPv6 anyway.
+                // A fake-ip name's HTTPS/SVCB with nothing to say is mihomo's
+                // `handleMsgWithEmptyAnswer`: NOERROR, no records of any kind
+                // (not the upstream's NXDOMAIN or its SOA). Real records keep
+                // the ADR-0013 hint-stripping path below.
+                if matches!(record_type, RecordType::HTTPS | RecordType::SVCB)
+                    && l.answers.is_empty()
+                    && matches!(
+                        l.metadata.response_code,
+                        ResponseCode::NoError | ResponseCode::NXDomain
+                    )
+                    && resolver.fake_ip_active_for(domain)
+                {
+                    l.metadata.response_code = ResponseCode::NoError;
+                    l.authorities.clear();
+                    l.additionals.clear();
+                    // `handleMsgWithEmptyAnswer`: AA and RA both on.
+                    l.metadata.recursion_available = true;
+                }
                 let strip_ipv6_hint = !resolver.ipv6_enabled();
                 for rec in l
                     .answers
@@ -734,7 +914,6 @@ impl DnsServer {
                 let mut resp = Message::new(id, MessageType::Response, req.metadata.op_code);
                 resp.metadata.recursion_desired = req.metadata.recursion_desired;
                 resp.metadata.checking_disabled = req.metadata.checking_disabled;
-                resp.metadata.recursion_available = true;
                 resp.metadata.response_code = ResponseCode::ServFail;
                 resp.add_queries(req.queries.iter().cloned());
                 resp
@@ -999,22 +1178,71 @@ impl DnsServer {
         buf.extend_from_slice(&query[12..end]);
     }
 
-    /// Echo the query flags into response header bytes, preserving the
-    /// OPCODE, RD, and CD bits while setting QR=1 and RA=1.
-    fn response_flags(query_flags: u16) -> [u8; 2] {
+    /// Header flag bytes for a response, per [`Dress`] (mihomo builds each
+    /// path's message differently, so each sets a different bit set).
+    fn response_flags(query_flags: u16, dress: Dress) -> [u8; 2] {
         let hi = (query_flags >> 8) as u8;
         let lo = query_flags as u8;
-        // Byte 0: QR=1 | OPCODE(echo) | AA=0 | TC=0 | RD(echo)
-        let byte0: u8 = 0x80 | (hi & 0x79); // 0x79 = bits 6,5,4,3 (OPCODE) + bit 0 (RD)
-                                            // Byte 1: RA=1 | Z=0 | AD=0 | CD(echo) | RCODE=0
-        let byte1: u8 = 0x80 | (lo & 0x10); // 0x10 = bit 4 (CD)
-        [byte0, byte1]
+        // OPCODE bits 6..3 and RD (bit 0) are echoed everywhere.
+        let echo = hi & 0x79;
+        match dress {
+            // The upstream message handed on by `withResolver`: SetReply
+            // copies RD/CD, `Authoritative` is forced, RA stays the
+            // upstream's and AD is not relayed (see `handle_generic_forward`).
+            Dress::Relay { ra } => [0x80 | 0x04 | echo, (u8::from(ra) << 7) | (lo & 0x10)],
+            // `r.Copy()` answers (hosts, fake-IP): the request's own header
+            // bits (TC, Z, AD, CD) ride back, AA and RA are forced on.
+            Dress::Local => [0x80 | 0x04 | echo | (hi & 0x02), 0x80 | (lo & 0x70)],
+            // `ServeDNS` SERVFAIL on a fresh message: QR, RD and CD only.
+            Dress::Fail => [0x80 | echo, lo & 0x10],
+            // The accept-func rejection answers the request header itself
+            // (`setHdr` + `SetRcodeFormatError`): TC, RD, RA, AD, CD as the
+            // client sent them, AA and Z cleared.
+            Dress::Reject => [0x80 | echo | (hi & 0x02), lo & 0xB0],
+        }
     }
 
-    /// Append the EDNS0 OPT record when the query had one (ARCOUNT > 0),
-    /// bumping the `arcount` field in the previously-written header.
+    /// Append the response's EDNS0 OPT record when the query carried one,
+    /// bumping the `arcount` field in the previously-written header. What the
+    /// record looks like depends on the path, see [`Dress`].
+    fn append_opt(
+        buf: &mut Vec<u8>,
+        header_pos: usize,
+        query: &[u8],
+        question_len: usize,
+        dress: Dress,
+    ) {
+        match dress {
+            Dress::Relay { .. } => {
+                // mihomo `Service.ServeMsg`: a query with an OPT is answered
+                // with a fresh one, `SetEdns0(1232, reqOpt.Do())`.
+                if let Some(opt) = request_opt(query, question_len) {
+                    buf[header_pos + 10..header_pos + 12].copy_from_slice(&1u16.to_be_bytes());
+                    buf.extend_from_slice(&relay_opt(opt.dnssec_ok));
+                }
+            }
+            Dress::Local => {
+                // `r.Copy()` keeps the client's OPT record as it came, so
+                // `ServeMsg` adds none.
+                if let Some(opt) = request_opt(query, question_len) {
+                    buf[header_pos + 10..header_pos + 12].copy_from_slice(&1u16.to_be_bytes());
+                    buf.extend_from_slice(&query[opt.start..opt.end]);
+                }
+            }
+            // SERVFAIL and the header-only rejections keep this server's
+            // pre-existing minimal OPT (Windows stubs drop OPT-less answers
+            // to an EDNS query); mihomo sends none there.
+            Dress::Fail | Dress::Reject => {
+                if u16::from_be_bytes([query[10], query[11]]) > 0 {
+                    Self::append_opt_record(buf, header_pos);
+                }
+            }
+        }
+    }
+
+    /// Append the fixed 512-byte OPT record, bumping the `arcount` field in
+    /// the previously-written header from 0 to 1.
     fn append_opt_record(buf: &mut Vec<u8>, header_pos: usize) {
-        // Patch ARCOUNT at header_pos+10..12 from 0 to 1.
         let len = buf.len();
         buf[header_pos + 10] = 0x00;
         buf[header_pos + 11] = 0x01;
@@ -1022,6 +1250,7 @@ impl DnsServer {
         debug_assert_eq!(buf.len(), len + OPT_RECORD.len());
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_response(
         id: u16,
         query: &[u8],
@@ -1030,15 +1259,15 @@ impl DnsServer {
         qtype: u16,
         addr: std::net::IpAddr,
         ttl_secs: u32,
+        dress: Dress,
     ) -> Vec<u8> {
-        let arcount = u16::from_be_bytes([query[10], query[11]]);
         let mut response = Vec::with_capacity(512);
 
         let header_pos = response.len();
 
         // Header
         response.extend_from_slice(&id.to_be_bytes()); // ID
-        response.extend_from_slice(&Self::response_flags(flags));
+        response.extend_from_slice(&Self::response_flags(flags, dress));
         response.extend_from_slice(&[0x00, 0x01]); // QDCOUNT = 1
         response.extend_from_slice(&[0x00, 0x01]); // ANCOUNT = 1
         response.extend_from_slice(&[0x00, 0x00]); // NSCOUNT = 0
@@ -1064,21 +1293,112 @@ impl DnsServer {
             }
         }
 
-        if arcount > 0 {
-            Self::append_opt_record(&mut response, header_pos);
-        }
+        Self::append_opt(&mut response, header_pos, query, question_len, dress);
 
         response
     }
 
-    fn build_nxdomain(id: u16, query: &[u8], flags: u16, question_len: usize) -> Vec<u8> {
-        let arcount = u16::from_be_bytes([query[10], query[11]]);
+    /// Every hosts address of the queried family, in configured order
+    /// (mihomo `withHosts.handleIPs` appends one record per matching IP).
+    fn hosts_family_ips(all_ips: &[std::net::IpAddr], qtype: u16) -> crate::cache::IpList {
+        all_ips
+            .iter()
+            .copied()
+            .filter(|ip| {
+                if qtype == 1 {
+                    ip.is_ipv4()
+                } else {
+                    ip.is_ipv6()
+                }
+            })
+            .collect()
+    }
+
+    /// A `hosts:` answer: the whole family RRset, TTL 10, AA/RA forced on.
+    fn build_hosts_response(
+        id: u16,
+        query: &[u8],
+        flags: u16,
+        question_len: usize,
+        _qtype: u16,
+        ips: crate::cache::IpList,
+    ) -> Vec<u8> {
+        let set = crate::answer_set::AnswerSet {
+            ips,
+            ttl: std::time::Duration::from_secs(u64::from(DEFAULT_ANSWER_TTL_SECS)),
+            shape: None,
+            aged: false,
+        };
+        Self::build_set_response_dressed(id, query, flags, question_len, &set, Dress::Local)
+    }
+
+    /// The upstream's address answer relayed intact: every record of the
+    /// RRset and the CNAME chain, in upstream order (see `answer_set`), with
+    /// the authority / additional records that came with it.
+    fn build_set_response(
+        id: u16,
+        query: &[u8],
+        flags: u16,
+        question_len: usize,
+        set: &crate::answer_set::AnswerSet,
+    ) -> Vec<u8> {
+        let dress = Dress::Relay {
+            ra: set.shape.as_ref().is_none_or(|shape| shape.ra()),
+        };
+        Self::build_set_response_dressed(id, query, flags, question_len, set, dress)
+    }
+
+    fn build_set_response_dressed(
+        id: u16,
+        query: &[u8],
+        flags: u16,
+        question_len: usize,
+        set: &crate::answer_set::AnswerSet,
+        dress: Dress,
+    ) -> Vec<u8> {
+        let mut response = Vec::with_capacity(64 + set.ips.len() * 28);
+        let header_pos = response.len();
+
+        response.extend_from_slice(&id.to_be_bytes());
+        response.extend_from_slice(&Self::response_flags(flags, dress));
+        response.extend_from_slice(&[0x00, 0x01]); // QDCOUNT = 1
+        response.extend_from_slice(&[0x00, 0x00]); // ANCOUNT (patched below)
+        response.extend_from_slice(&[0x00, 0x00]); // NSCOUNT = 0
+        response.extend_from_slice(&[0x00, 0x00]); // ARCOUNT = 0 (patched below)
+        Self::copy_question(&mut response, query, question_len);
+
+        let ancount = set.write_answers(&mut response);
+        response[header_pos + 6..header_pos + 8].copy_from_slice(&ancount.to_be_bytes());
+
+        Self::append_opt(&mut response, header_pos, query, question_len, dress);
+        let Some(extras) = set.shape.as_ref().and_then(|shape| shape.extras()) else {
+            return response;
+        };
+        // The rare answer that came with authority / additional records:
+        // let the message codec lay them out.
+        let Ok(mut message) = Message::from_vec(&response) else {
+            return response;
+        };
+        let Some(qname) = message.queries.first().map(|q| q.name.clone()) else {
+            return response;
+        };
+        extras.add_to(&mut message, &qname, set.aged.then(|| set.ttl_secs()));
+        message.to_vec().unwrap_or(response)
+    }
+
+    fn build_nxdomain(
+        id: u16,
+        query: &[u8],
+        flags: u16,
+        question_len: usize,
+        dress: Dress,
+    ) -> Vec<u8> {
         let mut response = Vec::with_capacity(512);
 
         let header_pos = response.len();
 
-        // Header: NXDOMAIN (rcode=3), QR=1, RD=echo, RA=1
-        let [byte0, byte1] = Self::response_flags(flags);
+        // Header: NXDOMAIN (rcode=3), QR=1, RD=echo
+        let [byte0, byte1] = Self::response_flags(flags, dress);
         let byte1_rcode = (byte1 & 0xF0) | 0x03; // NXDOMAIN
 
         response.extend_from_slice(&id.to_be_bytes());
@@ -1091,9 +1411,7 @@ impl DnsServer {
         // Copy the question
         Self::copy_question(&mut response, query, question_len);
 
-        if arcount > 0 {
-            Self::append_opt_record(&mut response, header_pos);
-        }
+        Self::append_opt(&mut response, header_pos, query, question_len, dress);
 
         response
     }
@@ -1103,7 +1421,7 @@ impl DnsServer {
     /// one (RFC 6891 §6.1.1 — error responses are not exempt, and Windows
     /// stubs reject OPT-less answers).
     fn build_header_error(id: u16, flags: u16, rcode: u8, request_edns: bool) -> Vec<u8> {
-        let [byte0, byte1] = Self::response_flags(flags);
+        let [byte0, byte1] = Self::response_flags(flags, Dress::Reject);
         let byte1_rcode = (byte1 & 0xF0) | (rcode & 0x0F);
 
         let mut response = Vec::with_capacity(12 + OPT_RECORD.len());
@@ -1153,17 +1471,30 @@ impl DnsServer {
             qtype,
             addr,
             ttl_secs,
+            Dress::Relay { ra: true },
         )
     }
 
     #[cfg(test)]
     pub(crate) fn build_nxdomain_for_test(id: u16, query: &[u8]) -> Vec<u8> {
-        Self::build_nxdomain(id, query, 0x0100, Self::question_len_for_test(query))
+        Self::build_nxdomain(
+            id,
+            query,
+            0x0100,
+            Self::question_len_for_test(query),
+            Dress::Relay { ra: true },
+        )
     }
 
     #[cfg(test)]
     pub(crate) fn build_noerror_empty_for_test(id: u16, query: &[u8]) -> Vec<u8> {
-        Self::build_noerror_empty(id, query, 0x0100, Self::question_len_for_test(query))
+        Self::build_noerror_empty(
+            id,
+            query,
+            0x0100,
+            Self::question_len_for_test(query),
+            Dress::Relay { ra: true },
+        )
     }
 
     #[cfg(test)]
@@ -1175,14 +1506,19 @@ impl DnsServer {
 
     /// NOERROR with zero answers: hosts entry matched but no IPs of the queried
     /// address family. Clients must not retry on an empty-answer NOERROR.
-    fn build_noerror_empty(id: u16, query: &[u8], flags: u16, question_len: usize) -> Vec<u8> {
-        let arcount = u16::from_be_bytes([query[10], query[11]]);
+    fn build_noerror_empty(
+        id: u16,
+        query: &[u8],
+        flags: u16,
+        question_len: usize,
+        dress: Dress,
+    ) -> Vec<u8> {
         let mut response = Vec::with_capacity(512);
 
         let header_pos = response.len();
 
-        // Header: NOERROR (rcode=0), QR=1, RD=echo, RA=1
-        let flag_bytes = Self::response_flags(flags);
+        // Header: NOERROR (rcode=0), QR=1, RD=echo
+        let flag_bytes = Self::response_flags(flags, dress);
 
         response.extend_from_slice(&id.to_be_bytes());
         response.extend_from_slice(&flag_bytes);
@@ -1194,16 +1530,69 @@ impl DnsServer {
         // Copy the question
         Self::copy_question(&mut response, query, question_len);
 
-        if arcount > 0 {
-            Self::append_opt_record(&mut response, header_pos);
-        }
+        Self::append_opt(&mut response, header_pos, query, question_len, dress);
 
         response
     }
 
+    /// A NODATA / NXDOMAIN with what the upstream sent alongside it — its SOA
+    /// (negative-caching information for the client's own resolver), or the
+    /// CNAME of a name that leads to no address — relayed like mihomo's
+    /// `withResolver` hands the upstream message on. Without any, the plain
+    /// empty answer.
+    fn build_negative(
+        id: u16,
+        query: &[u8],
+        flags: u16,
+        question_len: usize,
+        nxdomain: bool,
+        negative: &crate::answer_set::Negative,
+    ) -> Vec<u8> {
+        let dress = if negative.local {
+            Dress::Local
+        } else {
+            Dress::Relay { ra: negative.ra() }
+        };
+        let base = if nxdomain {
+            Self::build_nxdomain(id, query, flags, question_len, dress)
+        } else {
+            Self::build_noerror_empty(id, query, flags, question_len, dress)
+        };
+        let Some(sections) = &negative.sections else {
+            return base;
+        };
+        let Ok(mut response) = Message::from_vec(&base) else {
+            return base;
+        };
+        let Some(qname) = response.queries.first().map(|q| q.name.clone()) else {
+            return base;
+        };
+        sections.add_to(&mut response, &qname, negative.remaining);
+        response.to_vec().unwrap_or(base)
+    }
+
+    /// SERVFAIL as mihomo's `ServeDNS` builds it on a failed lookup:
+    /// `SetRcode(r, ServerFailure)` on a fresh message — QR and the echoed
+    /// RD, but no RA (and no AA).
     fn build_servfail(id: u16, query: &[u8], flags: u16, question_len: usize) -> Vec<u8> {
-        let mut response = Self::build_noerror_empty(id, query, flags, question_len);
-        response[3] = (response[3] & 0xF0) | 0x02;
+        let mut response = Self::build_noerror_empty(id, query, flags, question_len, Dress::Fail);
+        response[3] = (response[3] & 0x70) | 0x02;
+        response
+    }
+
+    /// An upstream error rcode (NOTIMP, FORMERR, ...) relayed with an empty
+    /// body: mihomo's `withResolver` does `SetRcode(r, msg.Rcode)` on the
+    /// upstream message, and these rcodes carry no records.
+    fn build_error_rcode(
+        id: u16,
+        query: &[u8],
+        flags: u16,
+        question_len: usize,
+        code: ResponseCode,
+    ) -> Vec<u8> {
+        let mut response =
+            Self::build_noerror_empty(id, query, flags, question_len, Dress::Relay { ra: true });
+        response[3] = (response[3] & 0xF0) | (code.low() & 0x0F);
         response
     }
 }
@@ -1358,6 +1747,7 @@ impl BoundDnsServer {
             };
             match local {
                 LocalAnswer::Answer(LocalResponse { response, hook }) => {
+                    let response = fit_udp_reply(&buf[..len], response);
                     match hook {
                         // `dns.nftset` ordering: the element must be in
                         // before this answer reaches the client. The add
@@ -1422,6 +1812,7 @@ impl BoundDnsServer {
                 .await;
                 match outcome {
                     Ok(Ok(response)) => {
+                        let response = fit_udp_reply(&data, response);
                         // Upgrade per reply; hold the strong ref only across
                         // the send so the serve loop stays the socket owner.
                         let Some(sock) = sock.upgrade() else {
@@ -1698,7 +2089,8 @@ async fn answer_wire(
 /// and never falls back to an OS/public resolver. Mirrors the error
 /// taxonomy `handle_query` produces for header-level defects — a
 /// response packet (QR=1) or truncated frame earns silence, a
-/// non-QUERY opcode NOTIMP, multi-question FORMERR — so `None` means
+/// non-QUERY opcode NOTIMP, `qdcount != 1` or an unpackable question
+/// FORMERR — so `None` means
 /// "no answer owed", the same verdict the serve loop gives a drop.
 fn disabled_answer(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 12 {
@@ -1714,14 +2106,71 @@ fn disabled_answer(data: &[u8]) -> Option<Vec<u8>> {
     if flags & 0x7800 != 0 {
         return Some(DnsServer::build_notimp(id, flags, arcount > 0));
     }
-    if qdcount == 0 {
-        return None;
-    }
     if qdcount != 1 {
         return Some(DnsServer::build_formerr(id, flags, arcount > 0));
     }
-    let (_, _, question_len) = DnsServer::parse_question(&data[12..]).ok()?;
+    let Ok((_, _, question_len)) = DnsServer::parse_question(&data[12..]) else {
+        return Some(DnsServer::build_formerr(id, flags, arcount > 0));
+    };
     Some(DnsServer::build_servfail(id, data, flags, question_len))
+}
+
+/// miekg/dns `unpackQuestion` accepts a question whose QCLASS is missing or
+/// one byte short (`off == len(msg)` ends the read without an error), so
+/// mihomo answers such a packet; hickory and `parse_question` here refuse
+/// it. Pad the class to IN when the question is the very end of a
+/// single-question packet with no records, so it takes the normal path.
+fn pad_truncated_qclass(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 13 || u16::from_be_bytes([data[4], data[5]]) != 1 {
+        return None;
+    }
+    if data[6..12] != [0; 6] {
+        return None;
+    }
+    // Walk the name; it must be a plain root-terminated label sequence.
+    let mut pos = 12;
+    loop {
+        let len = usize::from(*data.get(pos)?);
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if len & 0xC0 != 0 {
+            return None;
+        }
+        pos += 1 + len;
+    }
+    // After the name: QTYPE in full plus 0 or 1 of the QCLASS bytes.
+    let tail = data.len().checked_sub(pos)?;
+    if !(2..=3).contains(&tail) {
+        return None;
+    }
+    let mut padded = data[..pos + 2].to_vec();
+    padded.extend_from_slice(&[0, 1]);
+    Some(padded)
+}
+
+/// Whether every label of the question name at the start of `question` is
+/// valid UTF-8. The A/AAAA pipeline keys on the lossy text form of the name,
+/// which would turn a label like `\xff\xfe` into replacement characters and
+/// ask the upstream about a different name; mihomo (miekg/dns) relays the
+/// wire-faithful name, so such queries take the generic forward path, which
+/// does the same.
+fn question_name_is_utf8(question: &[u8], question_len: usize) -> bool {
+    // `question_len` covers the name plus the 4-byte type/class tail.
+    let name = &question[..question_len.saturating_sub(4).min(question.len())];
+    let mut pos = 0;
+    while let Some(&len) = name.get(pos) {
+        if len == 0 {
+            return true;
+        }
+        let end = pos + 1 + usize::from(len);
+        match name.get(pos + 1..end) {
+            Some(label) if std::str::from_utf8(label).is_ok() => pos = end,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Reply ceiling a `type: dns` leaf honours per datagram (issue #974):
@@ -1795,6 +2244,29 @@ fn fit_udp_response(query: &Message, response: &[u8]) -> Vec<u8> {
     if response.len() <= bound {
         return response.to_vec();
     }
+    truncate_to(response, bound)
+}
+
+/// mihomo `serverHandler.ServeDNS` for UDP (`msg.Truncate(RequestUDPSize)`):
+/// bound the reply to the payload the client advertised — 512 without an OPT
+/// — dropping whole records and setting TC. The common reply is under 512
+/// bytes and returns untouched without parsing the query.
+fn fit_udp_reply(query: &[u8], response: Vec<u8>) -> Vec<u8> {
+    const CLASSIC_UDP_LIMIT: usize = 512;
+    if response.len() <= CLASSIC_UDP_LIMIT {
+        return response;
+    }
+    let Ok(query) = Message::from_vec(query) else {
+        return response;
+    };
+    let bound = usize::from(query.max_payload());
+    if response.len() <= bound {
+        return response;
+    }
+    truncate_to(&response, bound)
+}
+
+fn truncate_to(response: &[u8], bound: usize) -> Vec<u8> {
     let Ok(mut msg) = Message::from_vec(response) else {
         return response.to_vec();
     };
@@ -2236,8 +2708,8 @@ mod tests {
         );
         // ID echoed
         assert_eq!(&resp[0..2], &[0xab, 0xcd]);
-        // Flags = response + RA
-        assert_eq!(&resp[2..4], &[0x81, 0x80]);
+        // Flags = response + AA (mihomo forces it) + RD echo + RA
+        assert_eq!(&resp[2..4], &[0x85, 0x80]);
         // QDCOUNT=1, ANCOUNT=1
         assert_eq!(&resp[4..8], &[0x00, 0x01, 0x00, 0x01]);
         // Last 4 bytes of RDATA = the IPv4 octets.
@@ -2267,8 +2739,8 @@ mod tests {
         let q = sample_query(0x4242, 1);
         let resp = DnsServer::build_nxdomain_for_test(0x4242, &q);
         assert_eq!(&resp[0..2], &[0x42, 0x42], "ID echoed");
-        // Flags low byte 0x83 → RA=1 + rcode=3 (NXDOMAIN)
-        assert_eq!(resp[2], 0x81);
+        // Flags low byte 0x83 → RA=1 + rcode=3 (NXDOMAIN); high byte QR+AA+RD
+        assert_eq!(resp[2], 0x85);
         assert_eq!(resp[3], 0x83);
         // ANCOUNT = 0
         assert_eq!(&resp[6..8], &[0x00, 0x00]);
@@ -2278,7 +2750,7 @@ mod tests {
     fn build_noerror_empty_has_rcode_0_and_zero_answers() {
         let q = sample_query(7, 28);
         let resp = DnsServer::build_noerror_empty_for_test(7, &q);
-        assert_eq!(resp[2], 0x81);
+        assert_eq!(resp[2], 0x85);
         assert_eq!(
             resp[3], 0x80,
             "low flag byte = RA=1, rcode=0 (NoError) — not NXDOMAIN"
@@ -2891,33 +3363,29 @@ mod tests {
 
     #[tokio::test]
     async fn handle_query_rejects_malformed_packets_table() {
-        // Malformed inputs must be rejected outright — no response is emitted.
+        // A packet too short to carry an ID is dropped outright; a header
+        // with qdcount=0 is answered FORMERR (miekg/dns `MsgAcceptFunc`
+        // rejects `Qdcount != 1` and `serveDNS` replies).
         let short = vec![0u8; 5];
         let zero_questions = {
             // Valid 12-byte header but QDCOUNT (bytes [4..6]) left at zero.
             let mut q = vec![0u8; 12];
             q[0] = 0x12;
             q[1] = 0x34;
+            q[2] = 0x01; // RD
             q
         };
-        let cases: [(&str, &[u8]); 2] = [
-            ("packet shorter than the 12-byte header", &short),
-            ("valid header with qdcount=0", &zero_questions),
-        ];
-
         let resolver = empty_resolver();
-        // Collect rather than assert per-case, so a failure in one case does
-        // not stop the loop and hide the other case's result.
-        let mut failures = Vec::new();
-        for (label, packet) in cases {
-            if DnsServer::handle_query(packet, &resolver).await.is_ok() {
-                failures.push(label);
-            }
-        }
         assert!(
-            failures.is_empty(),
-            "handle_query must reject these malformed packets: {failures:?}"
+            DnsServer::handle_query(&short, &resolver).await.is_err(),
+            "packet shorter than the 12-byte header is dropped"
         );
+        let response = DnsServer::handle_query(&zero_questions, &resolver)
+            .await
+            .expect("qdcount=0 is answered");
+        assert_eq!(&response[0..2], &[0x12, 0x34], "ID echoed");
+        assert_eq!(response[2], 0x81, "QR + RD echoed, no AA");
+        assert_eq!(response[3] & 0x0F, 1, "RCODE=FORMERR");
     }
 
     #[tokio::test]
@@ -3178,6 +3646,7 @@ mod tests {
                 geoip_code: "CN".to_string(),
                 ipcidr: vec![],
                 domain: ff_domain,
+                domain_matchers: Vec::new(),
                 geoip_reader: None,
             }),
         )
@@ -3327,7 +3796,12 @@ mod tests {
             !response.metadata.authentic_data,
             "AD is gated on the client asking for DNSSEC (RFC 6840 §5.8)"
         );
-        assert!(response.metadata.recursion_available, "RA=1");
+        // The mock upstream did not set RA, and mihomo leaves RA as the
+        // upstream set it.
+        assert!(
+            !response.metadata.recursion_available,
+            "RA follows upstream"
+        );
     }
 
     #[tokio::test]
@@ -3678,19 +4152,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_query_drops_compressed_qname() {
+    async fn handle_query_answers_formerr_for_compressed_qname() {
         // A leading QNAME cannot legally contain a compression pointer —
         // there is nothing before it to point at. `parse_question` rejects
         // the top-two-bits length bytes so it cannot see a different name
-        // than hickory would on the same packet.
+        // than hickory would on the same packet; the client gets FORMERR
+        // (miekg/dns `serveDNS` answers an unpackable question) rather
+        // than a timeout.
         let mut q = sample_query(12, u16::from(RecordType::TXT));
         q[12] = 0xC0; // label-length byte becomes a pointer marker
-        assert!(
-            DnsServer::handle_query(&q, &empty_resolver())
-                .await
-                .is_err(),
-            "compressed qname is dropped like other malformed questions"
-        );
+        let response = DnsServer::handle_query(&q, &empty_resolver())
+            .await
+            .unwrap();
+        assert_eq!(response[3] & 0x0F, 1, "RCODE=FORMERR");
+        assert_eq!(&response[0..2], &q[0..2], "ID echoed");
     }
 
     #[tokio::test]
@@ -3826,7 +4301,9 @@ mod tests {
         })
         .await;
         // A hosts-trie mapping is an explicit override: "static.test" is
-        // never faked even in FakeIp mode.
+        // never faked even in FakeIp mode. The query name itself is
+        // skipper-bypassed (mihomo answers HTTPS/SVCB for fake-ip names
+        // locally), so the relay and its hint strip still run.
         let mut hosts = meow_trie::DomainTrie::new();
         hosts.insert(
             "static.test",
@@ -3847,8 +4324,15 @@ mod tests {
             )
             .unwrap(),
         ));
+        resolver.set_fakeip_skipper(crate::fakeip::Skipper::new(
+            &["bypass.test".to_string()],
+            crate::fakeip::SkipperMode::BlackList,
+        ));
 
-        let query = sample_query(7, u16::from(RecordType::HTTPS));
+        let mut query = sample_query(7, u16::from(RecordType::HTTPS));
+        // Rename the question: 7"example" 3"com" -> 6"bypass" 4"test".
+        query.truncate(12);
+        query.extend_from_slice(b"\x06bypass\x04test\x00\x00\x41\x00\x01");
         let response = DnsServer::handle_query(&query, &resolver).await.unwrap();
         let response = Message::from_vec(&response).unwrap();
 
@@ -4280,14 +4764,31 @@ mod tests {
     }
 
     #[test]
-    fn try_answer_local_drops_malformed_without_permit() {
+    fn try_answer_local_answers_malformed_without_permit() {
         let resolver = empty_resolver();
-        // Every shape where handle_query errs (→ the task logs and drops)
-        // classifies as Drop — garbage must not spend a permit (issue #515).
+        // A truncated header has no ID to answer: silence.
+        assert!(matches!(
+            DnsServer::try_answer_local(&[0u8; 8], &resolver),
+            super::LocalAnswer::Drop
+        ));
+        // Everything miekg/dns fails to unpack (or rejects by `Qdcount != 1`)
+        // is answered FORMERR inline — `serveDNS` does not leave the client
+        // waiting — and never spends an upstream permit (issue #515).
+        let mut label64 = sample_query(1, 1)[..12].to_vec();
+        label64.push(64);
+        label64.extend_from_slice(&[b'a'; 64]);
+        label64.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let mut loop_ptr = sample_query(1, 1)[..12].to_vec();
+        loop_ptr.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1]);
         for (label, q) in [
-            ("truncated header", vec![0u8; 8]),
             ("zero questions", {
                 let mut q = sample_query(1, 1);
+                q[4] = 0;
+                q[5] = 0;
+                q
+            }),
+            ("header only, qdcount=0", {
+                let mut q = sample_query(1, 1)[..12].to_vec();
                 q[4] = 0;
                 q[5] = 0;
                 q
@@ -4297,20 +4798,64 @@ mod tests {
                 q.truncate(13); // question label chopped mid-length
                 q
             }),
+            ("label of 64 bytes", label64),
+            ("compression pointer at the name start", loop_ptr),
         ] {
-            assert!(
-                matches!(
-                    DnsServer::try_answer_local(&q, &resolver),
-                    super::LocalAnswer::Drop
-                ),
-                "{label} must classify as Drop"
-            );
+            let resp = answered(DnsServer::try_answer_local(&q, &resolver));
+            assert_eq!(resp[3] & 0x0f, 1, "{label}: FORMERR rcode");
+            assert_eq!(&resp[0..2], &q[0..2], "{label}: ID echoed");
+            assert_eq!(&resp[4..12], &[0; 8], "{label}: header only");
         }
         // Multi-question is wire-legal and gets FORMERR, not a drop.
         let mut q = sample_query(1, 1);
         q[5] = 2; // qdcount = 2
         let resp = answered(DnsServer::try_answer_local(&q, &resolver));
         assert_eq!(resp[3] & 0x0f, 1, "FORMERR rcode");
+    }
+
+    #[test]
+    fn question_missing_its_class_is_padded_like_miekg_unpack() {
+        // miekg/dns `unpackQuestion` stops cleanly at the end of the
+        // message: a QCLASS that is absent or one byte short is not an
+        // error. `\x05plain` + `00 01 00 01` is exactly that — the 00 is
+        // the root terminator, then QTYPE 0x0100 and a one-byte class.
+        let mut q = sample_query(5, 1)[..12].to_vec();
+        q.extend_from_slice(b"\x05plain");
+        q.extend_from_slice(&[0, 1, 0, 1]);
+        let padded = super::pad_truncated_qclass(&q).expect("padded");
+        assert_eq!(&padded[padded.len() - 4..], &[0x01, 0x00, 0, 1]);
+        // Whole question: nothing to pad.
+        assert!(super::pad_truncated_qclass(&sample_query(5, 1)).is_none());
+        // Records after the question: not a truncated tail.
+        let mut with_ar = q.clone();
+        with_ar[11] = 1;
+        assert!(super::pad_truncated_qclass(&with_ar).is_none());
+        // The padded query is then a normal (generic-forward) query, not
+        // FORMERR.
+        assert!(!matches!(
+            DnsServer::try_answer_local(&q, &empty_resolver()),
+            super::LocalAnswer::Drop
+        ));
+        if let super::LocalAnswer::Answer(a) = DnsServer::try_answer_local(&q, &empty_resolver()) {
+            assert_ne!(a.response[3] & 0x0f, 1, "not FORMERR");
+        }
+    }
+
+    #[test]
+    fn non_utf8_label_leaves_the_a_aaaa_fast_path() {
+        // `\xff\xfe\xfd.t`: the lossy text form would ask about a different
+        // name, so the query takes the wire-faithful generic forward.
+        let mut q = sample_query(1, 1)[..12].to_vec();
+        q.extend_from_slice(&[3, 0xff, 0xfe, 0xfd, 1, b't', 0, 0, 1, 0, 1]);
+        assert!(matches!(
+            DnsServer::try_answer_local(&q, &empty_resolver()),
+            super::LocalAnswer::Upstream
+        ));
+        assert!(super::question_name_is_utf8(
+            &sample_query(1, 1)[12..],
+            sample_query(1, 1).len() - 12
+        ));
+        assert!(!super::question_name_is_utf8(&q[12..], q.len() - 12));
     }
 
     #[test]
@@ -5135,7 +5680,8 @@ mod tests {
 
     /// `disabled_answer` mirrors `handle_query`'s taxonomy: silence for a
     /// response packet or a truncated frame, NOTIMP for a non-QUERY
-    /// opcode, FORMERR for a multi-question, SERVFAIL for a good query.
+    /// opcode, FORMERR for QDCOUNT != 1 or an unpackable question, SERVFAIL for
+    /// a good query.
     #[test]
     fn disabled_answer_matches_handle_query_taxonomy() {
         // Response packets and truncated frames earn silence.
@@ -5151,10 +5697,17 @@ mod tests {
             Message::from_vec(&reply).unwrap().metadata.response_code,
             ResponseCode::NotImp
         );
-        // QDCOUNT 0 is a no-answer; multi-question is FORMERR.
+        // QDCOUNT 0 and multi-question are FORMERR (miekg/dns rejects
+        // `Qdcount != 1`, `serveDNS` answers).
         let mut no_question = sample_query(3, 1);
         no_question[5] = 0;
-        assert!(disabled_answer(&no_question).is_none());
+        assert_eq!(
+            Message::from_vec(&disabled_answer(&no_question).unwrap())
+                .unwrap()
+                .metadata
+                .response_code,
+            ResponseCode::FormErr
+        );
         let mut two_questions = sample_query(4, 1);
         two_questions[5] = 2;
         assert_eq!(
@@ -5212,5 +5765,15 @@ mod tests {
 #[path = "server_admission_tests.rs"]
 mod admission_tests;
 #[cfg(test)]
+#[path = "server_answer_set_tests.rs"]
+mod answer_set_tests;
+#[cfg(test)]
 #[path = "server_budget_tests.rs"]
 mod budget_tests;
+#[cfg(test)]
+#[path = "server_flags_tests.rs"]
+mod flags_tests;
+
+#[cfg(test)]
+#[path = "server_negative_tests.rs"]
+mod negative_tests;

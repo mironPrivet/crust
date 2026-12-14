@@ -5,13 +5,14 @@ use crate::udp::{self, NatTable};
 use meow_common::conn_note;
 use meow_common::conn_notes::ConnNotes;
 use meow_common::{
-    is_valid_host, metadata_ip_literal, AdapterType, Metadata, Network, ProcessInfo,
-    ProcessLookupMode, ProcessLookupPolicy, Proxy, ProxyAdapter, Rule, TargetCheck, TargetProbe,
-    TunnelMode,
+    go_ip_literal, is_ingress_host, is_routable_host, is_valid_host, metadata_ip_literal,
+    AdapterType, Metadata, Network, ProcessInfo, ProcessLookupMode, ProcessLookupPolicy, Proxy,
+    ProxyAdapter, Rule, TargetCheck, TargetProbe, TunnelMode,
 };
 use meow_dns::Resolver;
 use meow_proxy::DirectAdapter;
 use parking_lot::{Mutex, RwLock};
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -400,7 +401,8 @@ impl TunnelInner {
     /// verdict (issue #618, mihomo's "fake DNS record missing").
     ///
     /// Also returns [`PreHandleVerdict::Drop`] when the flow's name is not
-    /// a hostname ([`is_valid_host`]): `host` as the inbound filled it, or
+    /// routable ([`is_ingress_host`]: control bytes, over-long, dots-only;
+    /// mihomo does no other validation, RT-02): `host` as the inbound filled it, or
     /// the name a fake IP maps back to (a DNS query name is raw label
     /// bytes). Such a name matches rules differently from how an
     /// authority-shaped outbound peer parses it (`a@evil.com` misses
@@ -430,19 +432,36 @@ impl TunnelInner {
     ///   `replaceDomain` clears the IP too; a snooped name and real
     ///   addresses keep their literal.
     pub fn pre_handle_metadata(&self, metadata: &mut Metadata) -> PreHandleVerdict {
+        // mihomo's SOCKS/HTTP inbounds `strings.TrimRight(host, ".")`
+        // (`adapter/inbound/util.go`): `hosts-a.test.` is looked up in
+        // `hosts:` and routed/dialed as `hosts-a.test` (RT-03b).
+        if metadata.host.len() > 1 && metadata.host.ends_with('.') {
+            let trimmed = metadata.host.trim_end_matches('.');
+            if !trimmed.is_empty() {
+                metadata.host = SmolStr::new(trimmed);
+            }
+        }
         // `fixMetadata` parity: an IP literal in `host` IS the
         // destination, not a name — fold it into `dst_ip` so a
         // domain-typed literal cannot slip past the range check below.
         // The host is cleared even when `dst_ip` is already set — HTTP
         // `CONNECT [::1]` fills both fields, and a literal reaching
         // host-first encoders as a domain is never usable (#701).
-        if let Some(ip) = metadata_ip_literal(&metadata.host) {
+        // `netip.ParseAddr` also reads a zoned v6 literal (`::1%lo`) but never
+        // a bracketed one: a SOCKS5 domain `[::1]` stays a name (RT-02). The
+        // HTTP listeners unbracket for themselves.
+        if let Some(ip) = go_ip_literal(&metadata.host) {
             if metadata.dst_ip.is_none() {
                 metadata.dst_ip = Some(ip);
             }
             metadata.host = SmolStr::default();
+        } else if metadata.dst_ip.is_some() && metadata_ip_literal(&metadata.host).is_some() {
+            // HTTP `CONNECT [::1]` fills both fields (the listener keeps the
+            // brackets in `host`): the literal is never usable as a name
+            // (#701).
+            metadata.host = SmolStr::default();
         }
-        if !metadata.host.is_empty() && !is_valid_host(&metadata.host) {
+        if !metadata.host.is_empty() && !is_ingress_host(&metadata.host) {
             debug!(
                 "pre_handle_metadata: drop non-hostname host {:?}",
                 metadata.host
@@ -463,6 +482,13 @@ impl TunnelInner {
                 .and_then(|v| v.first().copied())
             {
                 metadata.dst_ip = Some(ip);
+                // Upstream tags the flow once the dial is built from the
+                // entry (`DNSHosts`): the address is dialed, the name stays
+                // a label (`dnsMode: hosts` on `/connections`). A fake IP
+                // from the table is no entry to dial.
+                if !self.resolver().in_fake_ip_range(ip) {
+                    metadata.dns_mode = meow_common::DnsMode::Hosts;
+                }
             }
         }
         // Unmap `::ffff:a.b.c.d` so a mapped literal still hits the
@@ -474,7 +500,7 @@ impl TunnelInner {
         let resolver = self.resolver();
         if resolver.in_fake_ip_range(ip) {
             match resolver.reverse_lookup(ip) {
-                Some(host) if !is_valid_host(&host) => {
+                Some(host) if !is_routable_host(&host) => {
                     debug!("pre_handle_metadata: drop fake-ip {ip} → non-hostname {host:?}");
                     conn_note!(
                         Dns,
@@ -496,6 +522,7 @@ impl TunnelInner {
                     }
                     metadata.host = host;
                     metadata.dst_ip = None;
+                    metadata.dns_mode = meow_common::DnsMode::FakeIp;
                 }
                 None => {
                     // In range with no live allocation — a stale pool row
@@ -540,7 +567,11 @@ impl TunnelInner {
         // if metadata.host is currently empty. Preserves the upstream
         // `DNSMapping` mode contract used by the tproxy listener.
         let mut snooped = false;
-        if metadata.host.is_empty() {
+        // Only `redir-host` / `fake-ip` keep an IP→name mapping upstream
+        // (`MappingEnabled`): under `enhanced-mode: normal` a client that
+        // connects to a literal IP keeps it, rather than being re-dialed
+        // by whatever name once resolved to that address.
+        if metadata.host.is_empty() && resolver.mode().mapping_enabled() {
             if let Some(host) = resolver.reverse_lookup(ip).filter(|h| is_valid_host(h)) {
                 conn_note!(Dns, "{ip} was resolved earlier for {host}; using that name");
                 metadata.host = host;
@@ -1037,6 +1068,7 @@ impl TunnelInner {
                     allow_ip,
                     process_mode,
                     &mut ip_attempted,
+                    hits,
                 )
                 .await;
             let Some(candidate) = candidate else {
@@ -1112,6 +1144,10 @@ impl TunnelInner {
     /// match commits — [`Self::rule_route`] consumes it; a plain match
     /// leaves it `None`. `ip_attempted` lives with the caller so a failed
     /// resolve is cached across rematch passes too.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one flow's scan state; `hits` joined the existing per-flow arguments"
+    )]
     async fn match_rule_route<'a>(
         &self,
         route: &'a Arc<RouteTable>,
@@ -1120,14 +1156,26 @@ impl TunnelInner {
         allow_ip: bool,
         process_mode: ProcessLookupMode,
         ip_attempted: &mut bool,
+        hits: &mut DecisionHits,
     ) -> (Option<CompiledMatchResult<'a>>, Option<RematchCandidate>) {
         // A prior pass of this flow — or its UDP route probe — may already
         // hold the one lookup's outcome: apply a hit to the match-only
         // copy so the scan sees it without a second OS walk.
         let mut enriched = stored_process_clone(metadata);
         let rematch = std::cell::Cell::new(None);
+        // mihomo resolves `DstIP` lazily from the first rule that asks for
+        // it, so rules above that one never saw the address: a `no-resolve`
+        // IP rule up there must stay a miss for a domain flow. Remember the
+        // rule that triggered the resolve and hide the address from every
+        // rule before it on the following scans.
+        let mut ip_floor: Option<usize> = None;
         loop {
             let input = enriched.as_ref().unwrap_or(&*metadata);
+            let early_view = ip_floor.map(|floor| {
+                let mut view = input.clone();
+                view.dst_ip = None;
+                (floor, view)
+            });
             let gate = DemandGate {
                 ip: allow_ip && !*ip_attempted,
                 process: process_mode != ProcessLookupMode::Off
@@ -1136,15 +1184,31 @@ impl TunnelInner {
             // Bind the outcome first: the probe's `&Cell` would otherwise
             // live as a match scrutinee temporary across the enrichment
             // awaits below, and `&Cell` is not `Send`.
-            let outcome = scan.compiled.match_rules_lazy(
-                input,
-                scan.rules,
-                &Self::target_probe(route, input, scan.stats, scan.fail_closed_udp, &rematch),
-                gate,
-            );
+            // The rules this pass matched and walked past (`/rules`
+            // bookkeeping): only the terminal pass's list is kept — an
+            // enrichment re-scan re-walks the same prefix.
+            let skipped = std::cell::RefCell::new(SmallVec::<[usize; 2]>::new());
+            let outcome = {
+                let mut probe =
+                    Self::target_probe(route, input, scan.stats, scan.fail_closed_udp, &rematch);
+                probe.skipped = Some(&skipped);
+                scan.compiled.match_rules_lazy_view(
+                    input,
+                    early_view.as_ref().map(|(floor, view)| (*floor, view)),
+                    scan.rules,
+                    &probe,
+                    gate,
+                )
+            };
             match outcome {
-                LazyMatchOutcome::Matched(m) => return (Some(m), rematch.take()),
-                LazyMatchOutcome::NoMatch => return (None, rematch.take()),
+                LazyMatchOutcome::Matched(m) => {
+                    hits.skipped.extend(skipped.take());
+                    return (Some(m), rematch.take());
+                }
+                LazyMatchOutcome::NoMatch => {
+                    hits.skipped.extend(skipped.take());
+                    return (None, rematch.take());
+                }
                 LazyMatchOutcome::NeedsEnrichment {
                     needs_ip,
                     needs_process,
@@ -1195,6 +1259,7 @@ impl TunnelInner {
                             if let Some(working) = enriched.as_mut() {
                                 working.dst_ip = Some(real_ip);
                             }
+                            ip_floor = Some(blocked_rule);
                         } else {
                             conn_note!(
                                 Rule,
@@ -1303,6 +1368,7 @@ impl TunnelInner {
             stats,
             fail_closed_udp,
             rematch,
+            skipped: None,
         }
     }
 
@@ -1416,6 +1482,9 @@ impl TunnelInner {
                 // under the tail's "Final" name. There is no rule
                 // slot to charge: no `record_hit` index applies.
                 hits.outcome = Some(("Final", "DIRECT"));
+                // Upstream walked the whole top-level list: every enabled
+                // rule missed. A block scan has no `/rules` surface.
+                hits.no_match = hit_stats.is_some();
                 if record_hit {
                     hits.record(route, &self.stats);
                 }
@@ -1606,7 +1675,14 @@ struct DecisionHits {
     /// Top-level rule slots each committed pass chose — transition picks
     /// included. `sub-rules` block matches add nothing: a block-local
     /// index must not alias the top-level /rules counters.
-    slots: Vec<usize>,
+    slots: SmallVec<[usize; 2]>,
+    /// Enabled top-level rules that matched on the committing passes but
+    /// were walked past (PASS / absent / UDP-incapable target): hits
+    /// upstream, never misses.
+    skipped: SmallVec<[usize; 2]>,
+    /// The scan of the top-level list ended without an accepted match
+    /// (implicit DIRECT): every enabled rule missed.
+    no_match: bool,
     /// The terminal outcome's `rule_match` bucket — absent on the
     /// mode-dispatch early outs, which tally nothing.
     outcome: Option<(&'static str, &'static str)>,
@@ -1617,8 +1693,14 @@ impl DecisionHits {
     /// /rules counters, the outcome to the aggregate. Draining makes a
     /// second call a no-op, so the inline and deferred sites share it.
     fn record(&mut self, route: &RouteTable, stats: &Statistics) {
+        for index in self.skipped.drain(..) {
+            route.rule_stats.record_skipped_hit(index);
+        }
         for index in self.slots.drain(..) {
             route.rule_stats.record_hit(index);
+        }
+        if std::mem::take(&mut self.no_match) {
+            route.rule_stats.record_no_match();
         }
         if let Some((rule_type, action)) = self.outcome.take() {
             stats.rule_match.increment(rule_type, action);
@@ -1686,6 +1768,9 @@ struct RouteTargetProbe<'a> {
     /// The rematch leaf a matched target unwrapped to — stashed so the
     /// caller can commit its re-entry after the scan returns it.
     rematch: &'a std::cell::Cell<Option<RematchCandidate>>,
+    /// Top-level rules this pass matched and walked past; the caller keeps
+    /// the terminal pass's list (an enrichment re-scan starts it afresh).
+    skipped: Option<&'a std::cell::RefCell<SmallVec<[usize; 2]>>>,
 }
 
 /// `true` when `adapter` dials through a DIRECT/COMPATIBLE hop for
@@ -1786,6 +1871,14 @@ impl RouteTargetProbe<'_> {
 }
 
 impl TargetProbe for RouteTargetProbe<'_> {
+    fn skipped_match(&self, rule_index: usize) {
+        if self.stats.is_some() {
+            if let Some(log) = self.skipped {
+                log.borrow_mut().push(rule_index);
+            }
+        }
+    }
+
     fn rule_enabled(&self, rule_index: usize) -> bool {
         // A `sub-rules` block carries no disable table — every block rule
         // scans enabled (spec: blocks never inherit the top-level
@@ -4380,16 +4473,95 @@ mod tests {
     /// matching or a dial — whether the inbound put it in `host`, a fake IP
     /// maps back to it (DNS query names are raw label bytes), or a sniffer
     /// produced it.
+    /// `dnsMode`: a `hosts:`-mapped flow is tagged `hosts` (upstream
+    /// `DNSHosts`) and a literal IP is snooped back to a name only under
+    /// `redir-host`/`fake-ip` (`MappingEnabled`) — never in `normal` mode.
+    #[test]
+    fn hosts_tag_and_snoop_only_when_mapping_enabled() {
+        use meow_dns::HostEntry;
+        let mk = |mode: DnsMode| {
+            let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+            hosts.insert("hosts-a.test", vec!["10.20.30.40".parse().unwrap()].into());
+            let tunnel = Tunnel::new(Arc::new(Resolver::new(
+                vec![],
+                vec![],
+                mode,
+                hosts,
+                true,
+                true,
+            )));
+            tunnel.resolver().preload_cache(
+                "snoop.test",
+                &["192.0.2.9".parse().unwrap()],
+                std::time::Duration::from_secs(60),
+            );
+            tunnel
+        };
+        let flow = |host: &str, ip: Option<&str>| Metadata {
+            host: host.into(),
+            dst_ip: ip.map(|ip| ip.parse().unwrap()),
+            dst_port: 443,
+            ..Default::default()
+        };
+
+        let normal = mk(DnsMode::Normal);
+        let mut named = flow("hosts-a.test", None);
+        assert!(matches!(
+            normal.inner().pre_handle_metadata(&mut named),
+            PreHandleVerdict::Continue
+        ));
+        assert_eq!(named.dns_mode, DnsMode::Hosts);
+        assert_eq!(named.dst_ip, Some("10.20.30.40".parse().unwrap()));
+        assert_eq!(named.host, "hosts-a.test", "the name stays a label");
+
+        let mut literal = flow("", Some("192.0.2.9"));
+        let _ = normal.inner().pre_handle_metadata(&mut literal);
+        assert_eq!(literal.host, "", "normal mode keeps the literal's no-name");
+        assert_eq!(literal.dns_mode, DnsMode::Normal);
+
+        let redir = mk(DnsMode::Mapping);
+        let mut literal = flow("", Some("192.0.2.9"));
+        let _ = redir.inner().pre_handle_metadata(&mut literal);
+        assert_eq!(literal.host, "snoop.test");
+        assert_eq!(literal.dns_mode, DnsMode::Mapping);
+    }
+
+    /// RT-03b: a trailing-dot name is routed and dialed without the dot, and
+    /// the `hosts:` lookup finds it.
+    #[test]
+    fn trailing_dot_host_is_trimmed_and_found_in_hosts() {
+        use meow_dns::HostEntry;
+        let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+        hosts.insert("hosts-a.test", vec!["10.20.30.40".parse().unwrap()].into());
+        let tunnel = Tunnel::new(Arc::new(Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        )));
+        let mut md = Metadata {
+            host: "hosts-a.test.".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert!(matches!(
+            tunnel.inner().pre_handle_metadata(&mut md),
+            PreHandleVerdict::Continue
+        ));
+        assert_eq!(md.host, "hosts-a.test");
+        assert_eq!(md.dst_ip, Some("10.20.30.40".parse().unwrap()));
+    }
+
     #[test]
     fn non_hostname_names_are_dropped_or_ignored() {
         let tunnel = test_tunnel();
         let inner = tunnel.inner();
-        for host in [
-            "a@evil.com",
-            "user:pass@evil.com",
-            "evil.com/x",
-            "evil.com?q",
-        ] {
+        // RT-02: only control bytes / over-long names are dropped here; the
+        // authority bytes (`a@evil.com`, `evil.com/x`) route like in mihomo
+        // and are refused by the outbound that would print them (#734).
+        for host in ["a\r\nHost: x", "evil\0.com", &"a".repeat(254)] {
             let mut md = Metadata {
                 network: Network::Tcp,
                 host: host.into(),
@@ -4402,8 +4574,47 @@ mod tests {
                 "{host:?}"
             );
         }
+        for host in ["a@evil.com", "evil.com/x", "2130706433", "?", "%41.test"] {
+            let mut md = Metadata {
+                network: Network::Tcp,
+                host: host.into(),
+                dst_port: 443,
+                ..Default::default()
+            };
+            assert_eq!(
+                inner.pre_handle_metadata(&mut md),
+                PreHandleVerdict::Continue,
+                "{host:?}"
+            );
+            assert_eq!(md.host, host);
+        }
+        // A zoned v6 literal is an address, a bracketed one stays a name.
+        let mut md = Metadata {
+            network: Network::Tcp,
+            host: "::1%lo".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            inner.pre_handle_metadata(&mut md),
+            PreHandleVerdict::Continue
+        );
+        assert_eq!(md.host, "");
+        assert_eq!(md.dst_ip, Some("::1".parse().unwrap()));
+        let mut md = Metadata {
+            network: Network::Tcp,
+            host: "[::1]".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            inner.pre_handle_metadata(&mut md),
+            PreHandleVerdict::Continue
+        );
+        assert_eq!(md.host, "[::1]");
+        assert_eq!(md.dst_ip, None);
         // Hostnames and literals still pass.
-        for host in ["evil.com", "_sip._tcp.example.com", "xn--fiqs8s", "[::1]"] {
+        for host in ["evil.com", "_sip._tcp.example.com", "xn--fiqs8s"] {
             let mut md = Metadata {
                 network: Network::Tcp,
                 host: host.into(),
@@ -5795,6 +6006,34 @@ sub-rules:
             assert_eq!(route.rule_stats.view(1).hits, 0, "MATCH was never reached");
         }
 
+        /// `/rules` miss accounting follows the upstream wrapper: every
+        /// enabled rule walked past is a miss, a PASS-skipped match is a
+        /// hit, and an exhausted scan misses everything.
+        #[tokio::test]
+        async fn miss_counts_follow_the_upstream_walk() {
+            let tunnel = rematch_tunnel(
+                r#"
+rules:
+  - DOMAIN,a.test,REJECT
+  - DOMAIN,b.test,PASS
+  - DOMAIN-SUFFIX,test,REJECT
+  - DOMAIN,never.test,REJECT
+"#,
+            );
+            // a.test: rule 0 accepts.
+            routed(&tunnel, "a.test").await;
+            // b.test: rule 0 misses, rule 1 hits but is PASS, rule 2 accepts.
+            routed(&tunnel, "b.test").await;
+            // x.org: nothing matches, the whole list misses.
+            let (adapter, _) = routed(&tunnel, "x.org").await;
+            assert_eq!(adapter, "DIRECT");
+            let route = tunnel.inner().route();
+            let miss: Vec<u64> = route.rule_stats.misses().iter().map(|m| m.misses).collect();
+            let hit: Vec<u64> = (0..4).map(|i| route.rule_stats.view(i).hits).collect();
+            assert_eq!(hit, vec![1, 1, 1, 0]);
+            assert_eq!(miss, vec![2, 1, 1, 1]);
+        }
+
         /// A rematch-selected block that exhausts still commits the
         /// flow's one routing outcome: the aggregate `rule_match` sees
         /// the implicit DIRECT once, the transition itself is not a
@@ -6110,6 +6349,63 @@ sub-rules:
                 ))),
                 "the lookup ran once, inside the pass that demanded it"
             );
+        }
+
+        /// mihomo resolves `DstIP` lazily from the first rule that asks
+        /// for it: a `no-resolve` IP rule *above* that rule never sees the
+        /// address of a domain flow (RT-03), while the same rule after it
+        /// would. The flow below must hit rule 2 (REJECT), not rule 1.
+        #[tokio::test]
+        async fn no_resolve_rule_above_the_resolving_rule_stays_a_miss() {
+            use meow_dns::HostEntry;
+            use meow_rules::ipcidr::IpCidrRule;
+            let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+            hosts.insert(
+                "nr.test",
+                vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 1, 1))].into(),
+            );
+            let resolver = Resolver::new(vec![], vec![], DnsMode::Normal, hosts, true, true);
+            let tunnel = Tunnel::new(Arc::new(resolver));
+            let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+            tunnel.set_mode(TunnelMode::Rule);
+            let rules = || -> Vec<Box<dyn Rule>> {
+                vec![
+                    Box::new(IpCidrRule::new("10.0.0.0/8", "DIRECT", false, true).unwrap()),
+                    Box::new(IpCidrRule::new("10.0.0.0/8", "REJECT", false, false).unwrap()),
+                    Box::new(IpCidrRule::new("10.0.0.0/8", "DIRECT", false, true).unwrap()),
+                    Box::new(FinalRule::new("DIRECT")),
+                ]
+            };
+            tunnel.update_routing(res.proxies, rules(), HashMap::new(), res.dialer_registry);
+            let mut md = Metadata {
+                host: "nr.test".into(),
+                dst_port: 443,
+                network: Network::Tcp,
+                ..Default::default()
+            };
+            let target = tunnel
+                .inner()
+                .resolve_proxy_lazy(&mut md)
+                .await
+                .expect("route resolves");
+            assert_eq!(
+                target.adapter.name(),
+                "REJECT",
+                "rule 1 must not see the IP"
+            );
+            // A literal IP (or a hosts-filled one) is visible to no-resolve rules.
+            let mut ip_md = Metadata {
+                dst_ip: Some("10.1.1.1".parse().unwrap()),
+                dst_port: 443,
+                network: Network::Tcp,
+                ..Default::default()
+            };
+            let target = tunnel
+                .inner()
+                .resolve_proxy_lazy(&mut ip_md)
+                .await
+                .expect("route resolves");
+            assert_eq!(target.adapter.name(), "DIRECT");
         }
 
         /// A malformed `REMATCH-NAME` line drops itself, not the

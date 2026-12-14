@@ -242,6 +242,7 @@ enum ProcessPathOp {
 struct InTypeMask {
     http: bool,
     https: bool,
+    socks4: bool,
     socks5: bool,
     tproxy: bool,
     inner: bool,
@@ -255,6 +256,14 @@ struct MatchInput<'a> {
     /// paths never consult it — `Default` (nothing actionable) is their
     /// value.
     gate: DemandGate,
+    /// mihomo resolves a domain flow's `DstIP` lazily from the first rule
+    /// that asks for it (`helper.ResolveIP`), so every rule *before* that
+    /// one evaluated against an unresolved flow — a `no-resolve` IP rule
+    /// above it must not see the address. Rules whose source index is
+    /// `< ip_floor` are evaluated against `early` (the same flow without
+    /// `dst_ip`); later rules see `metadata`. `ip_floor == 0` disables it.
+    early: Option<&'a Metadata>,
+    ip_floor: usize,
 }
 
 /// Control-flow result of one scan pass over a slot range.
@@ -400,6 +409,7 @@ fn check_target(probe: &dyn TargetProbe, m: &CompiledMatchResult<'_>) -> TargetC
 /// gets its own wording so the log cannot conflate the two skips.
 fn note_pass_skip(probe: &dyn TargetProbe, m: &CompiledMatchResult<'_>) {
     if probe.rule_enabled(m.rule_index) {
+        probe.skipped_match(m.rule_index);
         debug!("{} match Pass rule", m.adapter_name);
     } else {
         debug!(
@@ -771,7 +781,10 @@ impl CompiledRuleSet {
                     return Some(m);
                 }
                 TargetCheck::Pass => note_pass_skip(probe, &m),
-                TargetCheck::Missing => on_missing(m),
+                TargetCheck::Missing => {
+                    probe.skipped_match(m.rule_index);
+                    on_missing(m);
+                }
             }
             tail_start += 1;
         }
@@ -809,6 +822,21 @@ impl CompiledRuleSet {
         probe: &dyn TargetProbe,
         gate: DemandGate,
     ) -> LazyMatchOutcome<'a> {
+        self.match_rules_lazy_view(metadata, None, rules, probe, gate)
+    }
+
+    /// [`Self::match_rules_lazy`] with mihomo's lazy-`DstIP` visibility:
+    /// `early = Some((floor, view))` evaluates every rule whose source
+    /// index is below `floor` against `view` (the flow as it was before
+    /// its destination was resolved) and the rest against `metadata`.
+    pub fn match_rules_lazy_view<'a>(
+        &'a self,
+        metadata: &Metadata,
+        early: Option<(usize, &Metadata)>,
+        rules: &'a [Box<dyn Rule>],
+        probe: &dyn TargetProbe,
+        gate: DemandGate,
+    ) -> LazyMatchOutcome<'a> {
         debug_assert_eq!(
             self.source_rule_count,
             rules.len(),
@@ -825,7 +853,9 @@ impl CompiledRuleSet {
             let mut on_missing = |m: CompiledMatchResult<'a>| skipped.push(m);
 
             let helper = RuleMatchHelper;
-            let input = MatchInput::new(metadata).with_gate(gate);
+            let input = MatchInput::new(metadata)
+                .with_gate(gate)
+                .with_early_view(early);
             'scan: {
                 if self.execution_plan == ExecutionPlan::LinearScan {
                     break 'scan match self.scan_range_ctl::<true, true>(
@@ -899,7 +929,10 @@ impl CompiledRuleSet {
                             break 'scan LazyMatchOutcome::Matched(m);
                         }
                         TargetCheck::Pass => note_pass_skip(probe, &m),
-                        TargetCheck::Missing => on_missing(m),
+                        TargetCheck::Missing => {
+                            probe.skipped_match(m.rule_index);
+                            on_missing(m);
+                        }
                     }
                     tail_start += 1;
                 }
@@ -1036,6 +1069,20 @@ impl CompiledRuleSet {
     ) -> ScanOutcome<'a> {
         let start = range.start;
         for (offset, slot) in self.slots[range].iter().enumerate() {
+            let early_input;
+            let input = match input.early {
+                Some(early) if STOP_ON_DEMAND && slot.rule_index() < input.ip_floor => {
+                    early_input = MatchInput {
+                        metadata: early,
+                        host: input.host,
+                        gate: input.gate,
+                        early: None,
+                        ip_floor: 0,
+                    };
+                    &early_input
+                }
+                _ => input,
+            };
             if STOP_ON_DEMAND {
                 if let Some((needs_ip, needs_process)) = slot_blocked(slot, input) {
                     return ScanOutcome::Blocked {
@@ -1160,7 +1207,10 @@ impl CompiledRuleSet {
                     // match loop's `continue GetRules` upstream. Distinct
                     // from `Missing`: never warned, never buffered.
                     TargetCheck::Pass => note_pass_skip(probe, &m),
-                    TargetCheck::Missing => on_missing(m),
+                    TargetCheck::Missing => {
+                        probe.skipped_match(m.rule_index);
+                        on_missing(m);
+                    }
                 }
             }
         }
@@ -1204,7 +1254,19 @@ impl<'a> MatchInput<'a> {
             metadata,
             host: metadata.rule_host(),
             gate: DemandGate::default(),
+            early: None,
+            ip_floor: 0,
         }
+    }
+
+    /// Rules with a source index below `floor` read `early` instead of the
+    /// resolved metadata — see [`MatchInput::early`].
+    fn with_early_view(mut self, early: Option<(usize, &'a Metadata)>) -> Self {
+        if let Some((floor, early)) = early {
+            self.early = Some(early);
+            self.ip_floor = floor;
+        }
+        self
     }
 
     /// The input with its demand gate set — [`Self::match_rules_lazy`]'s
@@ -1323,9 +1385,10 @@ fn dedup_fingerprint(payload: &str, op: &RuleOp) -> Option<String> {
         RuleOp::Uid(uid) => Some(uid.to_string()),
         RuleOp::Network(network) => Some(format!("{network:?}")),
         RuleOp::InType(mask) => Some(format!(
-            "{}{}{}{}{}{}",
+            "{}{}{}{}{}{}{}",
             u8::from(mask.http),
             u8::from(mask.https),
+            u8::from(mask.socks4),
             u8::from(mask.socks5),
             u8::from(mask.tproxy),
             u8::from(mask.inner),
@@ -1466,24 +1529,32 @@ impl ShadowOracle {
     }
 
     /// Some earlier star wildcard `*.rest` (with this adapter) matches
-    /// exactly the host `domain`: it splits as `<one non-empty label>.rest`.
+    /// the host `domain`: under upstream mihomo wildcard semantics `*` matches
+    /// zero or more bytes including dots, so `*.rest` matches any domain
+    /// ending in `.rest` with at least one non-empty label before it.
     fn star_covers(&self, domain: &str, adapter_index: usize) -> bool {
         if self.star_rests.is_empty() {
             return false;
         }
-        domain.split_once('.').is_some_and(|(label, rest)| {
-            !label.is_empty() && self.star_rests.get(rest) == Some(&adapter_index)
-        })
+        let mut start = 0;
+        while let Some(dot) = domain[start..].find('.') {
+            let next = start + dot + 1;
+            if next > 1 && self.star_rests.get(&domain[next..]) == Some(&adapter_index) {
+                return true;
+            }
+            start = next;
+        }
+        false
     }
 }
 
 /// The lowered `rest` of a star-shaped `*.rest` DOMAIN-WILDCARD payload —
-/// the only wildcard shape whose host set is exactly describable (one
-/// non-empty dot-free extra label, per [`GlobMatcher`] semantics). `None`
-/// for every other shape.
+/// the only wildcard shape whose host set is exactly describable (any
+/// non-empty prefix followed by `.rest`, per upstream `component/wildcard`
+/// semantics). `None` for every other shape (including `?`).
 fn star_rest(payload: &str) -> Option<String> {
     let rest = payload.strip_prefix("*.")?;
-    (!rest.is_empty() && !rest.contains('*')).then(|| rest.to_ascii_lowercase())
+    (!rest.is_empty() && !rest.contains(['*', '?'])).then(|| rest.to_ascii_lowercase())
 }
 
 /// Ops that are compile-time-provably false on this platform.
@@ -1665,7 +1736,9 @@ fn compile_op(rule_type: RuleType, payload: &str) -> Option<RuleOp> {
         RuleType::DomainSuffix => Some(RuleOp::DomainSuffix(payload.to_ascii_lowercase().into())),
         RuleType::DomainKeyword => Some(RuleOp::DomainKeyword(payload.to_ascii_lowercase().into())),
         RuleType::DomainRegex => compile_domain_regex(payload).map(RuleOp::DomainRegex),
-        RuleType::DomainWildcard => compile_domain_wildcard(payload).map(RuleOp::DomainWildcard),
+        RuleType::DomainWildcard => Some(RuleOp::DomainWildcard(Box::new(
+            compile_domain_wildcard(payload),
+        ))),
         // Host bits are truncated at compile time: matching only consults
         // the network prefix, and the canonical form lets textual variants
         // of the same network share one dedup fingerprint.
@@ -1920,8 +1993,17 @@ fn domain_keyword_matches(host: &str, keyword: &str) -> bool {
     if host.len() < needle.len() {
         return false;
     }
-    host.windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
+    let first = needle[0];
+    let rest = &needle[1..];
+    let end = host.len() - needle.len() + 1;
+    for i in 0..end {
+        if host[i].eq_ignore_ascii_case(&first)
+            && host[i + 1..i + needle.len()].eq_ignore_ascii_case(rest)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl RegexMatcher {
@@ -1942,141 +2024,57 @@ fn compile_domain_regex(pattern: &str) -> Option<Box<RegexMatcher>> {
     }))
 }
 
-/// A compiled DOMAIN-WILDCARD matcher.
-///
-/// Almost all wildcard patterns lower to a structural [`GlobMatcher`] that
-/// matches with byte comparisons and never touches the regex engine on the
-/// rule hot path. The rare shape the structural matcher declines (adjacent
-/// `*`, i.e. an empty interior segment) falls back to the original anchored
-/// regex so semantics stay identical.
+/// A compiled DOMAIN-WILDCARD matcher matching upstream mihomo
+/// `component/wildcard/wildcard.go::Match` 1:1 (`*` matches zero or more
+/// bytes including dots, `?` matches any single byte, ASCII case-insensitive).
 #[derive(Debug, Clone)]
-enum WildcardMatcher {
-    Glob(GlobMatcher),
-    Regex(Box<RegexMatcher>),
+struct WildcardMatcher {
+    pattern: Box<[u8]>,
 }
 
 impl WildcardMatcher {
     #[inline(always)]
     fn matches(&self, host: &str) -> bool {
-        match self {
-            Self::Glob(glob) => glob.matches(host),
-            Self::Regex(regex) => regex.matches(host),
-        }
+        wildcard_match_ignore_ascii_case(&self.pattern, host.as_bytes())
     }
 }
 
-/// Structural matcher for DOMAIN-WILDCARD patterns.
-///
-/// A wildcard pattern is a list of literal pieces separated by `*`, where each
-/// `*` matches one or more non-`.` bytes (a single DNS label fragment). This
-/// reproduces the wildcard regex `^(?i)<escaped, \* -> [^.]+>$` exactly for the
-/// ASCII hostnames that reach rule matching, but evaluates with anchored
-/// byte comparisons instead of running the regex engine per connection.
-#[derive(Debug, Clone)]
-struct GlobMatcher {
-    /// Literal pieces in pattern order. The first piece is anchored at the
-    /// start of the host and the last piece at the end; every adjacent pair is
-    /// separated by exactly one `*` consuming one or more non-`.` bytes. A
-    /// single piece (no `*`) degenerates to an exact match.
-    pieces: Box<[Box<[u8]>]>,
+/// Iterative two-pointer wildcard matcher matching upstream
+/// `component/wildcard/wildcard.go::Match`, with ASCII case-insensitive
+/// comparison (`*` = 0+ bytes including dots, `?` = any single byte).
+#[inline]
+fn wildcard_match_ignore_ascii_case(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star_p: Option<usize> = None;
+    let mut star_t: usize = 0;
+
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == b'?' || pattern[p].eq_ignore_ascii_case(&text[t])) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star_p = Some(p);
+            star_t = t;
+            p += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
-impl GlobMatcher {
-    /// Compile a wildcard pattern into anchored literal pieces, or return
-    /// `None` for shapes the structural matcher does not handle (adjacent `*`,
-    /// which leaves an empty interior piece) so the caller can fall back to a
-    /// regex.
-    fn compile(pattern: &str) -> Option<Self> {
-        let parts: Vec<&str> = pattern.split('*').collect();
-        // An interior piece sits between two stars; since each star already
-        // requires >=1 byte, an empty interior piece means adjacent stars,
-        // which we leave to the regex fallback rather than special-case here.
-        if parts.len() >= 3 && parts[1..parts.len() - 1].iter().any(|p| p.is_empty()) {
-            return None;
-        }
-        let pieces = parts
-            .into_iter()
-            .map(|p| Box::<[u8]>::from(p.as_bytes()))
-            .collect();
-        Some(Self { pieces })
+fn compile_domain_wildcard(pattern: &str) -> WildcardMatcher {
+    WildcardMatcher {
+        pattern: Box::<[u8]>::from(pattern.to_ascii_lowercase().as_bytes()),
     }
-
-    #[inline(always)]
-    fn matches(&self, host: &str) -> bool {
-        let host = host.as_bytes();
-        let pieces = &self.pieces;
-
-        // No `*`: exact, case-insensitive match.
-        if pieces.len() == 1 {
-            return host.eq_ignore_ascii_case(&pieces[0]);
-        }
-
-        // First piece anchored at the start.
-        let first = &pieces[0];
-        if host.len() < first.len() || !host[..first.len()].eq_ignore_ascii_case(first) {
-            return false;
-        }
-        let mut pos = first.len();
-
-        // Interior pieces float: each is preceded by a `*` that must consume a
-        // non-empty, dot-free gap. Match each at its earliest valid position,
-        // which leaves the most host for the remaining pieces.
-        for mid in &pieces[1..pieces.len() - 1] {
-            match find_after_dotfree_gap(host, pos, mid) {
-                Some(start) => pos = start + mid.len(),
-                None => return false,
-            }
-        }
-
-        // Last piece anchored at the end, preceded by a non-empty dot-free gap.
-        let last = &pieces[pieces.len() - 1];
-        if host.len() < last.len() {
-            return false;
-        }
-        let tail_start = host.len() - last.len();
-        if tail_start <= pos {
-            return false;
-        }
-        if !host[tail_start..].eq_ignore_ascii_case(last) {
-            return false;
-        }
-        !host[pos..tail_start].contains(&b'.')
-    }
-}
-
-/// Earliest `start > pos` such that `host[pos..start]` is non-empty and
-/// dot-free and `needle` matches case-insensitively at `start`. Returns `None`
-/// once a `.` in the gap rules out any later start, or `needle` cannot fit.
-/// `needle` is always non-empty (empty interior pieces are rejected at compile
-/// time).
-fn find_after_dotfree_gap(host: &[u8], pos: usize, needle: &[u8]) -> Option<usize> {
-    let mut start = pos + 1;
-    while start + needle.len() <= host.len() {
-        // The byte just added to the gap must not be a dot; once it is, no
-        // later start keeps the gap dot-free either.
-        if host[start - 1] == b'.' {
-            return None;
-        }
-        if host[start..start + needle.len()].eq_ignore_ascii_case(needle) {
-            return Some(start);
-        }
-        start += 1;
-    }
-    None
-}
-
-fn compile_domain_wildcard(pattern: &str) -> Option<Box<WildcardMatcher>> {
-    if let Some(glob) = GlobMatcher::compile(pattern) {
-        return Some(Box::new(WildcardMatcher::Glob(glob)));
-    }
-    // Fallback for shapes the structural matcher declines: keep the original
-    // anchored regex so wildcard semantics remain identical.
-    let escaped = regex::escape(pattern);
-    let expanded = escaped.replace(r"\*", r"[^.]+");
-    Some(Box::new(WildcardMatcher::Regex(Box::new(RegexMatcher {
-        regex: Regex::new(&format!("^(?i){expanded}$")).ok()?,
-        required_literal: required_literal_from_wildcard(pattern),
-    }))))
 }
 
 fn required_literal_from_plain_regex(pattern: &str) -> Option<String> {
@@ -2084,14 +2082,6 @@ fn required_literal_from_plain_regex(pattern: &str) -> Option<String> {
         return None;
     }
     Some(pattern.to_ascii_lowercase())
-}
-
-fn required_literal_from_wildcard(pattern: &str) -> Option<String> {
-    pattern
-        .split('*')
-        .filter(|part| !part.is_empty())
-        .max_by_key(|part| part.len())
-        .map(str::to_ascii_lowercase)
 }
 
 fn is_regex_meta_byte(byte: u8) -> bool {
@@ -2202,17 +2192,21 @@ fn compile_in_type(payload: &str) -> Option<InTypeMask> {
     let mut mask = InTypeMask {
         http: false,
         https: false,
+        socks4: false,
         socks5: false,
         tproxy: false,
         inner: false,
         anytls: false,
     };
     match payload.to_ascii_uppercase().as_str() {
-        "HTTP" => {
-            mask.http = true;
-            mask.https = true;
-        }
+        // `C.ParseType("HTTP")` is plain HTTP only (a CONNECT is HTTPS).
+        "HTTP" => mask.http = true,
         "HTTPS" => mask.https = true,
+        "SOCKS" => {
+            mask.socks4 = true;
+            mask.socks5 = true;
+        }
+        "SOCKS4" => mask.socks4 = true,
         "SOCKS5" => mask.socks5 = true,
         "TPROXY" => mask.tproxy = true,
         "INNER" => mask.inner = true,
@@ -2226,6 +2220,7 @@ fn in_type_matches(mask: InTypeMask, conn_type: ConnType) -> bool {
     match conn_type {
         ConnType::Http => mask.http,
         ConnType::Https => mask.https,
+        ConnType::Socks4 => mask.socks4,
         ConnType::Socks5 => mask.socks5,
         ConnType::TProxy => mask.tproxy,
         ConnType::Inner => mask.inner,
@@ -2457,10 +2452,10 @@ mod tests {
         );
 
         for (host, expected) in [
-            ("x.blocked7.example.com", "W7"),       // exactly one label
-            ("blocked7.example.com", "DIRECT"),     // apex: star needs a label
-            ("a.b.blocked7.example.com", "DIRECT"), // two labels: gap has a dot
-            ("X.BLOCKED9.EXAMPLE.COM", "W9"),       // case-folded by lower_host
+            ("x.blocked7.example.com", "W7"),   // one label
+            ("blocked7.example.com", "DIRECT"), // apex: needs a dot before blocked7
+            ("a.b.blocked7.example.com", "W7"), // two labels: `*` matches across dots (mihomo)
+            ("X.BLOCKED9.EXAMPLE.COM", "W9"),   // case-folded by lower_host
             ("unrelated.test", "DIRECT"),
         ] {
             let meta = Metadata {
@@ -3717,10 +3712,7 @@ mod tests {
         assert_eq!(result.adapter_name, "FallbackProxy");
         assert_eq!(result.adapter_index, None);
         assert_eq!(result.rule_type, RuleType::SubRule);
-        assert_eq!(
-            result.rule_payload,
-            "(DOMAIN,cond.example),blk,FallbackProxy"
-        );
+        assert_eq!(result.rule_payload, "(DOMAIN,cond.example)");
     }
 
     /// A false condition must *not* yield the fallback — the fourth
@@ -5415,6 +5407,33 @@ mod tests {
         }
     }
 
+    /// A look-ahead `DOMAIN-REGEX` (regexp2 in mihomo) is not lowerable to
+    /// the `regex` crate: it must stay on the fallback path and still route
+    /// like the legacy engine.
+    #[test]
+    fn lookahead_domain_regex_matches_like_legacy_engine() {
+        let rules: Vec<Box<dyn Rule>> = vec![
+            Box::new(DomainRegexRule::new("^(?!a)", "NotA").unwrap()),
+            Box::new(FinalRule::new("DIRECT")),
+        ];
+        let index = LegacyDomainIndex::build(&rules);
+        let compiled = CompiledRuleSet::build(&rules);
+        for (host, want) in [("bcd.example", "NotA"), ("abc.example", "DIRECT")] {
+            let metadata = Metadata {
+                host: host.into(),
+                dst_port: 443,
+                ..Default::default()
+            };
+            let legacy = match_engine::match_rules(&metadata, &rules, &index, &|_: &str| true)
+                .map(|m| (m.adapter_name, m.rule_type, m.rule_payload));
+            let got = compiled
+                .match_rules(&metadata, &rules, &|_: &str| true)
+                .map(|m| (m.adapter_name, m.rule_type, m.rule_payload));
+            assert_eq!(got, legacy, "metadata host={host}");
+            assert_eq!(got.expect("matched").0, want, "host={host}");
+        }
+    }
+
     #[test]
     fn compiled_rules_match_legacy_engine_for_lowered_and_fallback_rules() {
         let rules: Vec<Box<dyn Rule>> = vec![
@@ -5540,13 +5559,6 @@ mod tests {
 
     #[test]
     fn glob_matcher_matches_wildcard_regex_semantics() {
-        // Reference: the exact regex the legacy DomainWildcardRule compiles.
-        fn reference(pattern: &str) -> Regex {
-            let escaped = regex::escape(pattern);
-            let expanded = escaped.replace(r"\*", r"[^.]+");
-            Regex::new(&format!("^(?i){expanded}$")).unwrap()
-        }
-
         let patterns = [
             "*.example.com",
             "example.*",
@@ -5559,13 +5571,16 @@ mod tests {
             "*.co.uk",
             "*",
             "*.*",
-            "**.example.com", // adjacent stars -> regex fallback path
+            "**.example.com",
             "exact.example.com",
+            "?.example.com",
+            "a?.example.com",
         ];
         let hosts = [
             "",
             "example.com",
             "a.example.com",
+            "ab.example.com",
             "a.b.example.com",
             "a.b.c.example.com",
             "one.example.com",
@@ -5584,13 +5599,23 @@ mod tests {
             "ONE.EXAMPLE.COM",
         ];
 
+        let helper = RuleMatchHelper;
         for pattern in patterns {
-            let re = reference(pattern);
-            let matcher = compile_domain_wildcard(pattern).expect("wildcard must compile");
+            let rule = DomainWildcardRule::new(pattern, "P").expect("rule must compile");
+            let matcher = compile_domain_wildcard(pattern);
             for host in hosts {
+                let meta = Metadata {
+                    host: host.into(),
+                    ..Default::default()
+                };
+                // Empty host is skipped by DomainWildcardRule::match_metadata
+                // (empty rule_host returns false), so compare non-empty hosts.
+                if host.is_empty() {
+                    continue;
+                }
                 assert_eq!(
                     matcher.matches(host),
-                    re.is_match(host),
+                    rule.match_metadata(&meta, &helper),
                     "pattern={pattern:?} host={host:?}",
                 );
             }
@@ -5599,20 +5624,17 @@ mod tests {
 
     #[test]
     fn common_wildcards_compile_to_glob_not_regex() {
-        for pattern in ["*.example.com", "example.*", "*.example.*", "a*b.com"] {
-            assert!(
-                matches!(
-                    *compile_domain_wildcard(pattern).unwrap(),
-                    WildcardMatcher::Glob(_)
-                ),
-                "expected structural glob for {pattern:?}",
-            );
+        for pattern in [
+            "*.example.com",
+            "example.*",
+            "*.example.*",
+            "a*b.com",
+            "**.example.com",
+            "?.example.com",
+        ] {
+            let matcher = compile_domain_wildcard(pattern);
+            assert_eq!(matcher.pattern.len(), pattern.len());
         }
-        // Adjacent stars are the documented fallback to the regex engine.
-        assert!(matches!(
-            *compile_domain_wildcard("**.example.com").unwrap(),
-            WildcardMatcher::Regex(_)
-        ));
     }
 
     #[derive(Default)]

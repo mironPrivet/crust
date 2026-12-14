@@ -14,6 +14,11 @@ pub struct DirectAdapter {
     /// adapter (upstream `outbound.NewCompatible()` — a `*Direct` with the
     /// `C.Compatible` type tag, used as GLOBAL's default member).
     adapter_type: AdapterType,
+    /// The configured `proxies:` name of a user-declared `type: direct`
+    /// node; `None` for the built-ins, which report `DIRECT`/`COMPATIBLE`.
+    /// mihomo's adapter reports the configured name, and dashboards select
+    /// group members by it.
+    configured_name: Option<Box<str>>,
     /// Optional internal DNS resolver. When set, `dial_tcp` resolves
     /// hostnames via this resolver instead of the OS resolver — this is
     /// important when meow-rs *is* the system DNS, because routing a direct
@@ -47,12 +52,20 @@ impl DirectAdapter {
     pub fn new() -> Self {
         Self {
             adapter_type: AdapterType::Direct,
+            configured_name: None,
             resolver: None,
             direct_slot: None,
             connect_timeout: None,
             fragment: None,
             health: ProxyHealth::new(),
         }
+    }
+
+    /// Report `name` (the node's configured `proxies:` name) instead of the
+    /// built-in `DIRECT`, as mihomo's `Direct` adapter does.
+    pub fn with_name(mut self, name: &str) -> Self {
+        self.configured_name = Some(name.into());
+        self
     }
 
     /// `COMPATIBLE` built-in — a direct dialer carrying the `Compatible`
@@ -146,6 +159,18 @@ impl DirectAdapter {
             return Ok(vec![SocketAddr::new(ip, metadata.dst_port)]);
         }
 
+        // 2b. A libc `inet_aton` spelling (`2130706433`, `0177.0.0.1`, `1.2.3`,
+        //     `0x7f000001`) is a name that fails to resolve in mihomo (its
+        //     resolver answers NXDOMAIN, Go's `isDomainName` refuses an
+        //     all-numeric label); getaddrinfo would fold it into an IP the
+        //     rules never saw as one, bypassing `IP-CIDR,...,REJECT` (#734).
+        if meow_common::is_inet_aton_spelling(metadata.host.trim_end_matches('.')) {
+            return Err(MeowError::Dns(format!(
+                "direct: no such host {}",
+                metadata.host
+            )));
+        }
+
         // 3. Resolve via meow-rs's internal resolver if available. Falls back
         //    to the OS resolver only when no resolver was injected (tests,
         //    standalone usage).
@@ -198,13 +223,12 @@ impl DirectAdapter {
     /// `true` when `metadata` names a host the `dns.direct-nameserver`
     /// resolver should answer for: a real name (not an IP literal), except
     /// a UDP flow whose name was only snooped back from the destination IP
-    /// (`DnsMode::Mapping`, redir-host). mihomo's UDP dial drops that host
+    /// (`DnsMode::Mapping`, redir-host) or a `hosts:` entry
+    /// (`DnsMode::Hosts`). mihomo's UDP dial drops that host
     /// (`Metadata.Pure()`) and sends to the address the client chose; TCP
     /// keeps the host and re-resolves it, so it stays covered here.
     fn is_named(metadata: &Metadata) -> bool {
-        let snooped_udp = metadata.network == meow_common::Network::Udp
-            && metadata.dns_mode == meow_common::DnsMode::Mapping
-            && metadata.dst_ip.is_some();
+        let snooped_udp = metadata.network == meow_common::Network::Udp && metadata.name_is_label();
         !snooped_udp
             && !metadata.host.is_empty()
             && meow_common::metadata_ip_literal(&metadata.host).is_none()
@@ -439,6 +463,9 @@ where
 #[async_trait]
 impl ProxyAdapter for DirectAdapter {
     fn name(&self) -> &str {
+        if let Some(name) = &self.configured_name {
+            return name;
+        }
         match self.adapter_type {
             AdapterType::Compatible => "COMPATIBLE",
             _ => "DIRECT",

@@ -339,10 +339,10 @@ async fn netns_dhcp_inform_and_interface_switch() {
                 ack.extend_from_slice(&[6, 4]);
                 ack.extend_from_slice(&dns_ip.octets());
                 ack.push(255);
-                let target = if !ciaddr.is_unspecified() {
-                    SocketAddr::new(IpAddr::V4(ciaddr), peer.port())
-                } else {
+                let target = if ciaddr.is_unspecified() {
                     SocketAddr::from(([255, 255, 255, 255], peer.port()))
+                } else {
+                    SocketAddr::new(IpAddr::V4(ciaddr), peer.port())
                 };
                 let _ = sock.send_to(&ack, target).await;
             }

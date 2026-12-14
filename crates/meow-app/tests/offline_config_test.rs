@@ -792,7 +792,7 @@ async fn config_test_named_tun_validates_offline() {
 
 #[cfg(feature = "ss")]
 #[tokio::test]
-async fn config_test_rejects_static_bad_ss_cipher_even_when_lenient() {
+async fn config_test_repairs_static_bad_ss_cipher_and_passes() {
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("bad-static-ss.yaml");
     std::fs::write(
@@ -801,18 +801,21 @@ async fn config_test_rejects_static_bad_ss_cipher_even_when_lenient() {
     )
     .unwrap();
     let output = run_offline(directory.path(), &config).await;
+    // Owner decision (CF-05/08): `-t` passes (exit 0) and lists the
+    // in-memory repair; the node stays bound as a dead placeholder.
     assert!(
-        !output.status.success(),
-        "a terminal static leaf parse failure must fail -t: {output:?}"
+        output.status.success(),
+        "a terminal static leaf parse failure is repaired, -t exits 0: {output:?}"
     );
     let logs = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(logs.contains("config repaired:"), "{logs}");
     assert!(logs.contains("ssout"), "{logs}");
     assert!(logs.contains("cipher"), "{logs}");
-    assert!(!logs.contains("Configuration test passed"), "{logs}");
+    assert!(logs.contains("Configuration test passed"), "{logs}");
     assert!(!logs.contains("test-secret"), "{logs}");
 }
 

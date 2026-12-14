@@ -34,19 +34,28 @@ impl Credentials {
 pub struct AuthConfig {
     pub credentials: Arc<Credentials>,
     /// Source IP ranges that bypass auth. Always includes 127.0.0.1/32 and ::1/128.
-    pub skip_prefixes: Vec<IpNet>,
+    skip_prefixes: parking_lot::RwLock<Vec<IpNet>>,
 }
 
 impl AuthConfig {
     pub fn new(credentials: Arc<Credentials>, skip_prefixes: Vec<IpNet>) -> Self {
         Self {
             credentials,
-            skip_prefixes,
+            skip_prefixes: parking_lot::RwLock::new(skip_prefixes),
         }
     }
 
     pub fn should_skip(&self, src_ip: &IpAddr) -> bool {
-        self.skip_prefixes.iter().any(|net| net.contains(src_ip))
+        self.skip_prefixes
+            .read()
+            .iter()
+            .any(|net| net.contains(src_ip))
+    }
+
+    /// Swap the skip-auth prefixes in place (mihomo's
+    /// `inbound.SetSkipAuthPrefixes` via `PATCH /configs`).
+    pub fn set_skip_prefixes(&self, prefixes: Vec<IpNet>) {
+        *self.skip_prefixes.write() = prefixes;
     }
 }
 

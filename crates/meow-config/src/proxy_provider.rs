@@ -66,8 +66,9 @@ pub struct ProxyProvider {
     pub slot: ProviderSlot,
     pub vehicle_type: &'static str,
     vehicle: Vehicle,
-    filter: Option<fancy_regex::Regex>,
-    exclude_filter: Option<fancy_regex::Regex>,
+    /// Backtick-separated alternatives (see [`compile_backtick_regexes`]).
+    filter: Vec<fancy_regex::Regex>,
+    exclude_filter: Vec<fancy_regex::Regex>,
     exclude_type: Vec<String>,
     pub health_check: Option<HealthCheckConfig>,
     updated_at: AtomicU,
@@ -207,12 +208,17 @@ type WeakSlot = std::sync::Weak<RwLock<Vec<Arc<dyn Proxy>>>>;
 /// Compiled group-level member filter (issue #358): the `filter`,
 /// `exclude-filter`, and `exclude-type` fields declared on a proxy-group
 /// apply to the proxies that group pulls from providers (`use:` /
-/// `include-all`), mirroring mihomo. Static `proxies:` members bypass the
-/// filter, also matching upstream (compatible providers are not filtered).
+/// `include-all`), mirroring mihomo. Static `proxies:` members bypass
+/// `filter` only (compatible providers are not filtered) but are still
+/// subject to `exclude-filter` / `exclude-type` ([`Self::keep_static`]).
 #[derive(Clone, Debug)]
 pub struct GroupFilter {
-    filter: Option<fancy_regex::Regex>,
-    exclude_filter: Option<fancy_regex::Regex>,
+    /// `filter` split on `` ` `` (mihomo's alternative separator): a name
+    /// passes when any alternative matches.
+    filter: Vec<fancy_regex::Regex>,
+    /// `exclude-filter`, split the same way: a name is dropped when any
+    /// alternative matches.
+    exclude_filter: Vec<fancy_regex::Regex>,
     exclude_type: Vec<String>,
 }
 
@@ -220,10 +226,11 @@ impl GroupFilter {
     /// Compile the filter fields of a raw proxy-group. Returns `Ok(None)`
     /// when the group declares no filtering at all.
     pub fn from_raw_group(raw: &crate::raw::RawProxyGroup) -> Result<Option<Self>, String> {
-        let filter = compile_opt_regex(&raw.filter, "filter")?;
-        let exclude_filter = compile_opt_regex(&raw.exclude_filter, "exclude-filter")?;
+        let filter = compile_backtick_regexes(raw.filter.as_deref(), "filter")?;
+        let exclude_filter =
+            compile_backtick_regexes(raw.exclude_filter.as_deref(), "exclude-filter")?;
         let exclude_type = split_exclude_types(raw.exclude_type.as_deref());
-        if filter.is_none() && exclude_filter.is_none() && exclude_type.is_empty() {
+        if filter.is_empty() && exclude_filter.is_empty() && exclude_type.is_empty() {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -233,22 +240,31 @@ impl GroupFilter {
         }))
     }
 
-    pub(crate) fn keep(&self, proxy: &dyn Proxy) -> bool {
+    /// Whether a static `proxies:` member survives. mihomo's `GetProxies`
+    /// skips `filter` for the compatible provider that holds them, but
+    /// `exclude-filter` and `exclude-type` run over the whole member list.
+    pub(crate) fn keep_static(&self, proxy: &dyn Proxy) -> bool {
         let name = proxy.name();
-        if let Some(re) = &self.filter {
-            if !regex_matches(re, name) {
-                return false;
-            }
-        }
-        if let Some(re) = &self.exclude_filter {
-            if regex_matches(re, name) {
-                return false;
-            }
+        if self.exclude_filter.iter().any(|re| regex_matches(re, name)) {
+            return false;
         }
         !self
             .exclude_type
             .iter()
             .any(|t| adapter_type_matches(t, proxy.adapter_type()))
+    }
+
+    /// Whether `filter` lets a name through (no `filter` lets all through).
+    pub(crate) fn passes_filter(&self, name: &str) -> bool {
+        self.filter.is_empty() || self.filter.iter().any(|re| regex_matches(re, name))
+    }
+
+    pub(crate) fn keep(&self, proxy: &dyn Proxy) -> bool {
+        let name = proxy.name();
+        if !self.filter.is_empty() && !self.filter.iter().any(|re| regex_matches(re, name)) {
+            return false;
+        }
+        self.keep_static(proxy)
     }
 }
 
@@ -523,7 +539,9 @@ impl ProxyProvider {
                     .map_err(|e| format!("proxy-provider '{name}': {e}"))?;
                 std::fs::write(&path, text)
                     .map_err(|e| format!("proxy-provider '{name}': writing inline payload: {e}"))?;
-                (Vehicle::File(path), "File")
+                // Reported as `Inline`, as mihomo does; the file is an
+                // implementation detail.
+                (Vehicle::File(path), "Inline")
             }
             "http" => {
                 let url = raw
@@ -567,8 +585,9 @@ impl ProxyProvider {
             t => return Err(format!("unknown proxy-provider type '{t}'")),
         };
 
-        let filter = compile_opt_regex(&raw.filter, "filter")?;
-        let exclude_filter = compile_opt_regex(&raw.exclude_filter, "exclude-filter")?;
+        let filter = compile_backtick_regexes(raw.filter.as_deref(), "filter")?;
+        let exclude_filter =
+            compile_backtick_regexes(raw.exclude_filter.as_deref(), "exclude-filter")?;
         let exclude_type = split_exclude_types(raw.exclude_type.as_deref());
 
         // Probed every `interval` by `ProxyProviderRefreshSupervisor`.
@@ -1417,6 +1436,7 @@ impl ProxyProvider {
         // `ss://`/`vmess://`/... links instead of YAML, and mihomo's
         // provider parser has the same fallback (`convert.ConvertsV2Ray`).
         let mut proxy_maps = parse_payload_maps(content)?;
+        crate::weak_decode::weak_decode_proxies(&mut proxy_maps);
 
         // Pre-resolve any DNS-sourced ECH configs into inline base64 — keeps
         // `parse_proxy` itself sync. An `ech-opts.enable: true` node with no
@@ -1455,15 +1475,16 @@ impl ProxyProvider {
                 .unwrap_or("")
                 .to_lowercase();
 
-            if let Some(ref re) = self.filter {
-                if !regex_matches(re, raw_name) {
-                    continue;
-                }
+            if !self.filter.is_empty() && !self.filter.iter().any(|re| regex_matches(re, raw_name))
+            {
+                continue;
             }
-            if let Some(ref re) = self.exclude_filter {
-                if regex_matches(re, raw_name) {
-                    continue;
-                }
+            if self
+                .exclude_filter
+                .iter()
+                .any(|re| regex_matches(re, raw_name))
+            {
+                continue;
             }
             if self.exclude_type.iter().any(|t| t == &raw_type) {
                 continue;
@@ -2304,16 +2325,20 @@ fn yaml_proxy_list(
     }
 }
 
-fn compile_opt_regex(
-    pattern: &Option<String>,
+/// Compile a mihomo `filter` / `exclude-filter` value: `` ` `` separates
+/// alternatives, each its own regex (`strings.Split(filter, "`")`). An absent
+/// or empty value yields no regex at all.
+fn compile_backtick_regexes(
+    pattern: Option<&str>,
     field: &str,
-) -> Result<Option<fancy_regex::Regex>, String> {
-    match pattern.as_deref() {
-        Some(p) => fancy_regex::Regex::new(p)
-            .map(Some)
-            .map_err(|e| format!("{field} regex error: {e}")),
-        None => Ok(None),
-    }
+) -> Result<Vec<fancy_regex::Regex>, String> {
+    let Some(pattern) = pattern.filter(|p| !p.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    pattern
+        .split('`')
+        .map(|part| fancy_regex::Regex::new(part).map_err(|e| format!("{field} regex error: {e}")))
+        .collect()
 }
 
 /// Evaluate a `filter`/`exclude-filter` fancy-regex against a node name.
@@ -2816,7 +2841,7 @@ mod tests {
             ) else {
                 panic!("a malformed expected-status must fail the build")
             };
-            assert!(err.contains("expected"), "unexpected: {err}");
+            assert!(err.contains("invalid range"), "unexpected: {err}");
         }
         // …and a good spec is echoed verbatim for the probe path.
         let cfg = build_health_check_config(
@@ -3359,16 +3384,55 @@ header:
         write_provider_file(tmp.path(), &[("US ss", "ss"), ("US direct", "direct")]);
         let provider = file_provider(tmp.path()).await;
 
-        // Note: parse_direct keeps DirectAdapter's hardcoded "DIRECT" name.
+        // A `type: direct` node keeps its configured name, as in mihomo.
         let by_alias = provider.derived_slot(&group_filter(None, None, Some(&["ss"])));
-        assert_eq!(slot_names(&by_alias), ["DIRECT"]);
+        assert_eq!(slot_names(&by_alias), ["US direct"]);
 
         let by_display = provider.derived_slot(&group_filter(None, None, Some(&["Shadowsocks"])));
-        assert_eq!(slot_names(&by_display), ["DIRECT"]);
+        assert_eq!(slot_names(&by_display), ["US direct"]);
 
         // mihomo-style `|`-separated string form.
         let piped = provider.derived_slot(&group_filter(None, None, Some(&["ss|direct"])));
         assert!(slot_names(&piped).is_empty());
+    }
+
+    #[tokio::test]
+    async fn group_filter_backtick_separates_alternatives() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        write_provider_file(
+            tmp.path(),
+            &[
+                ("US 1", "ss"),
+                ("HK 1", "ss"),
+                ("JP 1", "ss"),
+                ("SG 1", "ss"),
+            ],
+        );
+        let provider = file_provider(tmp.path()).await;
+
+        // mihomo: `strings.Split(filter, "`")`, any alternative may match.
+        let f = group_filter(Some("US`JP"), None, None);
+        assert_eq!(slot_names(&provider.derived_slot(&f)), ["US 1", "JP 1"]);
+        let f = group_filter(None, Some("HK`SG"), None);
+        assert_eq!(slot_names(&provider.derived_slot(&f)), ["US 1", "JP 1"]);
+    }
+
+    #[tokio::test]
+    async fn group_filter_static_members_skip_filter_but_not_excludes() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        write_provider_file(tmp.path(), &[("p1", "ss"), ("p2", "ss")]);
+        let provider = file_provider(tmp.path()).await;
+        let members = provider.proxies();
+        let (p1, p2) = (&members[0], &members[1]);
+
+        // mihomo: `filter` is not applied to the compatible provider that
+        // holds `proxies:`, `exclude-filter` / `exclude-type` are.
+        let f = group_filter(Some("zzz"), Some("p2"), None);
+        assert!(f.keep_static(p1.as_ref()));
+        assert!(!f.keep_static(p2.as_ref()));
+        assert!(!f.keep(p1.as_ref()), "a provider member must match filter");
+        let f = group_filter(None, None, Some(&["ss"]));
+        assert!(!f.keep_static(p1.as_ref()));
     }
 
     #[test]

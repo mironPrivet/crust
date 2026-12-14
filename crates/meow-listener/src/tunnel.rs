@@ -471,14 +471,16 @@ async fn run_udp_session(
     // Subscribe to flush before dial so a flush landing mid-dial still ends
     // the session.
     let mut flush = inner.udp_flush_watch();
-    let conn: Arc<dyn meow_common::ProxyPacketConn> =
-        match inner.dial_udp(proxy.as_ref(), &metadata).await {
-            Ok(c) => Arc::from(c),
-            Err(e) => {
-                debug!("tunnel UDP dial_udp via {} failed: {e}", proxy.name());
-                return;
-            }
-        };
+    let conn: Arc<dyn meow_common::ProxyPacketConn> = match inner
+        .dial_udp_tracked(proxy.as_ref(), &metadata, &rule_name, &rule_payload)
+        .await
+    {
+        Ok(c) => Arc::from(c),
+        Err(e) => {
+            debug!("tunnel UDP dial_udp via {} failed: {e}", proxy.name());
+            return;
+        }
+    };
     drop(_route);
 
     // Dedicated reply reader task (cancel-safe `#514` pattern for stream-framed

@@ -64,6 +64,7 @@ fn test_state(cors: meow_config::ApiCorsConfig, secret: Option<&str>) -> Arc<App
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors,
     })
 }
@@ -214,6 +215,27 @@ async fn cors_no_secret_mode_emits_no_grants() {
 }
 
 #[tokio::test]
+async fn cors_no_secret_mode_still_stamps_vary_origin_on_plain_answers() {
+    // Upstream's middleware appends `Vary: Origin` to every non-preflight
+    // answer, grant or not. The no-secret controller keeps its no-grants
+    // posture but carries the same cache hint, with no CORS grant headers.
+    let state = test_state(configured(&["*"], true), None);
+    let resp = create_router(state)
+        .oneshot(
+            Request::get("/version")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(vary_values(&resp), vec!["origin"]);
+    assert!(!resp
+        .headers()
+        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+}
+
+#[tokio::test]
 async fn cors_absent_map_no_origin_gets_vary_only() {
     let state = test_state(Default::default(), Some("s3cret"));
     let resp = create_router(state)
@@ -334,7 +356,8 @@ async fn cors_configured_head_actual_gets_no_acao() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    // chi registers no HEAD for a `Get` route: the 405 `/` answers.
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert!(!resp
         .headers()
         .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
@@ -1369,6 +1392,7 @@ async fn get_configs_never_echoes_controller_tls_keys() {
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     });
     let resp = create_router(state)
@@ -1383,6 +1407,10 @@ async fn get_configs_never_echoes_controller_tls_keys() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_string(resp).await;
     assert!(!body.contains("SECRET-KEY-MATERIAL"), "{body}");
-    assert!(!body.contains("private-key"), "{body}");
+    // mihomo's inert `tuic-server` object carries an empty `private-key`;
+    // only a non-empty value would be a leak.
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["tuic-server"]["private-key"], "", "{body}");
+    assert_eq!(body.matches("private-key").count(), 1, "{body}");
     assert!(!body.contains("external-controller-tls"), "{body}");
 }

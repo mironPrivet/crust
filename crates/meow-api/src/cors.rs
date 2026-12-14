@@ -71,16 +71,16 @@ fn origin_allowed(allow_origins: &[String], origin: &str) -> bool {
     if allow_all(allow_origins) {
         return true;
     }
-    let origin = origin.to_ascii_lowercase();
+    let ob = origin.as_bytes();
     allow_origins.iter().any(|p| {
-        let p = p.to_ascii_lowercase();
         if let Some(star) = p.find('*') {
-            let (pre, suf) = (&p[..star], &p[star + 1..]);
-            origin.len() >= pre.len() + suf.len()
-                && origin.starts_with(pre)
-                && origin.ends_with(suf)
+            let pre = &p.as_bytes()[..star];
+            let suf = &p.as_bytes()[star + 1..];
+            ob.len() >= pre.len() + suf.len()
+                && ob[..pre.len()].eq_ignore_ascii_case(pre)
+                && ob[ob.len() - suf.len()..].eq_ignore_ascii_case(suf)
         } else {
-            p == origin
+            p.eq_ignore_ascii_case(origin)
         }
     })
 }
@@ -110,6 +110,19 @@ fn canonical_header_key(s: &str) -> String {
         upper = c == '-';
     }
     out
+}
+
+/// The no-secret controller mounts no CORS grants (see the module docs), but
+/// upstream's middleware still stamps `Vary: Origin` on every non-preflight
+/// answer — a cache hint, not a grant. Mirror just that: the response
+/// carries the header and nothing else changes.
+pub async fn vary_origin_only(req: Request<Body>, next: Next) -> Response<Body> {
+    let preflight = is_preflight(&req);
+    let mut resp = next.run(req).await;
+    if !preflight {
+        resp.headers_mut().append(header::VARY, VARY_ORIGIN);
+    }
+    resp
 }
 
 /// The configured `cors.New` middleware — verbatim wire mirror of the
@@ -196,7 +209,7 @@ pub async fn handle(
         .collect();
     if !requested
         .iter()
-        .all(|name| ALLOWED_HEADERS.contains(&name.to_ascii_lowercase().as_str()))
+        .all(|name| ALLOWED_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name)))
     {
         return resp;
     }
@@ -237,4 +250,25 @@ pub async fn handle(
         h.insert(AC_ALLOW_PRIVATE_NETWORK, HeaderValue::from_static("true"));
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_allowed_handles_exact_case_insensitive_and_wildcard() {
+        let exact = vec!["https://Example.COM".to_string()];
+        assert!(origin_allowed(&exact, "https://example.com"));
+        assert!(origin_allowed(&exact, "HTTPS://EXAMPLE.COM"));
+        assert!(!origin_allowed(&exact, "https://other.com"));
+
+        let glob = vec!["https://*.Example.com:8443".to_string()];
+        assert!(origin_allowed(&glob, "https://sub.example.com:8443"));
+        assert!(origin_allowed(&glob, "HTTPS://A.B.EXAMPLE.COM:8443"));
+        assert!(!origin_allowed(&glob, "https://example.com:8443"));
+
+        assert!(origin_allowed(&[], "https://anything.test"));
+        assert!(origin_allowed(&["*".to_string()], "https://anything.test"));
+    }
 }

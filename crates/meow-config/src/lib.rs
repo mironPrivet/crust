@@ -24,7 +24,9 @@ pub mod proxy_parser;
 pub mod proxy_provider;
 pub mod proxy_provider_refresh;
 pub mod raw;
+pub mod repair;
 pub mod rule_parser;
+mod rule_repair;
 pub mod rule_provider;
 pub mod rule_provider_refresh;
 mod safe_path;
@@ -48,6 +50,7 @@ pub fn global_ua_serial() -> &'static tokio::sync::Mutex<()> {
 }
 
 pub(crate) mod validation;
+mod weak_decode;
 mod yaml_tree;
 
 pub use dropped_providers::DroppedProviders;
@@ -159,6 +162,10 @@ pub struct Config {
 /// A single parsed entry from the top-level `tunnels:` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelForwardConfig {
+    /// Listener name for `IN-NAME` rules: the `listeners:` entry's name for a
+    /// `type: tunnel` listener, `None` for a top-level `tunnels:` line (the
+    /// app names those `tunnel-<index>`).
+    pub name: Option<String>,
     pub tcp: bool,
     pub udp: bool,
     pub address: std::net::SocketAddr,
@@ -229,10 +236,17 @@ fn parse_tunnel_networks<'a>(
 
 /// Parse the top-level `tunnels:` section into [`TunnelForwardConfig`] entries.
 pub fn parse_tunnels(raw: &raw::RawConfig) -> anyhow::Result<Vec<TunnelForwardConfig>> {
+    let mut out = Vec::new();
+    // `listeners:` entries of `type: tunnel` (mihomo's `TunnelOption`).
+    let (default_bind, _) = listener_bind_inputs(raw);
+    for raw_l in raw.listeners.as_deref().unwrap_or(&[]) {
+        if raw_l.listener_type.eq_ignore_ascii_case("tunnel") {
+            out.extend(tunnel_listener_forwards(raw_l, &default_bind)?);
+        }
+    }
     let Some(entries) = raw.tunnels.as_deref() else {
-        return Ok(Vec::new());
+        return Ok(out);
     };
-    let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
         match entry {
             raw::RawTunnelEntry::String(s) => {
@@ -251,6 +265,7 @@ pub fn parse_tunnels(raw: &raw::RawConfig) -> anyhow::Result<Vec<TunnelForwardCo
                     .filter(|p| !p.is_empty())
                     .map(str::to_string);
                 out.push(TunnelForwardConfig {
+                    name: None,
                     tcp,
                     udp,
                     address,
@@ -276,6 +291,7 @@ pub fn parse_tunnels(raw: &raw::RawConfig) -> anyhow::Result<Vec<TunnelForwardCo
                     .filter(|p| !p.is_empty())
                     .map(str::to_string);
                 out.push(TunnelForwardConfig {
+                    name: None,
                     tcp,
                     udp,
                     address,
@@ -1032,6 +1048,14 @@ pub struct NamedListener {
     /// bind; Linux only (warned and ignored elsewhere).
     #[serde(default)]
     pub routing_mark: Option<u32>,
+    /// `listeners[].users` on `type: mixed|http|socks`: the listener's OWN
+    /// credential store (upstream `AuthUsers.GetAuthStore`). `None` = key
+    /// absent, the global `authentication:` store applies; `Some(empty)` =
+    /// `users: []`, authentication is switched off for this listener; a
+    /// non-empty store replaces the global one and, like upstream, is
+    /// exempt from `skip-auth-prefixes` and `lan-allowed-ips`.
+    #[serde(skip)]
+    pub users: Option<std::sync::Arc<meow_common::Credentials>>,
 }
 
 /// Parsed + validated `tun:` section (issue #326). Consumed by the app
@@ -1936,7 +1960,7 @@ pub async fn load_raw_config(path: &str) -> Result<raw::RawConfig, anyhow::Error
             e.valid_up_to()
         )
     })?;
-    parse_raw_yaml(content)
+    parse_raw_yaml_from(content, Some(path))
 }
 
 pub async fn load_config_from_str(content: &str) -> Result<Config, anyhow::Error> {
@@ -2103,6 +2127,23 @@ fn yaml_ser_options() -> serde_saphyr::SerializerOptions {
 /// order, and `line {l} column {c}`/`field.path` diagnostics a
 /// `serde_json::Value` intermediate had lost (PR #827).
 pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
+    parse_raw_yaml_from(content, None)
+}
+
+/// Whether the document asked for `strict: true` (the opt-in refusal
+/// mode): the repair passes then stay out of the way.
+fn strict_requested(root: &yaml_tree::SpannedNode<'_>) -> bool {
+    yaml_tree::top_level_bool(root, "strict") == Some(true)
+}
+
+/// [`parse_raw_yaml`] naming the document's origin (the config file path)
+/// so every `config repaired:` line says which file it is about. The
+/// repairs ([`repair`]) are applied to the in-memory document only — the
+/// file is never rewritten.
+pub fn parse_raw_yaml_from(
+    content: &str,
+    origin: Option<&str>,
+) -> Result<raw::RawConfig, anyhow::Error> {
     if !yaml_within_depth(content) {
         return Err(anyhow::anyhow!(
             "YAML document exceeds {MAX_YAML_DEPTH} levels of nesting"
@@ -2115,11 +2156,15 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
     // below the 32-level budget (migration review F1). The join is a
     // synchronous block on paths that already parsed inline — startup and
     // reload — so nothing downstream changes. See `meow_common::yaml`.
+    let origin_owned: Option<String> = origin.map(str::to_string);
     let raw = meow_common::yaml::run_on_parse_stack(
         content,
-        |doc| -> Result<raw::RawConfig, anyhow::Error> {
-            let root: yaml_tree::SpannedNode =
+        move |doc| -> Result<raw::RawConfig, anyhow::Error> {
+            let mut root: yaml_tree::SpannedNode =
                 serde_saphyr::from_str_with_options(doc, yaml_options())?;
+            if !strict_requested(&root) {
+                yaml_tree::repair_tree(&mut root, origin_owned.as_deref());
+            }
             yaml_tree::deserialize_config(&root, doc).map_err(Into::into)
         },
     )
@@ -2127,6 +2172,14 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
     // Alias-conflict warnings are scoped to the document admission — this
     // parse — not to the rebuild passes it later fans out to (issue #974).
     validation::warn_store_fake_ip_alias(&raw);
+    let mut raw = raw;
+    if let Some(proxies) = raw.proxies.as_mut() {
+        weak_decode::weak_decode_proxies(proxies);
+    }
+    // Owner decision (CF-05..08): typo-level defects are repaired in memory
+    // with a `config repaired:` warning instead of refusing to start.
+    // `strict: true` opts out (the repair pass is then a no-op).
+    repair::repair_raw_config(&mut raw, origin);
     Ok(raw)
 }
 
@@ -3224,20 +3277,6 @@ fn reject_group_membership_cycles(
     Ok(())
 }
 
-/// Policy names resolved internally rather than declared as usable outbounds.
-/// They must not become the default member of an auto-created `GLOBAL` group:
-/// choosing `DIRECT` would make global mode silently bypass every proxy.
-const BUILTIN_GLOBAL_POLICIES: [&str; 8] = [
-    "DIRECT",
-    "REJECT",
-    "REJECT-DROP",
-    "PASS",
-    "PASS-RULE",
-    "COMPATIBLE",
-    "GLOBAL",
-    "BLOCK",
-];
-
 /// Built-in adapter names a `proxies:` leaf or `proxy-groups:` entry must
 /// not shadow. Upstream hard-errors on the duplicate (`proxy %s is the
 /// duplicate name`); meow keeps the built-in and drops the shadowing entry
@@ -3251,23 +3290,6 @@ const BUILTIN_ADAPTER_NAMES: [&str; 6] = [
     "PASS",
     "PASS-RULE",
 ];
-
-fn is_usable_global_target(name: &str, proxies: &HashMap<SmolStr, Arc<dyn Proxy>>) -> bool {
-    !BUILTIN_GLOBAL_POLICIES
-        .iter()
-        .any(|policy| name.eq_ignore_ascii_case(policy))
-        // Rematch and dns leaves are routing controls / in-process resolver
-        // endpoints, not dialable outbounds — they stay in the member list
-        // (upstream `proxyList` semantics) but can never be the synthetic
-        // GLOBAL selector's primary pick, on ANY path this predicate feeds:
-        // the last-MATCH scan, the first-group scan, the leaf scan — the
-        // picked name then becomes `default_position`, which is also the
-        // selector's fallback for a saved/invalid selection (issue #974
-        // review: an ordinary TCP flow must never default to a dns leaf).
-        && proxies.get(name).is_some_and(|p| {
-            !matches!(p.adapter_type(), AdapterType::Rematch | AdapterType::Dns)
-        })
-}
 
 /// The target of the LAST top-level `MATCH,<target>` rule — the config's
 /// default egress. A `MATCH` line can only appear at top level (the rule
@@ -3288,36 +3310,6 @@ fn last_match_target(raw: &raw::RawConfig) -> Option<&str> {
             }
             parts.next()
         })
-}
-
-/// Find the outbound a config is built around, preserving declaration order.
-/// The final valid `MATCH` target is authoritative; otherwise prefer the first
-/// successfully-built group, then the first successfully-built leaf proxy.
-fn primary_global_target<'a>(
-    raw: &'a raw::RawConfig,
-    proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
-) -> Option<&'a str> {
-    let match_target = last_match_target(raw);
-    if let Some(target) = match_target.filter(|target| is_usable_global_target(target, proxies)) {
-        return Some(target);
-    }
-
-    if let Some(group) = raw
-        .proxy_groups
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .find(|group| is_usable_global_target(&group.name, proxies))
-    {
-        return Some(&group.name);
-    }
-
-    raw.proxies
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|proxy| proxy.get("name").and_then(serde_json::Value::as_str))
-        .find(|name| is_usable_global_target(name, proxies))
 }
 
 /// Post-#562 a declared group dep that stays unbuilt can only mean it
@@ -3644,12 +3636,13 @@ fn parse_dialered_leaf(
             Err(parse_err) => {
                 let chain_err = redact_sensitive_values(chain_err.message(), raw_proxy);
                 let parse_err_display = redact_sensitive_values(parse_err.message(), raw_proxy);
+                // `-t` no longer refuses here (owner decision CF-05/08): the
+                // node is kept as a fail-closed placeholder and the defect
+                // is reported as a repair; `strict` still refuses above.
                 if crate::is_offline_validate() {
-                    return Err(static_leaf_terminal_error(
-                        index,
-                        name,
-                        raw_proxy,
-                        parse_err.message(),
+                    repair::note(&format!(
+                        "{}",
+                        static_leaf_terminal_error(index, name, raw_proxy, parse_err.message())
                     ));
                 }
                 if let Some(existing) = proxies.get(&key) {
@@ -3736,10 +3729,10 @@ fn insert_parsed_leaves(
             let msg = format!(
                 "proxies[{index}].name: static proxy entries require a non-empty string name"
             );
-            if strict || crate::is_offline_validate() {
+            if strict {
                 return Err(anyhow::anyhow!(msg));
             }
-            warn!("{msg}; skipping the entry");
+            repair::note(&format!("{msg}; skipping the entry"));
             continue;
         };
         let (proxy, placeholder_bound) = if let Some(dialer) = dialer_edges.get(&index) {
@@ -3792,11 +3785,9 @@ fn insert_parsed_leaves(
                 // contains a defective declaration.
                 Err(e) => {
                     if crate::is_offline_validate() {
-                        return Err(static_leaf_terminal_error(
-                            index,
-                            leaf_name,
-                            raw_proxy,
-                            e.message(),
+                        repair::note(&format!(
+                            "{} -> node kept as an unavailable placeholder (dials fail closed)",
+                            static_leaf_terminal_error(index, leaf_name, raw_proxy, e.message())
                         ));
                     }
                     if BUILTIN_ADAPTER_NAMES.contains(&leaf_name) {
@@ -4459,48 +4450,56 @@ fn build_proxy_layer(
 
     // Auto-create GLOBAL selector if not defined by user (mihomo compatibility).
     // clash-nyanpasu and other frontends depend on GLOBAL to build proxy tree.
-    // Keep the complete sorted list they expect, but put the config's primary
-    // outbound first: SelectorGroup uses its first member when no choice has
-    // been stored, and sorting every registry key previously made global mode
-    // default to DIRECT or an alphabetically-first quota/expiry pseudo-node.
+    // Same shape as `config.go`: a `select` over `proxyList` — DIRECT,
+    // REJECT, the `proxies:` leaves in declaration order, then the groups in
+    // declaration order — with NO default selection, so `selectedProxy`
+    // falls to member 0 = DIRECT. `mode: global` therefore sends traffic
+    // DIRECT until a client picks a member (it used to default to the
+    // config's "primary" outbound, which no mihomo build does).
     let had_global = proxies.contains_key("GLOBAL");
     if !had_global {
-        let mut all_proxy_names: Vec<String> = proxies
-            .iter()
-            // Upstream seeds the GLOBAL member provider from `proxyList` —
-            // DIRECT, REJECT, user leaves and groups — so RejectDrop and
-            // Compatible never appear as members (COMPATIBLE is only the
-            // default selection), and the Pass/PassRule types are filtered
-            // as match-loop signals (config.go ~line 967).
-            .filter(|(_, p)| {
+        let member_allowed = |name: &str| {
+            proxies.get(name).is_some_and(|p| {
                 !matches!(
                     p.adapter_type(),
+                    // Upstream seeds the GLOBAL member provider from
+                    // `proxyList`, so RejectDrop and Compatible never
+                    // appear as members and the Pass/PassRule types are
+                    // filtered as match-loop signals (config.go ~line 967).
                     AdapterType::Pass
                         | AdapterType::PassRule
                         | AdapterType::Compatible
                         | AdapterType::RejectDrop
                 )
             })
-            .map(|(name, _)| name.to_string())
-            .collect();
-        all_proxy_names.sort();
-        let primary = primary_global_target(raw, &proxies).map(str::to_string);
-        // The member at index 0 is the selector's default pick: the
-        // primary when it resolves, else the first non-control member —
-        // a sorted-first rematch or dns leaf answers no ordinary flow
-        // and can never be a dialable default (issue #974 review).
-        let default_position = match primary.as_deref() {
-            Some(primary) => all_proxy_names.iter().position(|name| name == primary),
-            None => all_proxy_names.iter().position(|name| {
-                proxies.get(name.as_str()).is_some_and(|p| {
-                    !matches!(p.adapter_type(), AdapterType::Rematch | AdapterType::Dns)
-                })
-            }),
         };
-        if let Some(position) = default_position {
-            let name = all_proxy_names.remove(position);
-            all_proxy_names.insert(0, name);
+        let mut all_proxy_names: Vec<String> = Vec::with_capacity(proxies.len());
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let declared_leaves = raw
+            .proxies
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|proxy| proxy.get("name").and_then(serde_json::Value::as_str));
+        let declared_groups = raw_groups.iter().map(|group| group.name.as_str());
+        for name in ["DIRECT", "REJECT"]
+            .into_iter()
+            .chain(declared_leaves)
+            .chain(declared_groups)
+        {
+            if member_allowed(name) && seen.insert(name.to_string()) {
+                all_proxy_names.push(name.to_string());
+            }
         }
+        // Registry entries no declaration names (provider nodes, ...) keep
+        // the sorted tail frontends already expect.
+        let mut rest: Vec<String> = proxies
+            .keys()
+            .filter(|name| member_allowed(name) && !seen.contains(name.as_str()))
+            .map(|name| name.to_string())
+            .collect();
+        rest.sort();
+        all_proxy_names.extend(rest);
         let global_config = raw::RawProxyGroup {
             name: "GLOBAL".to_string(),
             group_type: "select".to_string(),
@@ -4516,10 +4515,7 @@ fn build_proxy_layer(
         ) {
             Ok(group) => {
                 proxies.insert(SmolStr::new_static("GLOBAL"), group);
-                info!(
-                    primary = primary.as_deref().unwrap_or("DIRECT"),
-                    "Auto-created GLOBAL selector with all proxies"
-                );
+                info!("Auto-created GLOBAL selector with all proxies");
             }
             Err(e) => warn!("Failed to create GLOBAL selector: {}", e),
         }
@@ -4944,17 +4940,24 @@ fn rebuild_from_raw_impl(
     // `rules:` can resolve against already-built blocks.
     let sub_rules = match raw.sub_rules.as_ref() {
         Some(map) if !map.is_empty() => {
-            sub_rules_parser::parse_sub_rules(map, &ruleset_map, ctx, strict)?
+            sub_rules_parser::parse_sub_rules_with_targets(
+                map,
+                &ruleset_map,
+                ctx,
+                strict,
+                Some(&proxies),
+            )?
         }
         _ => HashMap::new(),
     };
 
-    let rules = rule_parser::parse_rules_full(
+    let rules = rule_parser::parse_rules_full_with_targets(
         raw.rules.as_deref().unwrap_or(&[]),
         &ruleset_map,
         ctx,
         &sub_rules,
         strict,
+        Some(&proxies),
     )?;
 
     // Validate: any `SUB-RULE` reference in top-level rules must point at a
@@ -4963,7 +4966,9 @@ fn rebuild_from_raw_impl(
     // undefined-block to a hard error here (Class A per ADR-0002). Only a
     // well-formed reference head counts: a malformed one fails at the
     // parse stage, so skipping it here leaves exactly one error channel.
-    if let Some(raw_rules) = raw.rules.as_deref() {
+    // Lenient mode repaired it above (CF-06): the reference became a
+    // never-matching placeholder with a `config repaired:` warning.
+    if let Some(raw_rules) = raw.rules.as_deref().filter(|_| strict) {
         for line in raw_rules {
             if let Ok(Some(reference)) = sub_rules_parser::parse_sub_rule_reference(line) {
                 if !sub_rules.contains_key(&reference.name) {
@@ -5285,7 +5290,8 @@ fn parse_sniffer_config(
                 enable,
                 timeout: std::time::Duration::from_millis(timeout_ms),
                 parse_pure_ip: rs.parse_pure_ip.unwrap_or(true),
-                override_destination: rs.override_destination.unwrap_or(false),
+                // Upstream's `DefaultRawConfig` sets `override-destination: true`.
+                override_destination: rs.override_destination.unwrap_or(true),
                 tls_ports,
                 http_ports,
                 quic_ports,
@@ -6124,8 +6130,8 @@ fn dns_policy_uses_geosite(raw: &raw::RawConfig) -> bool {
     if !enabled {
         return false;
     }
-    dns_parser::dns_policy_keys(raw)
-        .flat_map(dns_parser::expand_policy_keys)
+    dns_parser::dns_policy_expanded_keys(raw)
+        .iter()
         .any(|key| key.to_ascii_lowercase().starts_with("geosite:"))
 }
 
@@ -6133,7 +6139,7 @@ fn collect_dns_policy_geosite_categories(
     raw: &raw::RawConfig,
 ) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
-    for expanded in dns_parser::dns_policy_keys(raw).flat_map(dns_parser::expand_policy_keys) {
+    for expanded in dns_parser::dns_policy_expanded_keys(raw) {
         let lower = expanded.to_ascii_lowercase();
         let Some(rest) = lower.strip_prefix("geosite:") else {
             continue;
@@ -6280,7 +6286,29 @@ fn collect_geo_scan_lines(
 /// the `country.mmdb` a mihomo GUI copies into the home directory is used
 /// rather than downloaded again.
 pub fn default_geoip_path() -> PathBuf {
-    existing_or_first(&meow_config_dir(), &["Country.mmdb"])
+    geoip_path_in(&meow_config_dir())
+}
+
+/// mihomo's `constant.Path.MMDB()` (`constant/path.go`): the first file of
+/// the home directory, in sorted-name order, whose name equals
+/// `Country.mmdb`, `geoip.db` or `geoip.metadb` ignoring case. When none
+/// exists the download target is `Country.mmdb` (crust's default URL is the
+/// MetaCubeX `country.mmdb`; mihomo itself fetches `geoip.metadb`, which
+/// this reader also understands).
+fn geoip_path_in(dir: &Path) -> PathBuf {
+    const NAMES: [&str; 3] = ["Country.mmdb", "geoip.db", "geoip.metadb"];
+    let mut files: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| dir.join(name).is_file())
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .find(|name| NAMES.iter().any(|want| name.eq_ignore_ascii_case(want)))
+        .map_or_else(|| dir.join(NAMES[0]), |name| dir.join(name))
 }
 
 /// Default path for the GeoLite2-ASN MMDB. Same discovery chain as GeoIP,
@@ -6317,7 +6345,10 @@ fn existing_or_first(dir: &Path, names: &[&str]) -> PathBuf {
 /// Uses `geosite.dat` since upstream MetaCubeX stopped publishing the `.mrs`
 /// release artifact; the loader transparently accepts either format.
 pub fn default_geosite_path() -> PathBuf {
-    meow_config_dir().join("geosite.dat")
+    // mihomo's `GeoSite()` matches `GeoSite.dat` ignoring case, which is the
+    // spelling its own downloader writes — reuse that file, never fetch a
+    // second `geosite.dat` next to it.
+    existing_or_first(&meow_config_dir(), &["geosite.dat", "GeoSite.dat"])
 }
 
 /// Return the meow home directory.
@@ -6434,6 +6465,68 @@ fn validate_tproxy_udp_listen(listen: &str, name: &str) -> Result<(), anyhow::Er
     Ok(())
 }
 
+/// `listeners[].users` on `type: mixed|http|socks` — upstream
+/// `AuthUsers.GetAuthStore`: a LIST of `{username, password}` entries.
+///
+/// * key absent → `None` (the global `authentication:` store applies);
+/// * `users: []` → `Some(empty)` (authentication off for this listener);
+/// * non-empty → the listener's own store (a later duplicate username
+///   overwrites the earlier one, like upstream's map).
+///
+/// A shape the list reader cannot honour (the anytls mapping form, a
+/// non-mapping element) is a hard error: the old "warn and ignore" left the
+/// operator's protected listener silently OPEN.
+fn build_proxy_listener_users(
+    raw_l: &raw::RawListener,
+) -> Result<Option<std::sync::Arc<meow_common::Credentials>>, anyhow::Error> {
+    let Some(users) = raw_l.users.as_ref() else {
+        return Ok(None);
+    };
+    let entries = match users {
+        raw::RawListenerUsers::List(entries) => entries,
+        raw::RawListenerUsers::Mapping(pairs) if pairs.is_empty() => {
+            return Ok(Some(std::sync::Arc::new(meow_common::Credentials::new(
+                HashMap::new(),
+            ))));
+        }
+        raw::RawListenerUsers::Mapping(_) => anyhow::bail!(
+            "listeners[{}].users: `type: {}` takes a LIST of `{{username, password}}` entries \
+             (the username → password mapping belongs to `type: anytls`)",
+            raw_l.name,
+            raw_l.listener_type
+        ),
+    };
+    let scalar = |v: Option<&serde_json::Value>| -> Option<String> {
+        match v {
+            None | Some(serde_json::Value::Null) => Some(String::new()),
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+            Some(serde_json::Value::Bool(b)) => Some(b.to_string()),
+            Some(_) => None,
+        }
+    };
+    let mut map = HashMap::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let Some(obj) = entry.as_object() else {
+            anyhow::bail!(
+                "listeners[{}].users[{idx}]: must be a mapping with `username` and `password`",
+                raw_l.name
+            );
+        };
+        let (Some(user), Some(pass)) = (scalar(obj.get("username")), scalar(obj.get("password")))
+        else {
+            anyhow::bail!(
+                "listeners[{}].users[{idx}]: `username`/`password` must be scalars",
+                raw_l.name
+            );
+        };
+        map.insert(user, pass);
+    }
+    Ok(Some(std::sync::Arc::new(meow_common::Credentials::new(
+        map,
+    ))))
+}
+
 /// Parse `type:` string from a `listeners:` entry into a `ListenerSpec`.
 /// Hard errors on unknown types (Class A per ADR-0002).
 ///
@@ -6543,14 +6636,23 @@ fn parse_listener_spec(
                     raw_l.name
                 );
             }
-            if udp && firewall {
-                anyhow::bail!(
-                    "listeners[{}]: `udp: true` requires `firewall: false` — meow does \
-                     not manage UDP TPROXY rules/policy routing (managed mode only \
-                     installs host TCP REDIRECT); install the UDP rules externally",
+            // mihomo's tproxy defaults to `udp: true` and loads either way, so
+            // refusing the config would stop a working mihomo file from
+            // starting at all. The managed firewall cannot express UDP TPROXY
+            // policy routing, so the listener runs TCP-only and says so.
+            let udp = if udp && firewall {
+                warn!(
+                    "listeners[{}]: `udp: true` ignored — meow's managed firewall \
+                     (`firewall: true`, the default) installs host TCP REDIRECT only \
+                     and does not manage UDP TPROXY rules/policy routing; this \
+                     listener serves TCP only. Set `firewall: false` and install the \
+                     UDP rules externally to serve UDP",
                     raw_l.name
                 );
-            }
+                false
+            } else {
+                udp
+            };
             let udp_timeout = match raw_l.udp_timeout {
                 Some(0) => anyhow::bail!(
                     "listeners[{}].udp-timeout: must be at least 1 second",
@@ -7010,9 +7112,17 @@ fn resolve_multi_listener_binds(
                 raw_l.name
             );
         }
-        let (listen, port) = resolve_listener_bind(segment, raw_l.port)
-            .map_err(|e| anyhow::anyhow!("listeners[{}].listen: {e}", raw_l.name))?;
-        addresses.push(ListenerBind { listen, port });
+        // A `port:` range list binds every port on every address, like
+        // mihomo's `Base.RawAddress`.
+        let ports: Vec<Option<u16>> = match raw_l.port.as_ref().map(raw::RawListenerPort::ports) {
+            Some(list) if list.len() > 1 => list.iter().map(|p| Some(*p)).collect(),
+            _ => vec![raw_l.single_port()],
+        };
+        for port in ports {
+            let (listen, port) = resolve_listener_bind(segment, port)
+                .map_err(|e| anyhow::anyhow!("listeners[{}].listen: {e}", raw_l.name))?;
+            addresses.push(ListenerBind { listen, port });
+        }
     }
     // `::1` and `0:0:0:0:0:0:0:1` are the same bind; comparison goes
     // through `IpAddr` so non-canonical spellings still collide.
@@ -9322,6 +9432,19 @@ fn parse_lan_cidr(s: &str) -> Result<ipnet::IpNet, anyhow::Error> {
         .map_err(|e| anyhow::anyhow!("'{s}': {e}"))
 }
 
+/// Parse a CIDR list the way `lan-allowed-ips` is read (`PATCH /configs`
+/// applies them live); the error names the offending element.
+pub fn parse_prefix_list(
+    key: &str,
+    entries: &[String],
+) -> Result<Vec<ipnet::IpNet>, anyhow::Error> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, s)| parse_lan_cidr(s).map_err(|e| anyhow::anyhow!("{key}[{i}]: {e}")))
+        .collect()
+}
+
 /// Resolve `lan-allowed-ips`/`lan-disallowed-ips` into the shared
 /// immutable [`meow_common::LanAcl`] the mixed/HTTP/SOCKS TCP accept
 /// loops consult (mihomo's `adapter/inbound/ipfilter`): admit = at
@@ -9380,6 +9503,136 @@ pub fn resolve_tcp_idle_timeout(
     }
 }
 
+/// Go listener types (`listener/parse.go`) crust parses but has no server for.
+/// Go accepts a config that declares them, so crust loads it too: the entry
+/// is validated for the keys Go requires, warned about once and skipped.
+const ACCEPTED_NOT_SERVED_LISTENER_TYPES: &[(&str, &[&str])] = &[
+    ("snell", &["psk"]),
+    ("vmess", &["users"]),
+    ("trojan", &["users"]),
+    ("hysteria2", &["certificate", "private-key"]),
+    ("hysteria2-realm", &["token"]),
+    ("tuic", &["certificate", "private-key"]),
+    ("shadowquic", &["jls-upstream"]),
+    ("mieru", &["transport", "users"]),
+    ("sudoku", &["key"]),
+    ("trusttunnel", &["certificate", "private-key"]),
+];
+
+/// `Some(required keys)` when `listener_type` is an accepted-but-not-served
+/// Go type.
+fn unserved_listener_required_keys(listener_type: &str) -> Option<&'static [&'static str]> {
+    let lower = listener_type.to_ascii_lowercase();
+    ACCEPTED_NOT_SERVED_LISTENER_TYPES
+        .iter()
+        .find(|(name, _)| *name == lower)
+        .map(|(_, keys)| *keys)
+}
+
+fn listener_has_key(raw_l: &raw::RawListener, key: &str) -> bool {
+    match key {
+        "users" => raw_l.users.is_some(),
+        "certificate" => raw_l.certificate.is_some(),
+        "private-key" => raw_l.private_key.is_some(),
+        other => raw_l.extra.contains_key(other),
+    }
+}
+
+/// Go's decoder fails a listener whose non-`omitempty` keys are absent
+/// (`'' has unset fields: ...`); do the same for the not-served types.
+fn check_unserved_listener(
+    raw_l: &raw::RawListener,
+    required: &[&str],
+) -> Result<(), anyhow::Error> {
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|k| !listener_has_key(raw_l, k))
+        .collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "listeners[{}]: '' has unset fields: {}",
+            raw_l.name,
+            missing.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Resolve a `type: tunnel` listener (`listener/inbound/tunnel.go`) into the
+/// same forwards the top-level `tunnels:` section builds: `network` (list of
+/// `tcp`/`udp`) and `target` are required, `port` may be a range list, and
+/// each port forwards to `target`.
+fn tunnel_listener_forwards(
+    raw_l: &raw::RawListener,
+    default_bind: &str,
+) -> Result<Vec<TunnelForwardConfig>, anyhow::Error> {
+    check_unserved_listener(raw_l, &["network", "target"])?;
+    let network = raw_l.extra.get("network").map(|v| &v.0);
+    let networks: Vec<String> = match network {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|v| match v {
+                serde_json::Value::String(s) => Ok(s.clone()),
+                other => Err(anyhow::anyhow!(
+                    "listeners[{}].network: entries must be strings, got {other}",
+                    raw_l.name
+                )),
+            })
+            .collect::<Result<_, _>>()?,
+        _ => anyhow::bail!("listeners[{}].network: 'network' is not a slice", raw_l.name),
+    };
+    let (mut tcp, mut udp) = (false, false);
+    for n in &networks {
+        match n.as_str() {
+            "tcp" => tcp = true,
+            "udp" => udp = true,
+            // Go: `unknown network type: %s, passed` — the entry is skipped.
+            other => warn!(
+                "listeners[{}].network: unknown network type '{other}' ignored",
+                raw_l.name
+            ),
+        }
+    }
+    let target = match raw_l.extra.get("target").map(|v| &v.0) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => anyhow::bail!("listeners[{}].target: must be a string", raw_l.name),
+    };
+    let (target_host, target_ip, target_port) = parse_tunnel_target(&target)
+        .map_err(|e| anyhow::anyhow!("listeners[{}].target: {e}", raw_l.name))?;
+    let listen = raw_l.listen.as_deref().unwrap_or(default_bind);
+    let ip: std::net::IpAddr = listen.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "listeners[{}].listen: invalid bind address '{listen}'",
+            raw_l.name
+        )
+    })?;
+    let ports: Vec<u16> = match raw_l.port.as_ref().map(raw::RawListenerPort::ports) {
+        Some(p) if !p.is_empty() => p.to_vec(),
+        _ => vec![0],
+    };
+    let proxy = raw_l
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    Ok(ports
+        .into_iter()
+        .map(|port| TunnelForwardConfig {
+            name: Some(raw_l.name.clone()),
+            tcp,
+            udp,
+            address: std::net::SocketAddr::new(ip, port),
+            target_host: target_host.clone(),
+            target_ip,
+            target_port,
+            proxy: proxy.clone(),
+        })
+        .collect())
+}
+
 /// Build the authoritative list of named listeners from the raw config.
 /// Merges shorthand fields with the `listeners:` array and validates:
 ///   - No duplicate ports (Class A per ADR-0002)
@@ -9410,6 +9663,7 @@ fn build_named_listeners(
                    max_connections: usize,
                    route_override: Option<meow_common::InboundRouteOverride>,
                    routing_mark: Option<u32>,
+                   users: Option<std::sync::Arc<meow_common::Credentials>>,
                    extra_ports: &[u16]|
      -> Result<(), anyhow::Error> {
         validate_connection_limit(max_connections)
@@ -9442,6 +9696,7 @@ fn build_named_listeners(
             max_connections,
             route_override,
             routing_mark,
+            users,
         });
         Ok(())
     };
@@ -9452,11 +9707,12 @@ fn build_named_listeners(
     // ports are an explicit `listeners:`-entry opt-in only.
     if let Some(port) = raw.mixed_port.filter(|p| *p != 0) {
         add(
-            "mixed",
+            "DEFAULT-MIXED",
             ListenerSpec::Mixed,
             port,
             default_bind,
             global_max_conns,
+            None,
             None,
             None,
             &[],
@@ -9464,11 +9720,12 @@ fn build_named_listeners(
     }
     if let Some(port) = raw.socks_port.filter(|p| *p != 0) {
         add(
-            "socks",
+            "DEFAULT-SOCKS",
             ListenerSpec::Socks5,
             port,
             default_bind,
             global_max_conns,
+            None,
             None,
             None,
             &[],
@@ -9476,11 +9733,12 @@ fn build_named_listeners(
     }
     if let Some(port) = raw.port.filter(|p| *p != 0) {
         add(
-            "http",
+            "DEFAULT-HTTP",
             ListenerSpec::Http,
             port,
             default_bind,
             global_max_conns,
+            None,
             None,
             None,
             &[],
@@ -9510,7 +9768,7 @@ fn build_named_listeners(
     // like the other shorthands.
     if let Some(port) = raw.redir_port.filter(|p| *p != 0) {
         add(
-            "redir",
+            "DEFAULT-REDIR",
             ListenerSpec::TProxy {
                 sni: global_tproxy_sni,
                 firewall: false,
@@ -9523,12 +9781,13 @@ fn build_named_listeners(
             global_max_conns,
             None,
             None,
+            None,
             &[],
         )?;
     }
     if let Some(port) = raw.tproxy_port.filter(|p| *p != 0) {
         add(
-            "tproxy",
+            "DEFAULT-TPROXY",
             ListenerSpec::TProxy {
                 sni: global_tproxy_sni,
                 // Shorthand `tproxy-port` matches mihomo: an external manager
@@ -9545,12 +9804,14 @@ fn build_named_listeners(
             global_max_conns,
             None,
             None,
+            None,
             &[],
         )?;
     }
 
     // Explicit `listeners:` entries
     let mut named_tun_seen: Option<String> = None;
+    let mut range_siblings: Vec<NamedListener> = Vec::new();
     for raw_l in raw.listeners.as_deref().unwrap_or(&[]) {
         // `type: redir` lowers to a `TProxy` spec, which erases its origin —
         // the listen-default and warn-dedupe branches below still need it.
@@ -9559,6 +9820,49 @@ fn build_named_listeners(
         // silently-dead access guard — hard error before `warn_extra`
         // can mislabel them unrecognized.
         check_listener_acl_placement(raw_l)?;
+        // Go listener types crust has no server for: accept like Go, warn,
+        // skip. `type: tunnel` is served through the `tunnels:` machinery.
+        let is_tunnel = raw_l.listener_type.eq_ignore_ascii_case("tunnel");
+        if is_tunnel || unserved_listener_required_keys(&raw_l.listener_type).is_some() {
+            if raw
+                .listeners
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter(|l| l.name == raw_l.name)
+                .count()
+                > 1
+            {
+                anyhow::bail!(
+                    "listener name '{}' already defined (duplicate name, Class A per ADR-0002)",
+                    raw_l.name
+                );
+            }
+            if is_tunnel {
+                tunnel_listener_forwards(raw_l, default_bind)?;
+                let mut rest = raw_l.extra.clone();
+                rest.remove("network");
+                rest.remove("target");
+                validation::warn_extra(&format!("listener '{}'", raw_l.name), &rest);
+                if raw_l.rule.as_deref().is_some_and(|r| !r.is_empty()) {
+                    warn!(
+                        "listeners[{}].rule: not applied to `type: tunnel` (the forward honours `proxy:` only)",
+                        raw_l.name
+                    );
+                }
+            } else {
+                check_unserved_listener(
+                    raw_l,
+                    unserved_listener_required_keys(&raw_l.listener_type).unwrap_or(&[]),
+                )?;
+                warn!(
+                    "listeners[{}]: `type: {}` is accepted like mihomo but crust has no \
+                     {} inbound; the listener is NOT started",
+                    raw_l.name, raw_l.listener_type, raw_l.listener_type
+                );
+            }
+            continue;
+        }
         // `type: tun` — a named TUN device, not a socket listener: it owns
         // no port/listen and stays out of the socket-port registry, but it
         // does share the name-uniqueness check (upstream `parseListeners`
@@ -9660,6 +9964,7 @@ fn build_named_listeners(
                 "",
                 raw_l.max_connections.unwrap_or(global_max_conns),
                 route_override,
+                None,
                 None,
                 &[],
             )?;
@@ -9778,7 +10083,16 @@ fn build_named_listeners(
             ("ech-key", raw_l.ech_key.is_some()),
             ("allow-insecure", raw_l.allow_insecure.is_some()),
         ] {
-            if set && !matches!(spec, ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)) {
+            // `users` also configures mixed/http/socks (their own store).
+            let proxy_users = key == "users"
+                && matches!(
+                    spec,
+                    ListenerSpec::Mixed | ListenerSpec::Http | ListenerSpec::Socks5
+                );
+            if set
+                && !proxy_users
+                && !matches!(spec, ListenerSpec::Anytls(_) | ListenerSpec::Vless(_))
+            {
                 warn!(
                     "listeners[{}].{key}: only meaningful on `type: anytls`/`vless`, ignored; \
                      remove it to suppress this warning",
@@ -9926,7 +10240,7 @@ fn build_named_listeners(
         let (listen, port) = match &spec {
             ListenerSpec::Anytls(cfg) => (cfg.addresses[0].listen.clone(), cfg.addresses[0].port),
             ListenerSpec::Vless(cfg) => (cfg.addresses[0].listen.clone(), cfg.addresses[0].port),
-            _ => resolve_listener_bind(listen_raw, raw_l.port)?,
+            _ => resolve_listener_bind(listen_raw, raw_l.single_port())?,
         };
         // `listeners[].rule` selects a `sub-rules:` block BY NAME — not a
         // rule-provider and not an `IN-NAME` rule (upstream
@@ -9985,13 +10299,42 @@ fn build_named_listeners(
             );
         }
         let max_connections = raw_l.max_connections.unwrap_or(global_max_conns);
+        let users = if matches!(
+            spec,
+            ListenerSpec::Mixed | ListenerSpec::Http | ListenerSpec::Socks5
+        ) {
+            build_proxy_listener_users(raw_l)?
+        } else {
+            None
+        };
         // Every port a multi-address `type: anytls`/`type: vless` binds
         // must join the duplicate-port registry, not just the primary one.
-        let extra_ports: Vec<u16> = match &spec {
+        let mut extra_ports: Vec<u16> = match &spec {
             ListenerSpec::Anytls(cfg) => cfg.addresses[1..].iter().map(|a| a.port).collect(),
             ListenerSpec::Vless(cfg) => cfg.addresses[1..].iter().map(|a| a.port).collect(),
             _ => Vec::new(),
         };
+        // `port: 10000-10010` on a single-socket type: one instance per
+        // port, all under the listener's name (`IN-NAME` matches them all).
+        // anytls/vless already folded the range into their `addresses`.
+        let range_ports: Vec<u16> = match (&spec, raw_l.port.as_ref()) {
+            (ListenerSpec::Anytls(_) | ListenerSpec::Vless(_), _) => Vec::new(),
+            (_, Some(p)) if p.ports().len() > 1 => p.ports()[1..].to_vec(),
+            _ => Vec::new(),
+        };
+        extra_ports.extend(range_ports.iter().copied());
+        for sibling_port in &range_ports {
+            range_siblings.push(NamedListener {
+                name: raw_l.name.clone(),
+                spec: spec.clone(),
+                port: *sibling_port,
+                listen: listen.clone(),
+                max_connections,
+                route_override: route_override.clone(),
+                routing_mark,
+                users: users.clone(),
+            });
+        }
         add(
             &raw_l.name,
             spec,
@@ -10000,10 +10343,22 @@ fn build_named_listeners(
             max_connections,
             route_override,
             routing_mark,
+            users,
             &extra_ports,
         )?;
     }
 
+    // Range siblings share their listener's name (checked once by `add`) and
+    // follow their primary in declaration order.
+    for sibling in range_siblings {
+        let at = result
+            .iter()
+            .rposition(|l| l.name == sibling.name)
+            .map_or(result.len(), |i| i + 1);
+        result.insert(at, sibling);
+    }
+    // Go names a `type: tunnel` entry's flows after the listener (`IN-NAME`);
+    // the forwards are served through `Config::tunnels`, one per port.
     Ok(result)
 }
 
@@ -10653,14 +11008,14 @@ mod missing_plugin_placeholder_tests {
         );
     }
 
-    /// `meow -t` rejects even the compiled-out-plugin terminal parse
-    /// failure: runtime may bind the node dead, but a validation-only pass
-    /// must not bless a document meow cannot construct. The flag is
+    /// `meow -t` repairs the compiled-out-plugin terminal parse failure
+    /// (owner decision CF-05/08): the node stays bound dead, `-t` passes
+    /// and lists the defect as a `config repaired:` entry. The flag is
     /// process-global and never reset, so the assertion runs in a child
     /// process.
     #[cfg(all(feature = "ss", not(feature = "gost-plugin")))]
     #[test]
-    fn offline_validate_rejects_the_terminal_node_failure() {
+    fn offline_validate_repairs_the_terminal_node_failure() {
         const CHILD: &str = "MEOW_OFFLINE_PLACEHOLDER_CHILD";
         if std::env::var_os(CHILD).is_some() {
             crate::set_offline_validate(true);
@@ -10672,20 +11027,21 @@ mod missing_plugin_placeholder_tests {
                  rules:\n  - MATCH,s-gost\n",
             )
             .unwrap();
-            let err = rt
-                .block_on(build_config(raw, None))
-                .err()
-                .expect("offline validate must reject the terminal node failure")
-                .to_string();
-            assert!(err.contains("s-gost"), "{err}");
-            assert!(err.contains("not compiled into this build"), "{err}");
-            assert!(!err.contains("password: p"), "{err}");
+            // Owner decision (CF-05/08): `-t` no longer refuses — the node
+            // is kept as a fail-closed placeholder and the defect is
+            // listed as a repair (exit 0). `strict: true` still refuses.
+            rt.block_on(build_config(raw, None))
+                .expect("offline validate must accept (repair) the terminal node failure");
+            let repairs = crate::repair::take_repairs().join("\n");
+            assert!(repairs.contains("s-gost"), "{repairs}");
+            assert!(repairs.contains("not compiled into this build"), "{repairs}");
+            assert!(!repairs.contains("password: p"), "{repairs}");
             return;
         }
         let exe = std::env::current_exe().unwrap();
         let status = std::process::Command::new(exe)
             .arg("--exact")
-            .arg("missing_plugin_placeholder_tests::offline_validate_rejects_the_terminal_node_failure")
+            .arg("missing_plugin_placeholder_tests::offline_validate_repairs_the_terminal_node_failure")
             .arg("--nocapture")
             .env(CHILD, "1")
             .status()
@@ -13983,8 +14339,10 @@ rules:
         )
         .expect("rebuild ok");
         *live.write() = result.rule_providers;
-        let raw_bad: raw::RawConfig =
-            serde_saphyr::from_str("rules:\n  - SUB-RULE,(MATCH,DIRECT),missing\n").unwrap();
+        let raw_bad: raw::RawConfig = serde_saphyr::from_str(
+            "strict: true\nrules:\n  - SUB-RULE,(MATCH,DIRECT),missing\n",
+        )
+        .unwrap();
         assert!(rebuild_from_raw_with_resolver(
             &raw_bad,
             None,
@@ -14385,9 +14743,8 @@ rules:
         );
     }
 
-    /// A `type: rematch` leaf must not become the synthesized GLOBAL's
-    /// primary: the first member is global mode's default pick, and a
-    /// control outbound cannot carry traffic. It still lists as a member
+    /// A `type: rematch` leaf is never the synthesized GLOBAL's default:
+    /// the first member (DIRECT, like mihomo) is global mode's default pick. It still lists as a member
     /// (upstream `proxyList` semantics) so an explicit selection fails
     /// closed at dial (issue #974).
     #[test]
@@ -14409,7 +14766,7 @@ rules:
             names.contains(&"inspect"),
             "the rematch leaf stays a GLOBAL member: {names:?}"
         );
-        assert_eq!(names[0], "node", "the primary is a dialable outbound");
+        assert_eq!(names[0], "DIRECT", "mihomo's GLOBAL opens with DIRECT");
     }
 
     /// The same verdict for a `type: dns` leaf (issue #974 review): it
@@ -14436,10 +14793,8 @@ rules:
             names.contains(&"dns-out"),
             "the dns leaf stays a GLOBAL member: {names:?}"
         );
-        assert_eq!(
-            names[0], "node",
-            "the primary is a dialable outbound even when MATCH names the dns leaf"
-        );
+        assert_eq!(names[0], "DIRECT", "mihomo's GLOBAL opens with DIRECT");
+        assert_eq!(names[1..3], ["REJECT", "dns-out"], "proxyList order");
     }
 
     /// A blank `dialer-proxy` on a `type: rematch` node is unset, not a
@@ -14547,7 +14902,10 @@ rules:
         assert_eq!(broken.adapter_type(), meow_common::AdapterType::Vless);
         assert!(proxies.contains_key("g-ok"));
         assert!(!proxies.contains_key("g-broken"));
-        assert_eq!(rules.len(), 1);
+        // CF-06: the bad rule keeps its slot as a never-matching
+        // placeholder instead of vanishing (MATCH is the 1st entry).
+        assert_eq!(rules.len(), 2);
+        assert!(rules[1].never_matches());
     }
 
     #[tokio::test]
@@ -15903,6 +16261,76 @@ mod default_geo_path_tests {
         std::fs::write(dir.join(name), b"mmdb").unwrap();
     }
 
+    /// GEO-01: mihomo's `MMDB()` takes `Country.mmdb`, `geoip.db` or
+    /// `geoip.metadb` (any case), first in sorted order — a lone
+    /// `geoip.metadb` (what mihomo itself downloads) must be found instead
+    /// of triggering a `country.mmdb` download.
+    #[test]
+    fn geoip_discovery_follows_mihomo_mmdb_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(geoip_path_in(dir.path()), dir.path().join("Country.mmdb"));
+        touch(dir.path(), "geoip.metadb");
+        assert_eq!(geoip_path_in(dir.path()), dir.path().join("geoip.metadb"));
+        touch(dir.path(), "GeoIP.db");
+        // Sorted byte order: `GeoIP.db` < `geoip.metadb`.
+        assert_eq!(geoip_path_in(dir.path()), dir.path().join("GeoIP.db"));
+        touch(dir.path(), "country.mmdb");
+        assert_eq!(geoip_path_in(dir.path()), dir.path().join("GeoIP.db"));
+        std::fs::remove_file(dir.path().join("GeoIP.db")).unwrap();
+        assert_eq!(geoip_path_in(dir.path()), dir.path().join("country.mmdb"));
+        // Files mihomo does not consider (`geoip.dat` is the geodata-mode DAT).
+        let other = tempfile::tempdir().unwrap();
+        touch(other.path(), "geoip.dat");
+        assert_eq!(geoip_path_in(other.path()), other.path().join("Country.mmdb"));
+    }
+
+    /// GEO-01 end to end: a `Meta-geoip0` `geoip.metadb` alone in the home
+    /// directory serves `GEOIP` rules — the parser context builds from it
+    /// and the downloader has nothing to fetch.
+    #[test]
+    fn geoip_metadb_alone_serves_geoip_rules_without_download() {
+        let hex = "0000110000140000000000000000000000000000000042636e0204427573426a70abcdef4d61784d696e642e636f6de95b62696e6172795f666f726d61745f6d616a6f725f76657273696f6ea1025b62696e6172795f666f726d61745f6d696e6f725f76657273696f6ea04b6275696c645f65706f63680102014d64617461626173655f747970654b4d6574612d67656f6970304b6465736372697074696f6ee04a69705f76657273696f6ea104496c616e67756167657300044a6e6f64655f636f756e74c1014b7265636f72645f73697a65a118";
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("geoip.metadb"), bytes).unwrap();
+        let path = geoip_path_in(dir.path());
+        assert_eq!(path, dir.path().join("geoip.metadb"));
+        assert!(path.exists(), "an existing file means no download");
+        let raw: raw::RawConfig =
+            crate::parse_raw_yaml("rules:\n  - GEOIP,CN,DIRECT\n  - MATCH,DIRECT\n").unwrap();
+        let ctx = build_parser_context_at(
+            &raw,
+            &path,
+            &dir.path().join("GeoLite2-ASN.mmdb"),
+            &[],
+            None,
+            &Default::default(),
+        )
+        .expect("metadb must load");
+        let cn = ctx.geoip.expect("geoip index").ranges_for("CN");
+        assert!(cn.contains("10.1.2.3".parse().unwrap()));
+        assert!(!cn.contains("200.1.2.3".parse().unwrap()));
+    }
+
+    /// With only `GeoSite.dat` present the download target is that file, so
+    /// nothing is fetched.
+    #[test]
+    fn geosite_target_reuses_mihomo_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            existing_or_first(dir.path(), &["geosite.dat", "GeoSite.dat"]),
+            dir.path().join("geosite.dat")
+        );
+        touch(dir.path(), "GeoSite.dat");
+        assert_eq!(
+            existing_or_first(dir.path(), &["geosite.dat", "GeoSite.dat"]),
+            dir.path().join("GeoSite.dat")
+        );
+    }
+
     #[test]
     fn missing_database_falls_back_to_the_download_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -16442,9 +16870,25 @@ mod listener_surface_tests {
                 .type_name(),
             "anytls"
         );
-        // `users:`/`certificate:` on a non-anytls type warn, not error.
+        // `certificate:` on a non-anytls type warns, not errors.
         let raw: raw::RawConfig = crate::parse_raw_yaml(
-            "listeners:\n  - name: m\n    type: mixed\n    port: 0\n    users: {a: x}\n    allow-insecure: true\n    enable: true\n",
+            "listeners:\n  - name: m\n    type: mixed\n    port: 0\n    certificate: x\n    allow-insecure: true\n    enable: true\n",
+        )
+        .unwrap();
+        build_named_listeners(&raw, "127.0.0.1", false).unwrap();
+        // `users:` on http/socks/mixed is a LIST of {username, password} (Go
+        // `inbound.AuthUsers`); the anytls-style mapping is a decode error there
+        // ("'users' is not a slice"), not a warning.
+        let raw: raw::RawConfig = crate::parse_raw_yaml(
+            "listeners:\n  - name: m\n    type: mixed\n    port: 0\n    users: {a: x}\n    enable: true\n",
+        )
+        .unwrap();
+        let err = build_named_listeners(&raw, "127.0.0.1", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("takes a LIST"), "{err}");
+        let raw: raw::RawConfig = crate::parse_raw_yaml(
+            "listeners:\n  - name: m\n    type: mixed\n    port: 0\n    users: [{username: a, password: x}]\n    enable: true\n",
         )
         .unwrap();
         build_named_listeners(&raw, "127.0.0.1", false).unwrap();
@@ -17024,7 +17468,10 @@ mod listener_surface_tests {
         assert!(err.contains("empty address"), "{err}");
 
         // Comma-separated listen like anytls; ports join the registry.
-        let raw: raw::RawConfig = crate::parse_raw_yaml(
+        // (Parsed without the repair pass: a duplicate port is repaired by
+        // dropping the later listener on the file path, the gate below is
+        // what `strict: true` and the `PUT` shape check still rely on.)
+        let raw: raw::RawConfig = serde_saphyr::from_str(
             "listeners:\n  - name: v\n    type: vless\n    port: 1080\n    listen: \"127.0.0.1,::1\"\n    certificate: \"-----BEGIN CERTIFICATE-----\\nM\\n-----END CERTIFICATE-----\"\n    private-key: \"-----BEGIN PRIVATE KEY-----\\nM\\n-----END PRIVATE KEY-----\"\n    users:\n      - username: a\n        uuid: \"71884bd4-d6a0-4e19-9895-3e1d8b469317\"\n        flow: xtls-rprx-vision\n  - name: m\n    type: mixed\n    port: 1080\n",
         )
         .unwrap();

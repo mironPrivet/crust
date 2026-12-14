@@ -9,8 +9,10 @@
 //! ```text
 //! CONNECT {host}:{port} HTTP/1.1\r\n
 //! Host: {host}:{port}\r\n
+//! User-Agent: Go-http-client/1.1\r\n
+//! Proxy-Connection: Keep-Alive\r\n
+//! [{extra_header_k}: {extra_header_v}\r\n ...]   (same key as a default replaces it)
 //! [Proxy-Authorization: Basic {base64(user:pass)}\r\n]
-//! [{extra_header_k}: {extra_header_v}\r\n ...]
 //! \r\n
 //! ```
 //! Response: `HTTP/1.x {status} ...\r\n[headers]\r\n\r\n`
@@ -201,18 +203,40 @@ impl HttpAdapter {
             .map(|(k, v)| k.len() + v.len() + 4)
             .sum();
         let mut request = String::with_capacity(64 + target.len() * 2 + extra_len);
-        write!(request, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n")
-            .expect("writing to String cannot fail");
+        write!(request, "CONNECT {target} HTTP/1.1\r\n").expect("writing to String cannot fail");
 
-        if let Some((user, pass)) = &self.auth {
-            let creds = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-            write!(request, "Proxy-Authorization: Basic {creds}\r\n")
-                .expect("writing to String cannot fail");
-        }
-
+        // mihomo `adapter/outbound/http.go` shakeHandContext: a map seeded with
+        // Host / User-Agent / Proxy-Connection, then the `headers:` option
+        // overrides entries with the *same (case-sensitive) key*, then
+        // Proxy-Authorization (only when both user and pass are non-empty)
+        // overrides last. Go iterates the map in random order; we emit the
+        // defaults first, extras next, Proxy-Authorization last.
+        let mut headers: Vec<(String, String)> = vec![
+            ("Host".into(), target.clone()),
+            ("User-Agent".into(), "Go-http-client/1.1".into()),
+            ("Proxy-Connection".into(), "Keep-Alive".into()),
+        ];
+        let mut set = |name: &str, value: &str| {
+            if let Some(slot) = headers.iter_mut().find(|(k, _)| k == name) {
+                slot.1 = value.to_string();
+            } else {
+                headers.push((name.to_string(), value.to_string()));
+            }
+        };
         for (name, value) in &self.extra_headers {
             validate_header_name(name)?;
             validate_header_value(name, value)?;
+            set(name, value);
+        }
+        if let Some((user, pass)) = self
+            .auth
+            .as_ref()
+            .filter(|(u, p)| !u.is_empty() && !p.is_empty())
+        {
+            let creds = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+            set("Proxy-Authorization", &format!("Basic {creds}"));
+        }
+        for (name, value) in &headers {
             write!(request, "{name}: {value}\r\n").expect("writing to String cannot fail");
         }
         request.push_str("\r\n");
@@ -299,7 +323,7 @@ impl ProxyAdapter for HttpAdapter {
 /// inbound side already refuses such names; this keeps the authority
 /// honest for any path that bypasses it.
 fn connect_target(metadata: &Metadata) -> Result<meow_common::AddrDisplay<'_>> {
-    if !metadata.host.is_empty() && !meow_common::is_valid_host(&metadata.host) {
+    if !metadata.host.is_empty() && !meow_common::is_routable_host(&metadata.host) {
         return Err(MeowError::Proxy(format!(
             "http proxy: CONNECT host {:?} is not a hostname",
             metadata.host
@@ -642,6 +666,70 @@ mod tests {
             req.contains("X-Foo: bar"),
             "extra header X-Foo must appear in CONNECT request; req=\n{req}"
         );
+    }
+
+    /// mihomo `shakeHandContext`: Host / User-Agent / Proxy-Connection are
+    /// always sent, a `headers:` entry with the same key replaces the default,
+    /// and Proxy-Authorization (only for a non-empty user *and* password) wins.
+    #[test]
+    fn connect_request_carries_mihomo_default_headers() {
+        let adapter = HttpAdapter::new(
+            "t",
+            "127.0.0.1",
+            8080,
+            Some(("hu".into(), "pw".into())),
+            false,
+            false,
+            vec![
+                ("X-Custom".into(), "1".into()),
+                ("User-Agent".into(), "mine".into()),
+                ("Proxy-Authorization".into(), "Basic nope".into()),
+            ],
+            Arc::new(crate::dialer::DirectDialer),
+        );
+        let req = adapter.build_connect_request(&"x.t:443").unwrap();
+        let lines: Vec<&str> = req.split("\r\n").collect();
+        assert_eq!(lines[0], "CONNECT x.t:443 HTTP/1.1");
+        for want in [
+            "Host: x.t:443",
+            "User-Agent: mine",
+            "Proxy-Connection: Keep-Alive",
+            "X-Custom: 1",
+            "Proxy-Authorization: Basic aHU6cHc=",
+        ] {
+            assert_eq!(
+                lines.iter().filter(|l| **l == want).count(),
+                1,
+                "{want} in {req:?}"
+            );
+        }
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("User-Agent")).count(),
+            1
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("Proxy-Authorization"))
+                .count(),
+            1
+        );
+        assert!(req.ends_with("\r\n\r\n"));
+
+        // No auth and no extras: just the three defaults.
+        let plain = HttpAdapter::new(
+            "t",
+            "127.0.0.1",
+            8080,
+            Some((String::new(), "pw".into())),
+            false,
+            false,
+            vec![],
+            Arc::new(crate::dialer::DirectDialer),
+        );
+        let req = plain.build_connect_request(&"x.t:443").unwrap();
+        assert!(req.contains("User-Agent: Go-http-client/1.1\r\n"));
+        assert!(!req.contains("Proxy-Authorization"), "{req:?}");
     }
 
     #[tokio::test]

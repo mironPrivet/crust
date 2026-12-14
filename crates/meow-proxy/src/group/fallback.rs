@@ -27,6 +27,10 @@ pub struct FallbackGroup {
     usage: UsageTracker,
     dial_failures: DialFailureTracker,
     chain_health: Arc<ChainHealth>,
+    /// `proxies:` entries the group's `exclude-filter` / `exclude-type`
+    /// dropped: not members, but still probed by the group's health check
+    /// ([`ProxyAdapter::sweep_proxies`]).
+    probe_only: Vec<Arc<dyn Proxy>>,
 }
 
 impl FallbackGroup {
@@ -44,6 +48,7 @@ impl FallbackGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
+            probe_only: Vec::new(),
         }
     }
 
@@ -65,6 +70,7 @@ impl FallbackGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
+            probe_only: Vec::new(),
         }
     }
 
@@ -83,6 +89,14 @@ impl FallbackGroup {
         self.test_url = test_url;
         self.expected_status = expected_status;
         self.store = store;
+        self
+    }
+
+    /// Attach the `proxies:` entries the group's `exclude-filter` /
+    /// `exclude-type` dropped, which its health check still probes.
+    #[must_use]
+    pub fn with_probe_only(mut self, dropped: Vec<Arc<dyn Proxy>>) -> Self {
+        self.probe_only = dropped;
         self
     }
 
@@ -168,28 +182,31 @@ impl FallbackGroup {
             // the stored pin without rewriting the file.
             self.suppress_pin_if_still(&name);
         }
-        let mut fallback: Option<Arc<dyn Proxy>> = None;
-        let mut first_alive_any: Option<Arc<dyn Proxy>> = None;
+        let mut first_alive_static: Option<&Arc<dyn Proxy>> = None;
         for p in &self.static_proxies {
-            if fallback.is_none() {
-                fallback = Some(Arc::clone(p));
-            }
-            if p.alive() {
+            if p.alive_for_url(&self.test_url) {
                 if !p.health().is_degraded_or_overloaded() {
                     return Some(Arc::clone(p));
                 }
-                if first_alive_any.is_none() {
-                    first_alive_any = Some(Arc::clone(p));
+                if first_alive_static.is_none() {
+                    first_alive_static = Some(p);
                 }
             }
         }
+        if self.provider_slots.is_empty() {
+            return first_alive_static
+                .or_else(|| self.static_proxies.first())
+                .map(Arc::clone);
+        }
+        let mut fallback: Option<Arc<dyn Proxy>> = self.static_proxies.first().map(Arc::clone);
+        let mut first_alive_any: Option<Arc<dyn Proxy>> = first_alive_static.map(Arc::clone);
         for slot in &self.provider_slots {
             let guard = slot.read();
             for p in guard.iter() {
                 if fallback.is_none() {
                     fallback = Some(Arc::clone(p));
                 }
-                if p.alive() {
+                if p.alive_for_url(&self.test_url) {
                     if !p.health().is_degraded_or_overloaded() {
                         return Some(Arc::clone(p));
                     }
@@ -225,7 +242,7 @@ impl FallbackGroup {
             pick,
             None,
             || self.member_proxy_list(),
-            |p| p.alive(),
+            |p| p.alive_for_url(&self.test_url),
             dial,
         );
         Some((pick, Some(target)))
@@ -275,7 +292,7 @@ impl ProxyAdapter for FallbackGroup {
     }
 
     fn support_udp(&self) -> bool {
-        self.first_alive().is_some_and(|p| p.support_udp())
+        !self.display.disable_udp && self.first_alive().is_some_and(|p| p.support_udp())
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
@@ -354,6 +371,12 @@ impl Proxy for FallbackGroup {
 
     fn members(&self) -> Option<Vec<String>> {
         Some(self.member_names())
+    }
+
+    fn sweep_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
+        let mut out = Proxy::member_proxies(self).unwrap_or_default();
+        out.extend(self.probe_only.iter().cloned());
+        Some(out)
     }
 
     fn member_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {

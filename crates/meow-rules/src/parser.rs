@@ -266,11 +266,8 @@ fn parse_rule_depth(
             ProcessPatternRule::new_glob(ty, payload, adapter).map(|r| Box::new(r) as Box<dyn Rule>)
         }
         "GEOIP" => {
-            let index = ctx.geoip.as_ref().ok_or_else(|| {
-                "GEOIP rule requires a GeoIP database, but none is configured".to_string()
-            })?;
             let flags = parse_rule_flags(extra);
-            let ranges = index.ranges_for(payload);
+            let ranges = geoip_ranges(ctx, payload, "GEOIP")?;
             if flags.is_src {
                 // Upstream parity: `GEOIP,...,src` is a `SRC-GEOIP` rule.
                 Ok(Box::new(SrcGeoIpRule::new(payload, adapter, ranges)))
@@ -284,10 +281,7 @@ fn parse_rule_depth(
             }
         }
         "SRC-GEOIP" => {
-            let index = ctx.geoip.as_ref().ok_or_else(|| {
-                "SRC-GEOIP rule requires a GeoIP database, but none is configured".to_string()
-            })?;
-            let ranges = index.ranges_for(payload);
+            let ranges = geoip_ranges(ctx, payload, "SRC-GEOIP")?;
             Ok(Box::new(SrcGeoIpRule::new(payload, adapter, ranges)))
         }
         "GEOSITE" => {
@@ -373,6 +367,24 @@ fn parse_asn_payload(payload: &str) -> Result<u32, String> {
         .trim()
         .parse()
         .map_err(|e| format!("invalid IP-ASN value '{}': {}", payload.trim(), e))
+}
+
+/// The ranges a `GEOIP`/`SRC-GEOIP` payload selects. `lan` is mihomo's
+/// pseudo-country (private/loopback/link-local/multicast/unspecified) and
+/// needs no database; every other code comes from the country index.
+fn geoip_ranges(
+    ctx: &ParserContext,
+    payload: &str,
+    rule: &str,
+) -> Result<crate::country_index::CountryRanges, String> {
+    if crate::geoip::is_lan_country(payload) {
+        return Ok(crate::geoip::lan_ranges());
+    }
+    let index = ctx
+        .geoip
+        .as_ref()
+        .ok_or_else(|| format!("{rule} rule requires a GeoIP database, but none is configured"))?;
+    Ok(index.ranges_for(payload))
 }
 
 /// Parsed trailing flags of a rule (`no-resolve`, `src`). Named fields so
@@ -862,6 +874,29 @@ mod tests {
             .err()
             .expect("missing adapter must error");
         assert!(err.contains("adapter") || err.contains("ADAPTER"));
+    }
+
+    #[test]
+    fn test_parse_geoip_lan_needs_no_database() {
+        // RT-04: `lan` is a pseudo-country, valid for GEOIP and SRC-GEOIP
+        // (and as the `src` flag) even with no GeoIP database.
+        for line in [
+            "GEOIP,LAN,DIRECT",
+            "GEOIP,lan,DIRECT,no-resolve",
+            "SRC-GEOIP,lan,DIRECT",
+        ] {
+            let rule = parse_rule(line, &ctx()).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(rule.payload(), "lan", "{line}");
+            let meta = Metadata {
+                dst_ip: Some("192.168.1.1".parse().unwrap()),
+                src_ip: Some("10.0.0.2".parse().unwrap()),
+                ..Default::default()
+            };
+            assert!(rule.match_metadata(&meta, &RuleMatchHelper), "{line}");
+            assert_eq!(rule.size(), 0, "{line}");
+        }
+        let src = parse_rule("GEOIP,LAN,DIRECT,src", &ctx()).unwrap();
+        assert_eq!(src.rule_type(), meow_common::RuleType::SrcGeoIp);
     }
 
     #[test]

@@ -230,6 +230,9 @@ impl NodeHintSlot {
 pub struct ProxyHealth {
     alive: AtomicBool,
     history: RwLock<VecDeque<DelayHistory>>,
+    /// mihomo `Proxy.extra`: per-test-URL `{alive, history}`, created on
+    /// the first probe of that URL (alive until a probe says otherwise).
+    extra: RwLock<std::collections::BTreeMap<String, ProxyState>>,
     max_history: usize,
     hint: Arc<NodeHintSlot>,
     reactive: ReactiveHealth,
@@ -240,6 +243,7 @@ impl ProxyHealth {
         Self {
             alive: AtomicBool::new(true),
             history: RwLock::new(VecDeque::new()),
+            extra: RwLock::new(std::collections::BTreeMap::new()),
             max_history: 10,
             hint: Arc::new(NodeHintSlot::new()),
             reactive: ReactiveHealth::new(),
@@ -359,7 +363,109 @@ impl ProxyHealth {
             history.pop_front();
         }
         self.alive.store(delay > 0, Ordering::Relaxed);
+        // A probe that does not name its URL (chain revival, scripted
+        // sweeps) speaks for every URL this node was already probed with.
+        for state in self
+            .extra
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values_mut()
+        {
+            state.alive = delay > 0;
+            state.history.push(DelayHistory {
+                time: SystemTime::now(),
+                delay,
+            });
+            if state.history.len() > self.max_history {
+                state.history.remove(0);
+            }
+        }
         self.reactive.record_probe_delay(delay);
+    }
+
+    /// mihomo `Proxy.URLTest` bookkeeping for one probe of `url`:
+    /// `delay` is what the probe measured (`0` when it failed), `satisfied`
+    /// whether the response status matched the expected ranges. The
+    /// proxy-wide history gets the measured delay either way and only a
+    /// failed probe marks it dead; the per-URL state is dead and records
+    /// `0` when the status was not satisfied.
+    pub fn record_url_probe(&self, url: &str, delay: u16, ok: bool, satisfied: bool) {
+        {
+            let mut history = self
+                .history
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            history.push_back(DelayHistory {
+                time: SystemTime::now(),
+                delay: if ok { delay } else { 0 },
+            });
+            if history.len() > self.max_history {
+                history.pop_front();
+            }
+        }
+        self.alive.store(ok, Ordering::Relaxed);
+        let (alive, delay) = if ok && satisfied {
+            (true, delay)
+        } else {
+            (false, 0)
+        };
+        {
+            let mut extra = self
+                .extra
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = extra.entry(url.to_string()).or_insert_with(|| ProxyState {
+                alive: true,
+                history: Vec::new(),
+            });
+            state.alive = alive;
+            state.history.push(DelayHistory {
+                time: SystemTime::now(),
+                delay,
+            });
+            if state.history.len() > self.max_history {
+                state.history.remove(0);
+            }
+        }
+        self.reactive
+            .record_probe_delay(if ok { delay.max(1) } else { 0 });
+    }
+
+    /// `AliveForTestUrl`: the per-URL flag once `url` was probed, else the
+    /// proxy-wide one.
+    pub fn alive_for_url(&self, url: &str) -> bool {
+        self.extra
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(url)
+            .map_or_else(|| self.alive(), |s| s.alive)
+    }
+
+    /// `LastDelayForTestUrl`: the last per-URL delay, `0` (unprobed/dead)
+    /// when the URL is dead or was never probed.
+    pub fn last_delay_for_url(&self, url: &str) -> u16 {
+        self.extra
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(url)
+            .map_or_else(
+                || self.last_delay(),
+                |s| {
+                    if s.alive {
+                        s.history.last().map_or(0, |h| h.delay)
+                    } else {
+                        0
+                    }
+                },
+            )
+    }
+
+    /// `ExtraDelayHistories`: every probed URL's `{alive, history}`.
+    pub fn extra_histories(&self) -> std::collections::BTreeMap<String, ProxyState> {
+        self.extra
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn state(&self) -> ProxyState {
@@ -540,9 +646,9 @@ pub trait ProxyAdapter: Send + Sync {
     }
 }
 
-/// The `hidden:` and `icon:` keys of a proxy-group. Only GUIs read them —
-/// they come back on the group in `GET /proxies` — so routing never looks
-/// at either.
+/// The `hidden:`, `icon:` and `disable-udp:` keys of a proxy-group. The
+/// first two are GUI-only (they come back on the group in `GET /proxies`);
+/// `disable-udp` also gates UDP through the group.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupDisplay {
     /// `hidden: true` asks GUIs to leave the group out of their group list.
@@ -550,6 +656,10 @@ pub struct GroupDisplay {
     /// `icon:`, an image URL, path or inline SVG a GUI shows for the group.
     /// Empty when the group sets none.
     pub icon: Box<str>,
+    /// `disable-udp: true`: the group reports no UDP support whatever its
+    /// members say (mihomo `SupportUDP`, which `/proxies` shows as `udp`
+    /// and the tunnel consults before dialing UDP through the group).
+    pub disable_udp: bool,
 }
 
 /// Shared live proxy list owned by a `ProxyProvider`.
@@ -635,6 +745,16 @@ pub trait Proxy: ProxyAdapter {
     fn member_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
         None
     }
+    /// For group adapters: what the group's periodic health check probes.
+    /// The members, plus the `proxies:` entries its `exclude-filter` /
+    /// `exclude-type` dropped: mihomo builds the group's health check over
+    /// the whole `proxies:` list and applies those two filters afterwards,
+    /// when the members are read, so a dropped entry is still probed (and
+    /// shows a history) although it is not a member and `/group/{name}/delay`
+    /// does not probe it.
+    fn sweep_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
+        self.member_proxies()
+    }
     /// For group adapters: the name of the currently active member
     /// (selected/fastest/first-alive depending on group kind).
     fn current(&self) -> Option<String> {
@@ -703,6 +823,42 @@ where
         }
     }
     seen.len()
+}
+
+#[cfg(test)]
+mod health_url_tests {
+    use super::*;
+
+    /// mihomo `URLTest`: a status outside `expected` clears only the
+    /// per-URL flag and records 0 there; the proxy-wide flag and history
+    /// keep the measured delay.
+    #[test]
+    fn unsatisfied_status_only_kills_the_url() {
+        let h = ProxyHealth::new();
+        h.record_url_probe("http://u/", 40, true, false);
+        assert!(h.alive(), "proxy-wide flag follows the transport");
+        assert_eq!(h.last_delay(), 40);
+        assert!(!h.alive_for_url("http://u/"));
+        assert_eq!(h.last_delay_for_url("http://u/"), 0);
+        let extra = h.extra_histories();
+        assert_eq!(extra["http://u/"].history.len(), 1);
+        assert_eq!(extra["http://u/"].history[0].delay, 0);
+        // An unprobed URL falls back to the proxy-wide state.
+        assert!(h.alive_for_url("http://other/"));
+        // A later satisfied probe revives the URL.
+        h.record_url_probe("http://u/", 25, true, true);
+        assert!(h.alive_for_url("http://u/"));
+        assert_eq!(h.last_delay_for_url("http://u/"), 25);
+    }
+
+    #[test]
+    fn transport_failure_kills_both() {
+        let h = ProxyHealth::new();
+        h.record_url_probe("http://u/", 0, false, false);
+        assert!(!h.alive());
+        assert!(!h.alive_for_url("http://u/"));
+        assert_eq!(h.last_delay(), 0);
+    }
 }
 
 #[cfg(test)]

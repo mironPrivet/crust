@@ -18,6 +18,7 @@
 // Per-entry savings: CacheEntry 40 B → 32 B (−8 B); ReverseEntry 40 B → 32 B (−8 B).
 // At default caps (1024 fwd, 4096 rev): total struct savings ≈ 40 KiB; on top,
 // reverse-entry domain allocation drops from N+1 to 1 per cache write.
+use crate::answer_set::{AnswerShape, Negative, Sections};
 use hickory_proto::rr::RecordType;
 use lru::LruCache;
 use parking_lot::Mutex;
@@ -66,13 +67,58 @@ struct CacheEntry {
     ips: Box<[IpAddr]>,
     expire_v4: Instant,
     expire_v6: Instant,
-    source: Option<Arc<str>>,
+    /// Upstream label and the relayed answer shapes; `None` for the common
+    /// plain entry with neither (keeps the entry at 64 B).
+    meta: Option<Box<EntryMeta>>,
     queried: QueryFamilies,
     /// Per-family negative-answer kind (NODATA vs NXDOMAIN), packed 2 bits per
     /// family so a cached NXDOMAIN can be re-served with its real rcode instead
     /// of collapsing to NODATA — aligns with mihomo's `putMsgToCache`, which
     /// caches the whole message and thus preserves the rcode. See [`NegKind`].
     neg: NegKind,
+}
+
+/// The rarely-populated part of a [`CacheEntry`]: the upstream label shown in
+/// the DNS results panel, and, per family, the CNAME chain / per-record TTL
+/// layout of the upstream answer (only recorded when the answer is not a plain
+/// RRset — see `answer_set`).
+#[derive(Default)]
+struct EntryMeta {
+    source: Option<Arc<str>>,
+    v4: Option<Arc<AnswerShape>>,
+    v6: Option<Arc<AnswerShape>>,
+    /// Per family, what the upstream sent with a NODATA / NXDOMAIN (its SOA,
+    /// a CNAME that leads nowhere) — relayed on a cache hit.
+    neg_v4: Option<Arc<Sections>>,
+    neg_v6: Option<Arc<Sections>>,
+}
+
+impl EntryMeta {
+    fn shape(&self, family: QueryFamilies) -> Option<&Arc<AnswerShape>> {
+        if family == QueryFamilies::IPV4 {
+            self.v4.as_ref()
+        } else {
+            self.v6.as_ref()
+        }
+    }
+
+    fn sections(&self, family: QueryFamilies) -> Option<&Arc<Sections>> {
+        if family == QueryFamilies::IPV4 {
+            self.neg_v4.as_ref()
+        } else {
+            self.neg_v6.as_ref()
+        }
+    }
+
+    /// `None` when there is nothing to remember, so plain entries stay unboxed.
+    fn boxed(self) -> Option<Box<Self>> {
+        (self.source.is_some()
+            || self.v4.is_some()
+            || self.v6.is_some()
+            || self.neg_v4.is_some()
+            || self.neg_v6.is_some())
+        .then(|| Box::new(self))
+    }
 }
 
 /// Which address families a lookup concerns — the single source of truth for
@@ -207,17 +253,18 @@ fn family_shift(family: QueryFamilies) -> u32 {
 /// re-querying upstream.
 #[derive(Clone, Debug)]
 pub(crate) enum FamilyCacheHit {
-    /// Fresh answer with at least one IP of this family and its remaining TTL.
-    Answer(IpList, Duration),
+    /// Fresh answer with at least one IP of this family, its remaining TTL and
+    /// the CNAME-chain layout when the upstream answer had one.
+    Answer(IpList, Duration, Option<Arc<AnswerShape>>),
     /// The family was queried and is still fresh, but the upstream returned no
     /// IPs of this family (NOERROR with zero answers). Serve NODATA without
     /// re-querying until this family's own expiry fires.
-    NoData,
+    NoData(Negative),
     /// The family was queried and is still fresh, and the upstream
     /// authoritatively said the name does not exist (NXDOMAIN). Serve the
     /// NXDOMAIN rcode from cache — preserving the rcode on a cache hit (RFC
     /// 2308) instead of collapsing it to NODATA.
-    NxDomain,
+    NxDomain(Negative),
     /// The family was never queried, or its answer has expired — the caller
     /// must query it upstream.
     Miss,
@@ -253,7 +300,7 @@ struct ReverseEntry {
 const REVERSE_CAP_MULTIPLIER: usize = 4;
 
 /// Minimum lifetime for reverse (IP → host) entries, decoupled from the DNS
-/// TTL. The forward cache must honor the real (possibly short, clamped to 10s)
+/// TTL. The forward cache must honor the real (possibly very short)
 /// TTL so clients re-resolve on schedule, but the reverse mapping has to
 /// outlive the DNS answer long enough for the inbound TCP/UDP connection that
 /// uses the resolved IP to still recover its hostname for rule matching
@@ -364,12 +411,25 @@ fn family_hit(
         // Fresh negative for this family. Distinguish a cached NXDOMAIN
         // (serve the real rcode) from a plain NODATA so the DNS server can
         // emit rcode 3 vs rcode 0 on a cache hit (RFC 2308).
+        let negative = Negative::cached(
+            entry
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.sections(family))
+                .cloned(),
+            remaining,
+        );
         match entry.neg.family_kind(family) {
-            FamilyNeg::NxDomain => FamilyCacheHit::NxDomain,
-            _ => FamilyCacheHit::NoData,
+            FamilyNeg::NxDomain => FamilyCacheHit::NxDomain(negative),
+            _ => FamilyCacheHit::NoData(negative),
         }
     } else {
-        FamilyCacheHit::Answer(ips, remaining)
+        let shape = entry
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.shape(family))
+            .cloned();
+        FamilyCacheHit::Answer(ips, remaining, shape)
     }
 }
 
@@ -401,7 +461,6 @@ impl DnsCache {
         let domain = normalize_domain(domain);
         let shard = &self.cache[shard_str(&domain)];
         let mut cache = shard.lock();
-        let mut expired = false;
         let lookup = cache.get(domain.as_ref()).map(|entry| {
             let now = Instant::now();
             let v4_fresh = entry.queried.contains(QueryFamilies::IPV4) && entry.expire_v4 > now;
@@ -415,7 +474,7 @@ impl DnsCache {
                 let mut ips: IpList = SmallVec::new();
                 let mut min_remaining = Duration::MAX;
                 for hit in [&v4, &v6] {
-                    if let FamilyCacheHit::Answer(hit_ips, ttl) = hit {
+                    if let FamilyCacheHit::Answer(hit_ips, ttl, _) = hit {
                         ips.extend_from_slice(hit_ips);
                         if *ttl < min_remaining {
                             min_remaining = *ttl;
@@ -432,13 +491,36 @@ impl DnsCache {
                     v6,
                 });
             }
-            // No family is still fresh — evict on the way out.
-            expired = true;
-        }
-        if expired {
-            cache.pop(domain.as_ref());
+            // No family is still fresh. The entry stays: it is the stale
+            // answer `get_stale_family` serves (bounded by the LRU cap).
         }
         None
+    }
+
+    /// The entry's answer for one family even when it has expired, aged to
+    /// one second (mihomo's `lru.WithStale` cache: an expired message is
+    /// still served, with every TTL set to 1, while a refresh runs in the
+    /// background). `None` when the family was never cached. Unlike
+    /// [`Self::get_lookup`] this never evicts.
+    pub(crate) fn get_stale_family(
+        &self,
+        domain: &str,
+        family: QueryFamilies,
+    ) -> Option<FamilyCacheHit> {
+        let domain = normalize_domain(domain);
+        let cache = self.cache[shard_str(&domain)].lock();
+        let entry = cache.peek(domain.as_ref())?;
+        if !entry.queried.contains(family) {
+            return None;
+        }
+        let expire = if family == QueryFamilies::IPV4 {
+            entry.expire_v4
+        } else {
+            entry.expire_v6
+        };
+        let one = Duration::from_secs(1);
+        let now = expire.checked_sub(one).unwrap_or(expire);
+        Some(family_hit(entry, family, true, now))
     }
 
     /// Insert a resolved-domain record. Takes the IP list by reference to
@@ -498,6 +580,7 @@ impl DnsCache {
         let reverse_expire_at = now + ttl.max(REVERSE_TTL_FLOOR);
         let domain = normalize_domain(domain);
         let key: Arc<str> = Arc::from(domain.as_ref());
+        let rev_key: Arc<str> = fold_domain(domain.as_ref());
 
         // One reverse-shard lock per unique shard; common case is N=2-4 IPs
         // so we just take each shard's lock per insert. For larger N we
@@ -508,7 +591,7 @@ impl DnsCache {
             reverse.put(
                 ip,
                 ReverseEntry {
-                    domain: Arc::clone(&key),
+                    domain: Arc::clone(&rev_key),
                     expire_at: reverse_expire_at,
                 },
             );
@@ -523,7 +606,11 @@ impl DnsCache {
             ips: ips.into(),
             expire_v4: expire,
             expire_v6: expire,
-            source: source.map(Arc::from),
+            meta: EntryMeta {
+                source: source.map(Arc::from),
+                ..EntryMeta::default()
+            }
+            .boxed(),
             queried,
             neg,
         };
@@ -542,7 +629,8 @@ impl DnsCache {
     /// cached so the resolver can serve them from cache until this family's
     /// own TTL fires). `neg` records whether the empty-ips case is NODATA or
     /// NXDOMAIN so the rcode is preserved on a cache hit (RFC 2308). `ttl` is
-    /// the clamped upstream TTL.
+    /// the upstream TTL.
+    #[cfg(test)]
     pub(crate) fn merge_family(
         &self,
         domain: &str,
@@ -551,6 +639,25 @@ impl DnsCache {
         ttl: Duration,
         source: Option<&str>,
         neg: FamilyNeg,
+    ) {
+        self.merge_family_shaped(domain, family, ips, ttl, source, neg, None, None);
+    }
+
+    /// [`Self::merge_family`] that also records the upstream answer's CNAME
+    /// chain / per-record TTL layout for `family`, so the DNS server can relay
+    /// it on a cache hit. `shape` replaces the family's previous shape; the
+    /// other family's is preserved with the rest of its state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn merge_family_shaped(
+        &self,
+        domain: &str,
+        family: QueryFamilies,
+        ips: &[IpAddr],
+        ttl: Duration,
+        source: Option<&str>,
+        neg: FamilyNeg,
+        shape: Option<Arc<AnswerShape>>,
+        sections: Option<Arc<Sections>>,
     ) {
         debug_assert!(
             ips.iter().all(|ip| family.contains_ip(*ip)),
@@ -579,13 +686,14 @@ impl DnsCache {
         let reverse_expire_at = now + ttl.max(REVERSE_TTL_FLOOR);
         let domain = normalize_domain(domain);
         let key: Arc<str> = Arc::from(domain.as_ref());
+        let rev_key: Arc<str> = fold_domain(domain.as_ref());
 
         for &ip in ips {
             let mut reverse = self.reverse[shard_ip(ip)].lock();
             reverse.put(
                 ip,
                 ReverseEntry {
-                    domain: Arc::clone(&key),
+                    domain: Arc::clone(&rev_key),
                     expire_at: reverse_expire_at,
                 },
             );
@@ -601,6 +709,10 @@ impl DnsCache {
         let mut expire_v4 = expire;
         let mut expire_v6 = expire;
         let mut merged_source = source.map(Arc::from);
+        let mut this_shape = shape;
+        let mut other_shape: Option<Arc<AnswerShape>> = None;
+        let mut this_sections = sections;
+        let mut other_sections: Option<Arc<Sections>> = None;
         // Start with this family's kind; preserve the other family's kind if
         // its answer is still fresh (so a later A query doesn't wipe a cached
         // AAAA NXDOMAIN, and vice versa).
@@ -633,6 +745,16 @@ impl DnsCache {
                 && (existing.neg.get(family) == NegKind::NXDOMAIN
                     || !existing_family_ips.is_empty());
             if preserve_existing {
+                this_shape = existing
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.shape(family))
+                    .cloned();
+                this_sections = existing
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.sections(family))
+                    .cloned();
                 merged.extend_from_slice(&existing_family_ips);
                 merged_neg = merged_neg.with(
                     family,
@@ -677,10 +799,20 @@ impl DnsCache {
                         expire_v6 = existing.expire_v6;
                     }
                     merged_neg = merged_neg.with(other, existing.neg.get(other));
+                    other_shape = existing
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.shape(other))
+                        .cloned();
+                    other_sections = existing
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.sections(other))
+                        .cloned();
                 }
             }
             if merged_source.is_none() {
-                merged_source = existing.source.clone();
+                merged_source = existing.meta.as_ref().and_then(|meta| meta.source.clone());
             }
         }
         merged.extend_from_slice(ips);
@@ -704,7 +836,26 @@ impl DnsCache {
                 ips: merged.into(),
                 expire_v4,
                 expire_v6,
-                source: merged_source,
+                meta: {
+                    let (v4, v6) = if family == QueryFamilies::IPV4 {
+                        (this_shape, other_shape)
+                    } else {
+                        (other_shape, this_shape)
+                    };
+                    let (neg_v4, neg_v6) = if family == QueryFamilies::IPV4 {
+                        (this_sections, other_sections)
+                    } else {
+                        (other_sections, this_sections)
+                    };
+                    EntryMeta {
+                        source: merged_source,
+                        v4,
+                        v6,
+                        neg_v4,
+                        neg_v6,
+                    }
+                    .boxed()
+                },
                 queried: merged_queried,
                 neg: merged_neg,
             },
@@ -788,7 +939,11 @@ impl DnsCache {
                     name: name.to_string(),
                     ips: visible_ips,
                     ttl: latest.saturating_duration_since(now),
-                    source: entry.source.as_ref().map(std::string::ToString::to_string),
+                    source: entry
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.source.as_ref())
+                        .map(std::string::ToString::to_string),
                 }
             }));
         }
@@ -869,11 +1024,20 @@ impl DnsCache {
     }
 }
 
+/// The forward cache key. mihomo keys its message cache on `q.String()`, so
+/// the client's case is part of the key (`PLAIN.T` and `plain.t` are two
+/// entries, each fetched from the upstream); only the trailing dot is dropped.
 fn normalize_domain(domain: &str) -> Cow<'_, str> {
+    Cow::Borrowed(domain.trim_end_matches('.'))
+}
+
+/// The name stored in the reverse (IP -> host) map: case-folded, so rule
+/// matching on a recovered host does not depend on how the client spelled it.
+fn fold_domain(domain: &str) -> Arc<str> {
     if domain.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(domain.to_ascii_lowercase())
+        Arc::from(domain.to_ascii_lowercase())
     } else {
-        Cow::Borrowed(domain)
+        Arc::from(domain)
     }
 }
 
@@ -905,6 +1069,20 @@ mod tests {
     }
 
     #[test]
+    fn cache_keys_strip_trailing_dots() {
+        let c = DnsCache::new(64);
+        c.put("Example.COM.", &[ipv4(1, 2, 3, 4)], Duration::from_secs(60));
+        assert_eq!(
+            c.get("Example.COM").as_deref(),
+            Some(&[ipv4(1, 2, 3, 4)][..])
+        );
+        assert_eq!(
+            c.get("Example.COM..").as_deref(),
+            Some(&[ipv4(1, 2, 3, 4)][..])
+        );
+    }
+
+    #[test]
     fn put_then_get_round_trips() {
         let c = DnsCache::new(64);
         let ips = vec![ipv4(1, 2, 3, 4), ipv4(5, 6, 7, 8)];
@@ -914,26 +1092,42 @@ mod tests {
     }
 
     #[test]
-    fn cache_keys_are_ascii_case_insensitive() {
+    fn cache_keys_are_case_sensitive_like_mihomo() {
         let c = DnsCache::new(64);
         let ip = ipv4(1, 2, 3, 4);
         c.put("GitHub.COM", &[ip], Duration::from_secs(30));
-        assert_eq!(c.get("github.com").as_deref(), Some(&[ip][..]));
-        assert_eq!(c.get("GITHUB.com").as_deref(), Some(&[ip][..]));
+        assert_eq!(c.get("GitHub.COM").as_deref(), Some(&[ip][..]));
+        assert!(c.get("github.com").is_none());
         assert_eq!(c.reverse_lookup(ip).as_deref(), Some("github.com"));
     }
 
     #[test]
-    fn get_on_expired_entry_returns_none_and_evicts() {
+    fn get_on_expired_entry_returns_none_but_keeps_the_stale_answer() {
         let c = DnsCache::new(64);
         c.put("x.example", &[ipv4(1, 1, 1, 1)], Duration::from_millis(1));
         std::thread::sleep(Duration::from_millis(10));
         assert!(
             c.get("x.example").is_none(),
-            "expired entry must not be returned"
+            "expired entry must not be returned as fresh"
         );
-        // Eviction happened as a side-effect of the failed read.
-        assert_eq!(c.forward_len(), 0);
+        // mihomo's stale LRU: the expired answer stays available at TTL 1.
+        let Some(FamilyCacheHit::Answer(ips, ttl, _)) =
+            c.get_stale_family("x.example", QueryFamilies::IPV4)
+        else {
+            panic!("stale answer must be served");
+        };
+        assert_eq!(ips.as_slice(), &[ipv4(1, 1, 1, 1)][..]);
+        assert!(ttl <= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn forward_keys_keep_case_but_reverse_is_folded() {
+        let c = DnsCache::new(64);
+        let ip = ipv4(9, 9, 9, 9);
+        c.put("PLAIN.T", &[ip], Duration::from_secs(30));
+        assert!(c.get("PLAIN.T").is_some());
+        assert!(c.get("plain.t").is_none(), "mihomo keys on q.String()");
+        assert_eq!(c.reverse_lookup(ip).as_deref(), Some("plain.t"));
     }
 
     #[test]
@@ -1143,7 +1337,7 @@ mod tests {
         // v4 is a fresh answer; v6 is a fresh negative (NoData) — both families
         // are now answered from cache without dropping the v4 address.
         assert!(matches!(no_v6.v4, FamilyCacheHit::Answer(..)));
-        assert!(matches!(no_v6.v6, FamilyCacheHit::NoData));
+        assert!(matches!(no_v6.v6, FamilyCacheHit::NoData(_)));
 
         c.merge_family(
             "dual.example",
@@ -1189,7 +1383,7 @@ mod tests {
         // The A answer is still fresh and served from cache with its own
         // (long) remaining TTL — not the AAAA's collapsed 10 s.
         let v4_ttl = match &entry.v4 {
-            FamilyCacheHit::Answer(ips, ttl) => {
+            FamilyCacheHit::Answer(ips, ttl, _) => {
                 assert_eq!(ips.as_slice(), &[v4]);
                 *ttl
             }
@@ -1199,7 +1393,7 @@ mod tests {
             v4_ttl > Duration::from_secs(3500),
             "A TTL {v4_ttl:?} must not be collapsed to the AAAA's 10 s",
         );
-        assert!(matches!(entry.v6, FamilyCacheHit::NoData));
+        assert!(matches!(entry.v6, FamilyCacheHit::NoData(_)));
     }
 
     #[test]
@@ -1277,7 +1471,7 @@ mod tests {
         );
         let hit = c.get_lookup("gone.example").expect("entry cached");
         assert!(
-            matches!(hit.v4, FamilyCacheHit::NxDomain),
+            matches!(hit.v4, FamilyCacheHit::NxDomain(_)),
             "cached v4 NXDOMAIN must read back as NxDomain, got {:?}",
             hit.v4
         );
@@ -1309,7 +1503,7 @@ mod tests {
             FamilyNeg::NoData,
         );
         let hit = c.get_lookup("race.example").unwrap();
-        assert!(matches!(hit.v4, FamilyCacheHit::NxDomain));
+        assert!(matches!(hit.v4, FamilyCacheHit::NxDomain(_)));
         assert!(hit.v4.is_fresh());
     }
 
@@ -1336,7 +1530,7 @@ mod tests {
             FamilyNeg::NoData,
         );
         let hit = c.get_lookup("pos.example").unwrap();
-        assert!(matches!(hit.v4, FamilyCacheHit::Answer(ips, _) if ips == [v4].into()));
+        assert!(matches!(hit.v4, FamilyCacheHit::Answer(ips, _, _) if ips == [v4].into()));
     }
 
     /// A cached NODATA stays `NoData` — the negative-kind byte distinguishes
@@ -1353,7 +1547,7 @@ mod tests {
             FamilyNeg::NoData,
         );
         let hit = c.get_lookup("empty.example").unwrap();
-        assert!(matches!(hit.v4, FamilyCacheHit::NoData));
+        assert!(matches!(hit.v4, FamilyCacheHit::NoData(_)));
     }
 
     /// Merging a fresh A answer over a cached AAAA NXDOMAIN must preserve the
@@ -1383,10 +1577,10 @@ mod tests {
             FamilyNeg::None,
         );
         let hit = c.get_lookup("dual.example").unwrap();
-        assert!(matches!(hit.v4, FamilyCacheHit::Answer(ips, _) if ips == [v4].into()));
+        assert!(matches!(hit.v4, FamilyCacheHit::Answer(ips, _, _) if ips == [v4].into()));
         // The AAAA NXDOMAIN kind survived the A merge.
         assert!(
-            matches!(hit.v6, FamilyCacheHit::NxDomain),
+            matches!(hit.v6, FamilyCacheHit::NxDomain(_)),
             "AAAA NXDOMAIN kind must survive the A merge, got {:?}",
             hit.v6
         );
@@ -1400,8 +1594,8 @@ mod tests {
         let c = DnsCache::new(64);
         c.put("nope.example", &[], Duration::from_secs(30));
         let hit = c.get_lookup("nope.example").unwrap();
-        assert!(matches!(hit.v4, FamilyCacheHit::NxDomain));
-        assert!(matches!(hit.v6, FamilyCacheHit::NxDomain));
+        assert!(matches!(hit.v4, FamilyCacheHit::NxDomain(_)));
+        assert!(matches!(hit.v6, FamilyCacheHit::NxDomain(_)));
     }
 
     /// Regression: `merge_family` must NOT revive an expired sibling family.
@@ -1542,15 +1736,14 @@ mod tests {
         );
         // Both macOS and 64-bit Linux sit exactly at the 72 B cap (`Instant`
         // = 16 B on each) — zero headroom on either.
-        #[cfg(target_os = "macos")]
+        // The upstream label and per-family answer shapes now live behind one
+        // `Option<Box<EntryMeta>>` (8 B instead of the 16 B fat `Arc<str>`),
+        // which lets the DNS-01 answer-shape data ride along without growing
+        // the entry: it is 64 B on both platforms.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert_eq!(
-            size, 72,
-            "CacheEntry grew on macOS: it sat exactly at the 72 B cap with no headroom"
-        );
-        #[cfg(target_os = "linux")]
-        assert_eq!(
-            size, 72,
-            "CacheEntry grew on Linux (expected 72 B with 16 B Instants)"
+            size, 64,
+            "CacheEntry changed size (expected 64 B with 16 B Instants)"
         );
     }
 }

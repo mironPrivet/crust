@@ -177,6 +177,7 @@ rules:
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     });
 

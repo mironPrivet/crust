@@ -47,7 +47,36 @@ pub fn parse_sub_rules(
     ctx: &ParserContext,
     strict: bool,
 ) -> Result<SubRuleBlocks, anyhow::Error> {
-    let references = build_reference_graph(raw)?;
+    parse_sub_rules_with_targets(raw, providers, ctx, strict, None)
+}
+
+/// [`parse_sub_rules`] with CF-06 repair: outside `strict`, a block body
+/// line gets the same repair as a top-level rule (unknown target ->
+/// `REJECT`, unrepairable -> never-matching placeholder), and a reference
+/// to an undefined block becomes such a placeholder instead of a hard
+/// error.
+pub(crate) fn parse_sub_rules_with_targets(
+    raw: &HashMap<String, Vec<String>>,
+    providers: &HashMap<String, Arc<dyn RuleSet>>,
+    ctx: &ParserContext,
+    strict: bool,
+    targets: Option<&crate::rule_repair::TargetMap>,
+) -> Result<SubRuleBlocks, anyhow::Error> {
+    parse_sub_rules_inner(raw, providers, ctx, strict, !strict, targets)
+}
+
+/// `repair == false` keeps the pre-CF-06 hard errors without `strict`'s
+/// extra promotions: the structural gate the `PUT /configs?force`
+/// verbatim fallback needs ([`check_sub_rules_shape`]).
+fn parse_sub_rules_inner(
+    raw: &HashMap<String, Vec<String>>,
+    providers: &HashMap<String, Arc<dyn RuleSet>>,
+    ctx: &ParserContext,
+    strict: bool,
+    repair: bool,
+    targets: Option<&crate::rule_repair::TargetMap>,
+) -> Result<SubRuleBlocks, anyhow::Error> {
+    let references = build_reference_graph(raw, !repair)?;
     let order = topo_order_with_cycle_check(raw, &references)?;
 
     let mut resolved: SubRuleBlocks = HashMap::new();
@@ -61,7 +90,27 @@ pub fn parse_sub_rules(
             );
         }
         let mut rules: Vec<Box<dyn Rule>> = Vec::with_capacity(raw_rules.len());
-        for line in raw_rules {
+        for (index, line) in raw_rules.iter().enumerate() {
+            if repair {
+                let parse = |l: &str| parse_one_rule_or_subrule(l, providers, ctx, &resolved);
+                let scope = format!("sub-rules.{block_name}");
+                let mentions = meow_rules::line_mentions_rematch_name(line);
+                match crate::rule_repair::repair_and_parse(
+                    line, index, &scope, targets, &parse, mentions,
+                ) {
+                    Ok(Some(rule)) => {
+                        if let Some(reason) =
+                            domain_payload_defect(rule.as_ref()).filter(|_| !rule.never_matches())
+                        {
+                            warn!("sub-rules '{block_name}': '{}' has {reason}", line.trim());
+                        }
+                        rules.push(rule);
+                    }
+                    Ok(None) => {}
+                    Err(e) => return Err(anyhow!("sub-rule '{block_name}': {e}")),
+                }
+                continue;
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -88,6 +137,7 @@ pub fn parse_sub_rules(
 /// fourth-field fallback target never is (issue #974).
 fn build_reference_graph(
     raw: &HashMap<String, Vec<String>>,
+    strict: bool,
 ) -> Result<HashMap<String, Vec<String>>, anyhow::Error> {
     let mut graph = HashMap::new();
     for (name, lines) in raw {
@@ -96,10 +146,18 @@ fn build_reference_graph(
             // A malformed reference head is a hard error here the same
             // way the body parse below treats it — block bodies have no
             // lenient arm (issue #974).
-            if let Some(reference) =
-                parse_sub_rule_reference(line).map_err(|e| anyhow!("sub-rule '{name}': {e}"))?
-            {
+            let parsed = match parse_sub_rule_reference(line) {
+                Ok(p) => p,
+                // Lenient: the body parse turns the malformed head into a
+                // never-matching placeholder (CF-06).
+                Err(_) if !strict => None,
+                Err(e) => return Err(anyhow!("sub-rule '{name}': {e}")),
+            };
+            if let Some(reference) = parsed {
                 if !raw.contains_key(&reference.name) {
+                    if !strict {
+                        continue;
+                    }
                     return Err(anyhow!(
                         "sub-rule block '{name}' references undefined block '{}'",
                         reference.name
@@ -144,7 +202,7 @@ pub fn check_sub_rules_shape(
     providers: &HashMap<String, Arc<dyn RuleSet>>,
     ctx: &ParserContext,
 ) -> Result<SubRuleBlocks, anyhow::Error> {
-    let resolved = parse_sub_rules(sub_rules_map, providers, ctx, false)?;
+    let resolved = parse_sub_rules_inner(sub_rules_map, providers, ctx, false, false, None)?;
     // The top-level `rules:` → `sub-rules:` undefined-block gate the
     // rebuild applies — a verbatim commit must not persist a reference
     // the next boot hard-fails on.
@@ -322,7 +380,7 @@ mod tests {
             ("b", &["SUB-RULE,a,junk"]),
         ]);
         let providers = HashMap::new();
-        let err = parse_sub_rules(&raw_map, &providers, &ParserContext::default(), false)
+        let err = parse_sub_rules(&raw_map, &providers, &ParserContext::default(), true)
             .err()
             .expect("SUB-RULE,a,junk inside a block body must fail");
         assert!(
@@ -353,7 +411,7 @@ mod tests {
 
         // A cond pointing at an undefined block still hard-errors.
         let bad = raw(&[("a", &["SUB-RULE,(DOMAIN,x),missing,T"])]);
-        let err = parse_sub_rules(&bad, &providers, &ParserContext::default(), false)
+        let err = parse_sub_rules(&bad, &providers, &ParserContext::default(), true)
             .err()
             .expect("conditional reference to undefined block must fail");
         assert!(err.to_string().contains("missing"), "{err}");
@@ -386,10 +444,19 @@ mod tests {
                 .expect("lenient mode keeps the defective payload");
             let warns = cap.take();
             assert_eq!(block["a"].len(), 1, "{line}");
-            assert!(
-                warns.contains(needle) && warns.contains("sub-rules 'a'"),
-                "{line}: the lenient warning must name the defect and block, got: {warns}"
-            );
+            if line.contains("KEYWORD,,") {
+                // CF-06: an empty needle never stays a match-all.
+                assert!(block["a"][0].never_matches(), "{line}");
+                assert!(
+                    warns.contains("config repaired:") && warns.contains("sub-rules.a[0]"),
+                    "{line}: got: {warns}"
+                );
+            } else {
+                assert!(
+                    warns.contains(needle) && warns.contains("sub-rules 'a'"),
+                    "{line}: the lenient warning must name the defect and block, got: {warns}"
+                );
+            }
             let err = parse_sub_rules(&raw_map, &providers, &ParserContext::default(), true)
                 .err()
                 .unwrap_or_else(|| panic!("strict mode must reject {line:?}"));
@@ -409,7 +476,7 @@ mod tests {
             ("C", &["SUB-RULE,D"]),
             ("D", &["DOMAIN,example.com,DIRECT"]),
         ]);
-        let graph = build_reference_graph(&raw_map).unwrap();
+        let graph = build_reference_graph(&raw_map, true).unwrap();
         let order = topo_order_with_cycle_check(&raw_map, &graph).unwrap();
         // D must come before B, C; B, C before A.
         let idx = |name: &str| order.iter().position(|n| n == name).unwrap();
@@ -457,7 +524,7 @@ mod tests {
         for case in cases {
             let label = case.label;
             let raw_map = raw(case.blocks);
-            let graph = match build_reference_graph(&raw_map) {
+            let graph = match build_reference_graph(&raw_map, true) {
                 Ok(graph) => graph,
                 Err(err) => {
                     failures.push(format!("{label}: building reference graph failed: {err}"));
@@ -490,7 +557,7 @@ mod tests {
     #[test]
     fn undefined_block_reference_errors() {
         let raw_map = raw(&[("A", &["SUB-RULE,MISSING"])]);
-        let err = build_reference_graph(&raw_map).unwrap_err();
+        let err = build_reference_graph(&raw_map, true).unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("MISSING"), "unexpected: {msg}");
     }

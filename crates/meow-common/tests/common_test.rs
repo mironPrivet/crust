@@ -327,10 +327,12 @@ fn test_metadata_pure_clears_extra_fields() {
     // Cleared fields
     assert!(pure.src_geo_ip.is_empty());
     assert!(pure.dst_geo_ip.is_empty());
-    assert!(pure.sniff_host.is_empty());
-    assert!(pure.in_name.is_empty());
-    assert_eq!(pure.in_port, 0);
     assert!(pure.special_route.is_none());
+    // The inbound that accepted the flow and the sniffed name are what
+    // `/connections` reports as `inboundName`/`inboundPort`/`sniffHost`.
+    assert_eq!(pure.sniff_host, "sniffed.com");
+    assert_eq!(pure.in_name, "mixed-in");
+    assert_eq!(pure.in_port, 7890);
     // `internal` is a property of the traffic, not the inbound — it must
     // survive the sanitizing copy so usage accounting still skips it.
     assert!(pure.internal);

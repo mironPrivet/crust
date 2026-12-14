@@ -245,14 +245,14 @@ impl Proxy for WrappedProxy {
     fn alive(&self) -> bool {
         self.adapter.health().alive()
     }
-    fn alive_for_url(&self, _url: &str) -> bool {
-        self.adapter.health().alive()
+    fn alive_for_url(&self, url: &str) -> bool {
+        self.adapter.health().alive_for_url(url)
     }
     fn last_delay(&self) -> u16 {
         self.adapter.health().last_delay()
     }
-    fn last_delay_for_url(&self, _url: &str) -> u16 {
-        self.adapter.health().last_delay()
+    fn last_delay_for_url(&self, url: &str) -> u16 {
+        self.adapter.health().last_delay_for_url(url)
     }
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.adapter.health().delay_history()
@@ -415,6 +415,10 @@ impl Proxy for ChainedProxy {
 
     fn member_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
         self.inner.member_proxies()
+    }
+
+    fn sweep_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
+        self.inner.sweep_proxies()
     }
 
     fn current(&self) -> Option<String> {
@@ -710,7 +714,7 @@ pub(crate) fn note_dropped_unsupported(name: &str) {
     }
 }
 
-fn is_dropped_unsupported(name: &str) -> bool {
+pub(crate) fn is_dropped_unsupported(name: &str) -> bool {
     DROPPED_UNSUPPORTED
         .lock()
         .is_ok_and(|set| set.contains(name))
@@ -1940,7 +1944,7 @@ fn parse_direct(
     use meow_trie::DomainTrie;
     use std::net::{IpAddr, SocketAddr};
 
-    let mut adapter = DirectAdapter::new();
+    let mut adapter = DirectAdapter::new().with_name(name);
 
     // Optional `connect-timeout:` (seconds) — per-proxy counterpart of the
     // global `tcp-connect-timeout:` that covers the built-in DIRECT. Hard
@@ -3303,18 +3307,14 @@ fn parse_wg_reserved(
 /// the user may get different distribution behaviour than intended.
 /// Upstream also rejects (`errStrategy` in adapter/outboundgroup/loadbalance.go).
 pub(crate) fn parse_lb_strategy(strategy: Option<&str>) -> std::result::Result<LbStrategy, String> {
-    match strategy.unwrap_or("round-robin") {
+    // Go: `case "", "consistent-hashing"` — an absent `strategy:` is CH.
+    match strategy.unwrap_or("consistent-hashing") {
         "round-robin" => Ok(LbStrategy::RoundRobin),
-        // Upstream maps "" to consistent-hashing (`case "",
-        // "consistent-hashing"` in NewLoadBalance — the same arm an
-        // absent strategy falls into upstream). Our absent default stays
-        // round-robin via the unwrap_or — deliberate divergence, spec
-        // row 10.
         "" | "consistent-hashing" => Ok(LbStrategy::ConsistentHashing),
         "sticky-sessions" => Ok(LbStrategy::StickySessions),
         other => Err(format!(
             "load-balance: unknown strategy '{other}'; valid values: \
-             'round-robin' (default), 'consistent-hashing', 'sticky-sessions'. \
+             'consistent-hashing' (default), 'round-robin', 'sticky-sessions'. \
              (upstream also rejects via errStrategy — Class A ADR-0002)"
         )),
     }
@@ -5475,6 +5475,11 @@ fn parse_proxy_group_inner(
     selector_store: Option<&meow_proxy::SelectorWriter>,
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
     let mut proxies: Vec<Arc<dyn Proxy>> = Vec::new();
+    // Entries the group's `exclude-filter` / `exclude-type` drop. mihomo
+    // builds the group's health check over its whole `proxies:` list and
+    // applies those two when the members are read, so the check still
+    // probes them (`filter` is applied before, at parse: not these).
+    let mut probe_only: Vec<Arc<dyn Proxy>> = Vec::new();
 
     // Group-level filter/exclude-filter/exclude-type (issue #358): applies to
     // provider-sourced members and to `include-all-proxies` members, as in
@@ -5486,8 +5491,10 @@ fn parse_proxy_group_inner(
     // or proxy groups that happen to have entered the registry already.
     if config.include_all.unwrap_or(false) || config.include_all_proxies.unwrap_or(false) {
         for p in include_all_proxies {
-            if group_filter.as_ref().is_none_or(|f| f.keep(p.as_ref())) {
-                proxies.push(Arc::clone(p));
+            match group_filter.as_ref() {
+                Some(f) if !f.passes_filter(p.name()) => {}
+                Some(f) if !f.keep_static(p.as_ref()) => probe_only.push(Arc::clone(p)),
+                _ => proxies.push(Arc::clone(p)),
             }
         }
     }
@@ -5495,7 +5502,16 @@ fn parse_proxy_group_inner(
     let proxy_names = config.proxies.as_deref().unwrap_or(&[]);
     for name in proxy_names {
         match existing_proxies.get(name.as_str()) {
-            Some(proxy) => proxies.push(Arc::clone(proxy)),
+            Some(proxy) => {
+                if group_filter
+                    .as_ref()
+                    .is_none_or(|f| f.keep_static(proxy.as_ref()))
+                {
+                    proxies.push(Arc::clone(proxy));
+                } else {
+                    probe_only.push(Arc::clone(proxy));
+                }
+            }
             None if strict => {
                 return Err(format!(
                     "group '{}' references unknown proxy '{}'",
@@ -5578,7 +5594,12 @@ fn parse_proxy_group_inner(
             || config.include_all_proxies.unwrap_or(false)
             || config.include_all_providers.unwrap_or(false)
             || config.use_providers.as_ref().is_some_and(|u| !u.is_empty())
-            || config.filter.as_ref().is_some_and(|f| !f.is_empty());
+            || config.filter.as_ref().is_some_and(|f| !f.is_empty())
+            || config
+                .exclude_filter
+                .as_ref()
+                .is_some_and(|f| !f.is_empty())
+            || config.exclude_type.as_ref().is_some_and(|f| !f.is_empty());
         if !dynamic {
             return Err(format!(
                 "group '{}' has no valid proxies or providers",
@@ -5611,8 +5632,12 @@ fn parse_proxy_group_inner(
             Ok(Arc::new(group))
         }
         "url-test" => {
-            let tolerance = config.tolerance.unwrap_or(150);
+            // mihomo's `URLTestOption.Tolerance` is a `uint16` with no default: 0.
+            let tolerance = config.tolerance.unwrap_or(0);
             let group = UrlTestGroup::new_with_providers(&config.name, proxies, tolerance, slots)
+                .with_probe_only(probe_only)
+                // upstream `fastSingle`: the pick is ranked at most every 10 s.
+                .with_pick_ttl(meow_proxy::MIHOMO_PICK_TTL)
                 .with_runtime_options(
                     config
                         .url
@@ -5626,6 +5651,7 @@ fn parse_proxy_group_inner(
         }
         "fallback" => {
             let group = FallbackGroup::new_with_providers(&config.name, proxies, slots)
+                .with_probe_only(probe_only)
                 .with_runtime_options(
                     config
                         .url
@@ -5641,6 +5667,7 @@ fn parse_proxy_group_inner(
             let strategy = parse_lb_strategy(config.strategy.as_deref())?;
             Ok(Arc::new(
                 LoadBalanceGroup::new_with_providers(&config.name, proxies, strategy, slots)
+                    .with_probe_only(probe_only)
                     .with_test_url(
                         config
                             .url
@@ -5820,11 +5847,13 @@ fn parse_relay_group(
     ))
 }
 
-/// A group's `hidden:` / `icon:` keys, defaulting to shown with no icon.
+/// A group's `hidden:` / `icon:` / `disable-udp:` keys, defaulting to shown
+/// with no icon and UDP enabled.
 fn group_display(config: &crate::raw::RawProxyGroup) -> GroupDisplay {
     GroupDisplay {
         hidden: config.hidden.unwrap_or(false),
         icon: config.icon.as_deref().unwrap_or_default().into(),
+        disable_udp: config.disable_udp.unwrap_or(false),
     }
 }
 
@@ -7750,9 +7779,9 @@ tls: true
 
     #[test]
     fn parse_load_balance_default_strategy() {
-        // No `strategy:` field → round-robin selected.
+        // No `strategy:` field → consistent-hashing, as in Go.
         let s = parse_lb_strategy(None).unwrap();
-        assert!(matches!(s, LbStrategy::RoundRobin));
+        assert!(matches!(s, LbStrategy::ConsistentHashing));
     }
 
     #[test]
@@ -7770,7 +7799,7 @@ tls: true
     #[test]
     fn parse_load_balance_empty_strategy_is_consistent_hashing() {
         // Upstream `case "", "consistent-hashing"` — an explicit empty
-        // `strategy:` is CH, while absent/null defaults to round-robin.
+        // `strategy:` is CH, and so is an absent/null one.
         let s = parse_lb_strategy(Some("")).unwrap();
         assert!(matches!(s, LbStrategy::ConsistentHashing));
     }
@@ -8130,6 +8159,76 @@ tls: true
         m
     }
 
+    // mihomo's url-test `tolerance` has no default (uint16 zero): a member
+    // that is merely 10 ms faster takes over.
+    /// mihomo builds a group's health check over its whole `proxies:` list
+    /// and applies `exclude-filter` when the members are read, so the
+    /// sweep still probes the excluded entry although it is no member.
+    #[test]
+    fn exclude_filter_drops_members_but_the_sweep_still_probes_them() {
+        let socks = |name: &str, port: u16| -> Arc<dyn Proxy> {
+            let cfg: HashMap<String, serde_json::Value> =
+                serde_json::from_value(serde_json::json!({
+                    "name": name, "type": "socks5", "server": "127.0.0.1", "port": port,
+                }))
+                .unwrap();
+            parse_proxy(&cfg).unwrap()
+        };
+        let mut existing = HashMap::new();
+        for (name, port) in [("p0", 1081), ("p1", 1082), ("p2", 1083)] {
+            existing.insert(SmolStr::new(name), socks(name, port));
+        }
+        let config = crate::raw::RawProxyGroup {
+            name: "G".to_string(),
+            group_type: "url-test".to_string(),
+            proxies: Some(vec!["p0".into(), "p1".into(), "p2".into()]),
+            exclude_filter: Some("p2".to_string()),
+            ..Default::default()
+        };
+        let group = parse_proxy_group(&config, &existing, &[], &Default::default()).unwrap();
+        let names = |v: Option<Vec<Arc<dyn Proxy>>>| -> Vec<String> {
+            v.unwrap().iter().map(|p| p.name().to_string()).collect()
+        };
+        assert_eq!(names(group.member_proxies()), ["p0", "p1"]);
+        assert_eq!(names(group.sweep_proxies()), ["p0", "p1", "p2"]);
+    }
+
+    #[test]
+    fn url_test_tolerance_defaults_to_zero() {
+        let socks = |name: &str, port: u16| -> Arc<dyn Proxy> {
+            let cfg: HashMap<String, serde_json::Value> =
+                serde_json::from_value(serde_json::json!({
+                    "name": name, "type": "socks5", "server": "127.0.0.1", "port": port,
+                }))
+                .unwrap();
+            parse_proxy(&cfg).unwrap()
+        };
+        let a = socks("a", 1081);
+        let b = socks("b", 1082);
+        let mut existing = HashMap::new();
+        existing.insert(SmolStr::new_static("a"), Arc::clone(&a));
+        existing.insert(SmolStr::new_static("b"), Arc::clone(&b));
+        let config = crate::raw::RawProxyGroup {
+            name: "G".to_string(),
+            group_type: "url-test".to_string(),
+            proxies: Some(vec!["a".to_string(), "b".to_string()]),
+            url: Some("http://probe.t/".to_string()),
+            ..Default::default()
+        };
+        let group = parse_proxy_group(&config, &existing, &[], &Default::default()).unwrap();
+        let meta = Metadata::default();
+        a.health()
+            .record_url_probe("http://probe.t/", 100, true, true);
+        assert_eq!(group.unwrap_proxy(&meta, false).unwrap().name(), "a");
+        b.health()
+            .record_url_probe("http://probe.t/", 90, true, true);
+        // The ranking is served for mihomo's 10 s `fastSingle` TTL; a pin
+        // change (`ForceSet`) resets it and keeps `a` as the incumbent.
+        group.selection().unwrap().force_set(None);
+        let picked = group.unwrap_proxy(&meta, false).unwrap();
+        assert_eq!(picked.name(), "b", "10 ms faster must win at tolerance 0");
+    }
+
     // `use:` naming an unknown provider → strict parse hard-errors (upstream
     // `getProviders` does the same); the lenient fallback pass warns and
     // skips the slot, keeping static members (same shape as every other
@@ -8182,6 +8281,7 @@ tls: true
             name: "lb".to_string(),
             group_type: "load-balance".to_string(),
             use_providers: Some(vec!["airport".to_string()]),
+            strategy: Some("round-robin".to_string()),
             ..Default::default()
         };
         let group = parse_proxy_group(&config, &HashMap::new(), &[], &providers)

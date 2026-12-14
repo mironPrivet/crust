@@ -938,16 +938,24 @@ fn parse_f64(s: &str) -> Option<f64> {
     }
 }
 
-/// The strict-boolean check saphyr runs under `strict_booleans` — only the
-/// `true`/`false` spellings, ASCII case-insensitive.
+/// The spellings Go's yaml.v3 accepts for a typed `bool` field: the YAML 1.2
+/// `true`/`True`/`TRUE`/`false`/`False`/`FALSE`, plus the YAML 1.1 words it
+/// keeps for compatibility (`y|yes|on` and `n|no|off`, each as lower-case,
+/// Capitalised and UPPER-CASE). `allow-lan: yes` is common in older
+/// mihomo/clash configs. The pre-existing ASCII case-insensitive
+/// `true`/`false` (saphyr's strict check) is kept on top of that.
 fn parse_strict_bool(s: &str) -> Option<bool> {
     let t = yaml_trim(s);
     if t.eq_ignore_ascii_case("true") {
-        Some(true)
-    } else if t.eq_ignore_ascii_case("false") {
-        Some(false)
-    } else {
-        None
+        return Some(true);
+    }
+    if t.eq_ignore_ascii_case("false") {
+        return Some(false);
+    }
+    match t {
+        "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" => Some(true),
+        "n" | "N" | "no" | "No" | "NO" | "off" | "Off" | "OFF" => Some(false),
+        _ => None,
     }
 }
 
@@ -1288,7 +1296,7 @@ impl<'de> de::Deserializer<'de> for NodeDe<'de> {
                 self.check_core_tag(NodeTag::Bool, "boolean")?;
                 let text = self.scalar_text().unwrap_or_default();
                 let b = parse_strict_bool(&text)
-                    .ok_or_else(|| self.err("invalid boolean (strict mode expects true/false)"))?;
+                    .ok_or_else(|| self.err("invalid boolean (expects true/false, or yes/no/on/off)"))?;
                 visitor
                     .visit_bool(b)
                     .map_err(|e: TreeError| e.at(self.loc()))
@@ -1795,7 +1803,7 @@ impl<'de> de::Deserializer<'de> for KeyDe<'de> {
         self.check_stringable()?;
         let text = self.node().scalar_text().unwrap_or_default();
         let b = parse_strict_bool(&text)
-            .ok_or_else(|| self.err("invalid boolean (strict mode expects true/false)"))?;
+            .ok_or_else(|| self.err("invalid boolean (expects true/false, or yes/no/on/off)"))?;
         visitor.visit_bool(b).map_err(|e: TreeError| e.at(loc))
     }
 
@@ -1913,6 +1921,81 @@ pub(crate) fn deserialize_config<'de>(
         sn: root,
         source: &source,
     })
+}
+
+/// The boolean value of a top-level key, when it is a plain bool scalar.
+pub(crate) fn top_level_bool(root: &SpannedNode<'_>, key: &str) -> Option<bool> {
+    let YamlNode::Map(top) = &root.node else {
+        return None;
+    };
+    top.iter()
+        .find(|(k, _)| k.node.scalar_text().as_deref() == Some(key))
+        .and_then(|(_, v)| match &v.node {
+            YamlNode::Bool(b) => Some(*b),
+            YamlNode::Str(s) => parse_strict_bool(s),
+            _ => None,
+        })
+}
+
+/// CF-07: scalar defects that would otherwise fail the typed
+/// deserialization outright (`interval: abc` on a group) are repaired on
+/// the span-carrying tree *before* [`deserialize_config`], so the warning
+/// can name the file line. The offending value becomes `null` (= unset =
+/// the documented default). The file itself is never touched.
+pub(crate) fn repair_tree(root: &mut SpannedNode<'_>, origin: Option<&str>) {
+    let YamlNode::Map(top) = &mut root.node else {
+        return;
+    };
+    for (k, v) in top.iter_mut() {
+        if k.node.scalar_text().as_deref() != Some("proxy-groups") {
+            continue;
+        }
+        let YamlNode::Seq(groups) = &mut v.node else {
+            continue;
+        };
+        for (gi, g) in groups.iter_mut().enumerate() {
+            let YamlNode::Map(entries) = &mut g.node else {
+                continue;
+            };
+            let name = entries
+                .iter()
+                .find(|(k, _)| k.node.scalar_text().as_deref() == Some("name"))
+                .and_then(|(_, v)| v.node.scalar_text().map(std::borrow::Cow::into_owned))
+                .unwrap_or_default();
+            for (gk, gv) in entries.iter_mut() {
+                let Some(key) = gk.node.scalar_text().map(std::borrow::Cow::into_owned) else {
+                    continue;
+                };
+                let max: u128 = match key.as_str() {
+                    "interval" | "timeout" | "max-failed-times" => u64::MAX as u128,
+                    "tolerance" => u16::MAX as u128,
+                    _ => continue,
+                };
+                let ok = match &gv.node {
+                    YamlNode::Null => true,
+                    YamlNode::Int(n) => u128::try_from(*n).is_ok_and(|n| n <= max),
+                    YamlNode::Str(s) => s.trim().parse::<u128>().is_ok_and(|n| n <= max),
+                    _ => false,
+                };
+                if ok {
+                    continue;
+                }
+                let shown = gv
+                    .node
+                    .scalar_text()
+                    .map_or_else(|| "<non-scalar>".to_string(), std::borrow::Cow::into_owned);
+                let at = match origin {
+                    Some(o) => format!("{o}:{}: ", gv.loc.line),
+                    None => format!("line {}: ", gv.loc.line),
+                };
+                crate::repair::note(&format!(
+                    "{at}proxy-groups[{gi}] '{name}': `{key}` {shown:?} is not a valid \
+                     non-negative integer -> unset (default)"
+                ));
+                gv.node = YamlNode::Null;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

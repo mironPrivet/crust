@@ -86,6 +86,10 @@ pub struct ConnCounters {
     proxy: Option<Arc<ProxyTraffic>>,
     /// Where the traffic ledger files this flow, while it records.
     ledger: Option<LedgerTag>,
+    /// `/connections` `remoteDestination`: the address the dial landed on,
+    /// set once when it succeeds (upstream fills it as the tracker is
+    /// built, after the dial).
+    remote_destination: OnceLock<SmolStr>,
 }
 
 /// A flow's row in the traffic ledger (`meow_common::traffic_ledger`): its
@@ -256,6 +260,7 @@ impl ConnCounters {
             notes,
             proxy,
             ledger,
+            remote_destination: OnceLock::new(),
         });
         // A connection whose app is known is a request now.
         counters.settle_ledger();
@@ -380,6 +385,16 @@ impl ConnCounters {
 
     pub fn notes(&self) -> Option<&ConnNotes> {
         self.notes.as_ref()
+    }
+
+    /// Record `remoteDestination` once the dial succeeded (first call wins).
+    pub fn set_remote_destination(&self, dest: &str) {
+        let _ = self.remote_destination.set(SmolStr::new(dest));
+    }
+
+    /// `remoteDestination`, `""` until a dial landed.
+    pub fn remote_destination(&self) -> &str {
+        self.remote_destination.get().map_or("", SmolStr::as_str)
     }
 }
 
@@ -784,12 +799,73 @@ impl Statistics {
         fingerprint: (Option<SmolStr>, Option<bool>),
         via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
     ) -> (Uuid, Arc<ConnCounters>) {
+        self.track_flow(
+            metadata,
+            rule,
+            rule_payload,
+            chains,
+            notes,
+            fingerprint,
+            via,
+            false,
+        )
+    }
+
+    /// [`Self::track_connection_with_counters`] for a UDP flow: the same
+    /// `/connections` row (mihomo lists a UDP flow like a TCP one, network
+    /// `udp`), filed in the traffic ledger as a UDP flow — a request with
+    /// its first bytes sent, not as it opens.
+    pub(crate) fn track_udp_connection(
+        &self,
+        metadata: Metadata,
+        rule: SmolStr,
+        rule_payload: SmolStr,
+        chains: SmallVec<[Arc<str>; 1]>,
+        via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
+    ) -> (Uuid, Arc<ConnCounters>) {
+        self.track_flow(
+            metadata,
+            rule,
+            rule_payload,
+            chains,
+            ConnNotes::current(),
+            (None, None),
+            via,
+            true,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the TCP and UDP trackers differ only in `udp`"
+    )]
+    fn track_flow(
+        &self,
+        metadata: Metadata,
+        rule: SmolStr,
+        rule_payload: SmolStr,
+        chains: SmallVec<[Arc<str>; 1]>,
+        notes: Option<ConnNotes>,
+        fingerprint: (Option<SmolStr>, Option<bool>),
+        via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
+        udp: bool,
+    ) -> (Uuid, Arc<ConnCounters>) {
+        // mihomo's tracker fills `rule`/`rulePayload` only when a rule
+        // matched (`if rule != nil`). The tunnel's own decisions (no-match
+        // tail, Direct/Global mode, a listener `proxy:` override) carry
+        // meow-side names for logs and the /rules aggregate; /connections
+        // reports them empty, like upstream.
+        let (rule, rule_payload) = if is_synthetic_rule(&rule) {
+            (SmolStr::default(), SmolStr::default())
+        } else {
+            (rule, rule_payload)
+        };
         let uuid = Uuid::new_v4();
         let counters = ConnCounters::filed(
             notes,
             chains.first().and_then(|leaf| self.proxy_counters(leaf)),
             &metadata,
-            false,
+            udp,
             || Some(self.route(Arc::clone(chains.first()?), via())),
             &self.process_policy(),
         );
@@ -1081,6 +1157,12 @@ impl Serialize for EntryRef<'_> {
     }
 }
 
+/// The decision names the tunnel invents where mihomo has no rule (a nil
+/// `C.Rule`): none is a mihomo `RuleType.String()`.
+fn is_synthetic_rule(rule: &str) -> bool {
+    matches!(rule, "Final" | "Direct" | "Global" | "ListenerProxy")
+}
+
 fn chrono_now() -> SmolStr {
     use time::format_description::well_known::Rfc3339;
 
@@ -1157,6 +1239,7 @@ mod ledger_tests {
             notes: None,
             proxy: None,
             ledger: Some(tag),
+            remote_destination: OnceLock::new(),
         })
     }
 

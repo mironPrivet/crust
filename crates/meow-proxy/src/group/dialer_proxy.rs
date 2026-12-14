@@ -382,6 +382,10 @@ impl Proxy for DialerProxyAdapter {
         self.inner.member_proxies()
     }
 
+    fn sweep_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
+        self.inner.sweep_proxies()
+    }
+
     fn current(&self) -> Option<String> {
         self.inner.current()
     }

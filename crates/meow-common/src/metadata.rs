@@ -454,10 +454,19 @@ impl Metadata {
         self.dst_ip.is_some()
     }
 
+    /// Whether the flow's name is only a label for the address it carries
+    /// — a `hosts:` entry or a redir-host snoop (upstream `Metadata.Pure`
+    /// condition): the dial uses `dst_ip` and drops `host`.
+    pub fn name_is_label(&self) -> bool {
+        matches!(self.dns_mode, DnsMode::Mapping | DnsMode::Hosts) && self.dst_ip.is_some()
+    }
+
     /// The copy the connection table keeps for `/connections`. Who opened
-    /// the flow (`process` / `processPath` / `uid`) and the DSCP its
-    /// packets carried stay, as upstream reports them; inbound details and
-    /// per-match extras are dropped.
+    /// the flow (`process` / `processPath` / `uid`), the DSCP its packets
+    /// carried and the inbound that accepted it (`inboundName`,
+    /// `inboundPort`, `inboundUser`) stay, as upstream reports them — as
+    /// does the sniffed name (`sniffHost`); geo lists and per-match extras
+    /// are dropped.
     pub fn pure(&self) -> Self {
         Self {
             network: self.network,
@@ -474,10 +483,10 @@ impl Metadata {
             dscp: self.dscp,
             src_geo_ip: Vec::new(),
             dst_geo_ip: Vec::new(),
-            sniff_host: SmolStr::default(),
-            in_name: SmolStr::default(),
-            in_port: 0,
-            in_user: None,
+            sniff_host: self.sniff_host.clone(),
+            in_name: self.in_name.clone(),
+            in_port: self.in_port,
+            in_user: self.in_user.clone(),
             special_route: None,
             // The final rematch marker is part of the flow's API-visible
             // routing story — `/connections` reports it like mihomo.
@@ -588,6 +597,114 @@ pub fn is_valid_host(host: &str) -> bool {
     }) && non_numeric
 }
 
+/// The ingress gate for a client-supplied destination name — the part of
+/// [`is_valid_host`] that is a security boundary, without its DNS-syntax
+/// opinions. mihomo's SOCKS5/HTTP inbounds do no host validation at all
+/// (`parseSocksAddr` copies the bytes), so IDN/UTF-8 names, spaces, `..`,
+/// leading dots, `*`, over-long labels and `_` all route (rules first,
+/// dial after). Refusing them is a divergence, not protection.
+///
+/// What stays refused is exactly what makes the name the rule engine saw
+/// differ from the one an authority-parsing peer reads (issue #734):
+///
+/// - the authority/URL delimiters `@ / ? # \ : % [ ]` (an IP literal, plain
+///   or `[v6]`, is accepted before this check);
+/// - control bytes and NUL (space itself is allowed; outbounds that print
+///   the name into a text line, e.g. HTTP CONNECT, refuse whitespace there);
+/// - an empty name (or only dots) — it names nothing;
+/// - more than 253 bytes after one optional trailing dot (the DNS limit;
+///   also keeps the SOCKS5 254/255-byte domain case refused — LS-01);
+/// - an all-digits-and-dots name that is not an IP literal: `2130706433`,
+///   `0177.0.0.1`, `123.456` are libc `inet_aton` spellings that a libc dial
+///   path folds into an IP the rules never saw.
+pub fn is_routable_host(host: &str) -> bool {
+    if metadata_ip_literal(host).is_some() {
+        return true;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.len() > 253 || name.bytes().all(|b| b == b'.') {
+        return false;
+    }
+    let mut non_numeric = false;
+    let clean = name.bytes().all(|b| {
+        non_numeric |= !(b.is_ascii_digit() || b == b'.');
+        !(b < 0x20
+            || b == 0x7f
+            || matches!(
+                b,
+                b'@' | b'/' | b'?' | b'#' | b'\\' | b':' | b'%' | b'[' | b']'
+            ))
+    });
+    clean && non_numeric
+}
+
+/// Go `netip.ParseAddr` on a client-supplied name: a plain IPv4/IPv6
+/// literal, or an IPv6 literal with a `%zone` (`::1%lo`, which Go parses
+/// and then treats as the address `::1`, not a name). Brackets are NOT
+/// accepted: mihomo keeps a SOCKS5 `ATYP_DOMAIN` of `[::1]` as a domain
+/// string (the HTTP listeners strip them themselves via `URL.Hostname()`).
+pub fn go_ip_literal(s: &str) -> Option<IpAddr> {
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let (addr, zone) = s.split_once('%')?;
+    if zone.is_empty() {
+        return None;
+    }
+    addr.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6)
+}
+
+/// The ingress gate for a client-supplied destination name that is NOT
+/// parsed as an authority (SOCKS4a/5 and the tunnel's own backstop).
+///
+/// mihomo does no validation here (`parseSocksAddr` copies the bytes and
+/// the rules/dial see them verbatim), so IDN/UTF-8, spaces, `..`, `*`,
+/// `?`, `%`, `:`, `@`, `/`, all-numeric spellings and over-long labels
+/// are all routed. The authority-byte hazard of issue #734 lives where a
+/// name is printed into an authority (the HTTP CONNECT outbound and the
+/// HTTP listeners keep the stricter [`is_routable_host`]); the
+/// `inet_aton` hazard lives where libc resolves a name
+/// ([`is_inet_aton_spelling`]). What stays refused here:
+///
+/// - control bytes and NUL (CR/LF in a name forge log lines and request
+///   lines; space itself is fine);
+/// - more than 253 bytes after one optional trailing dot (DNS limit; Go
+///   panics on 254/255, LS-01);
+/// - nothing but dots (it names nothing; mihomo trims it to an empty host
+///   and drops the flow).
+pub fn is_ingress_host(host: &str) -> bool {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.len() > 253 || name.bytes().all(|b| b == b'.') {
+        return false;
+    }
+    !name.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Whether libc's `getaddrinfo`/`inet_aton` would read `host` as an IPv4
+/// address instead of looking it up: one to four dot-separated parts, each
+/// decimal, octal (`0177`) or hex (`0x7f`). `2130706433`, `0177.0.0.1`,
+/// `1.2.3`, `0x7f000001`, `01.02.03.04` all fold to an IP the rules never
+/// saw as one. mihomo resolves through its own DNS client, which answers
+/// NXDOMAIN for them; a libc dial path must refuse them to match, or an
+/// `IP-CIDR,127.0.0.0/8,REJECT` rule is bypassed by `2130706433`.
+pub fn is_inet_aton_spelling(host: &str) -> bool {
+    let mut parts = 0usize;
+    for part in host.split('.') {
+        parts += 1;
+        if parts > 4 || part.is_empty() {
+            return false;
+        }
+        let digits = match part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            None => part.bytes().all(|b| b.is_ascii_digit()),
+        };
+        if !digits {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,6 +801,137 @@ mod tests {
             m.dns_udp_dst(None),
             SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 5353)
         );
+    }
+
+    /// RT-02: names mihomo routes are accepted; the #734 authority bytes,
+    /// control bytes, empty names, inet_aton spellings and >253 bytes stay out.
+    #[test]
+    fn is_routable_host_accepts_what_mihomo_routes() {
+        for host in [
+            "example.com",
+            "example.com.",
+            "\u{43f}\u{440}\u{438}\u{43c}\u{435}\u{440}.test",
+            "\u{4e2d}\u{6587}.suffix.test",
+            "sp ace.suffix.test",
+            " ",
+            "a b",
+            "a..b",
+            ".suffix.test",
+            "-x.test",
+            "_dmarc.test",
+            "*.test",
+            "xn--",
+            "0x10.test",
+            "1e3.test",
+            "TRUE",
+            "::1",
+            "[::1]",
+            "1.2.3.4",
+        ] {
+            assert!(is_routable_host(host), "{host:?} must be accepted");
+        }
+        assert!(is_routable_host(&"a".repeat(253)));
+        // over-long label (> 63) is only a DNS-syntax matter
+        assert!(is_routable_host(&format!("{}.test", "a".repeat(100))));
+    }
+
+    #[test]
+    fn is_routable_host_keeps_the_734_boundary() {
+        for host in [
+            "",
+            ".",
+            "..",
+            "a@evil.com",
+            "user:pass@evil.com",
+            "evil.com:443",
+            "evil.com/x",
+            "evil.com?q=1",
+            "evil.com#frag",
+            "evil%2ecom",
+            "evil.com\\",
+            "evil.com\t",
+            "evil.com\r\nHost: x",
+            "evil\0.com",
+            "evil\x7f.com",
+            "[evil.com]",
+            "[::1",
+            "fe80::1%eth0",
+            "2130706433",
+            "0177.0.0.1",
+            "123.456",
+            "1.2.3.4.5",
+            "1.2.3.4.",
+            "999",
+        ] {
+            assert!(!is_routable_host(host), "{host:?} must be rejected");
+        }
+        assert!(!is_routable_host(&"a".repeat(254)));
+        assert!(!is_routable_host(&"a".repeat(255)));
+    }
+
+    /// RT-02: Go's `ParseAddr` folds plain and zoned literals, never
+    /// brackets; the ingress gate keeps only control bytes, >253 and
+    /// dots-only out; inet_aton spellings are recognised for libc paths.
+    #[test]
+    fn go_ip_literal_and_ingress_gate_follow_mihomo() {
+        assert_eq!(go_ip_literal("1.2.3.4"), Some("1.2.3.4".parse().unwrap()));
+        assert_eq!(go_ip_literal("::1%lo"), Some("::1".parse().unwrap()));
+        assert_eq!(
+            go_ip_literal("fe80::1%eth0"),
+            Some("fe80::1".parse().unwrap())
+        );
+        for not_ip in [
+            "[::1]",
+            "01.02.03.04",
+            "1.2.3",
+            "256.1.1.1",
+            "::1%",
+            "1.2.3.4%lo",
+            "a",
+        ] {
+            assert_eq!(go_ip_literal(not_ip), None, "{not_ip:?}");
+        }
+        for ok in [
+            "a@evil.com",
+            "a.suffix.test:80",
+            "?",
+            "%41.test",
+            "*.test",
+            "0",
+            "2130706433",
+            "[::1]",
+            "sp ace",
+            "example.com.",
+        ] {
+            assert!(is_ingress_host(ok), "{ok:?}");
+        }
+        for bad in ["", ".", "..", "a\0b", "a\r\nb", "a\x7f"] {
+            assert!(!is_ingress_host(bad), "{bad:?}");
+        }
+        assert!(!is_ingress_host(&"a".repeat(254)));
+        for folds in [
+            "2130706433",
+            "0177.0.0.1",
+            "123.456",
+            "1.2.3",
+            "0x7f000001",
+            "0x7f.1",
+            "01.02.03.04",
+            "0",
+        ] {
+            assert!(is_inet_aton_spelling(folds), "{folds:?}");
+        }
+        for names in [
+            "1.2.3.4.5",
+            "a.b",
+            "0x10.test",
+            "1e3.test",
+            "",
+            "1..2",
+            "evil.com",
+        ] {
+            assert!(!is_inet_aton_spelling(names), "{names:?}");
+        }
     }
 
     #[test]

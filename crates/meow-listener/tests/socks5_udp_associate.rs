@@ -118,3 +118,84 @@ async fn socks5_udp_associate_relays_to_echo_server() {
     // Keep `client` alive until here so the association stays open.
     drop(client);
 }
+
+/// Behind a `MixedListener` the UDP associate is served on the listener's own
+/// port (mihomo's `socks.NewUDP` beside the TCP listener): `BND.PORT` equals
+/// the TCP port and a datagram sent there is relayed.
+#[cfg(feature = "listener-mixed")]
+#[tokio::test]
+async fn mixed_listener_associate_reply_carries_the_listener_port() {
+    let echo_addr = spawn_udp_echo().await;
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = socket.local_addr().unwrap();
+    let listener = meow_listener::MixedListener::new(direct_tunnel(), bound, "mixed-in".into());
+    let server = tokio::spawn(async move {
+        let _ = listener.run_on(socket).await;
+    });
+
+    let mut client = TcpStream::connect(bound).await.unwrap();
+    client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut greet = [0u8; 2];
+    client.read_exact(&mut greet).await.unwrap();
+    client
+        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut reply = [0u8; 10];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0x00);
+    let bnd_port = u16::from_be_bytes([reply[8], reply[9]]);
+    assert_eq!(bnd_port, bound.port(), "BND.PORT is the listener's port");
+
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp.send_to(
+        &wrap(echo_addr, b"ping"),
+        SocketAddr::from(([127, 0, 0, 1], bnd_port)),
+    )
+    .await
+    .unwrap();
+    let mut rbuf = [0u8; 2048];
+    let (n, from) = timeout(Duration::from_secs(2), udp.recv_from(&mut rbuf))
+        .await
+        .expect("relay reply timed out")
+        .unwrap();
+    assert_eq!(
+        from.port(),
+        bnd_port,
+        "replies leave from the listener port"
+    );
+    let (src, data) = unwrap_reply(&rbuf[..n]);
+    assert_eq!((src, data), (echo_addr, &b"ping"[..]));
+
+    // A host with no association of its own is not relayed for.
+    let stranger = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+    stranger
+        .send_to(
+            &wrap(echo_addr, b"x"),
+            SocketAddr::from(([127, 0, 0, 1], bnd_port)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(300), stranger.recv_from(&mut rbuf))
+            .await
+            .is_err(),
+        "a datagram from a peer without an association must be dropped"
+    );
+
+    // Closing the control connection ends the association.
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    udp.send_to(
+        &wrap(echo_addr, b"late"),
+        SocketAddr::from(([127, 0, 0, 1], bnd_port)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        timeout(Duration::from_millis(300), udp.recv_from(&mut rbuf))
+            .await
+            .is_err()
+    );
+    server.abort();
+}

@@ -108,9 +108,10 @@ pub struct SubRuleRule {
     /// MEOW's fourth field (issue #974): yielded when a true condition's
     /// block exhausts without a candidate.
     fallback: Option<Adapter>,
-    /// `/rules` payload: `<name>` for the plain form, `(cond),<name>` or
-    /// `(cond),<name>,<target>` for the conditional forms (upstream's
-    /// conditional payload, `rules/logic/logic.go::Payload`).
+    /// `/rules` and `/connections` payload: the `(cond)` text alone for
+    /// the conditional forms — upstream's `Logic.payload` for SUB-RULE is
+    /// the parsed cond (`(DOMAIN,x)`), the block name being the rule's
+    /// target — and `<name>` for the plain (meow-only) form.
     display: SmolStr,
     /// Staged (demand-aware) evaluation needed anywhere in the chain —
     /// this rule's own condition, or a member that is itself staged.
@@ -142,10 +143,14 @@ impl SubRuleRule {
         cond_text: &str,
         fallback: Option<&str>,
     ) -> Self {
-        let display = match fallback {
-            Some(target) => SmolStr::from(format!("{cond_text},{block_name},{target}")),
-            None => SmolStr::from(format!("{cond_text},{block_name}")),
-        };
+        // Go joins `trimArr(split(",", …))`, so spaces around commas drop.
+        let display = SmolStr::from(
+            cond_text
+                .split(',')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
         Self {
             block_name: block_name.to_string(),
             block,

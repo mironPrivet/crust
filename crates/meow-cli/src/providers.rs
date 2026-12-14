@@ -77,7 +77,11 @@ pub async fn list(ctx: &Ctx) -> anyhow::Result<()> {
     if ctx.json {
         return print_json(&json!({ "proxy": proxy["providers"], "rule": rule["providers"] }));
     }
-    let proxy: Providers<ProxyProvider> = serde_json::from_value(proxy)?;
+    let mut proxy: Providers<ProxyProvider> = serde_json::from_value(proxy)?;
+    // Skip mihomo's synthetic `default` / per-group providers.
+    proxy
+        .providers
+        .retain(|_, provider| provider.vehicle_type != "Compatible");
     let rule: Providers<RuleProvider> = serde_json::from_value(rule)?;
     if proxy.providers.is_empty() && rule.providers.is_empty() {
         return print("no providers\n");
@@ -116,8 +120,11 @@ pub async fn update(ctx: &Ctx, name: &str, kind: Option<ProviderKind>) -> anyhow
     let kind = match kind {
         Some(kind) => kind,
         None => {
-            let proxy: Providers<Value> =
+            let mut proxy: Providers<Value> =
                 serde_json::from_value(ctx.client.get("/providers/proxies").await?)?;
+            proxy
+                .providers
+                .retain(|_, provider| provider["vehicleType"] != "Compatible");
             let rule: Providers<Value> =
                 serde_json::from_value(ctx.client.get("/providers/rules").await?)?;
             match (

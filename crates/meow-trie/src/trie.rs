@@ -34,13 +34,13 @@ enum TrieState<T> {
 }
 
 const MASK_EXACT: u8 = 1;
-const MASK_STAR: u8 = 2;
-const MASK_DOT: u8 = 4;
+const MASK_DOT: u8 = 2;
+const MASK_HAS_STAR: u8 = 4;
+const VALUE_MASK: u8 = MASK_EXACT | MASK_DOT;
 
 #[derive(Clone, Copy)]
 enum MatchKind {
     Exact,
-    Star,
     Dot,
 }
 
@@ -121,8 +121,8 @@ type FastBuild = BuildHasherDefault<FastHasher>;
 struct BuildNode<T> {
     label: u32,
     exact: Option<T>,
-    star: Option<T>,
     dot: Option<T>,
+    has_star: bool,
 }
 
 struct Builder<T> {
@@ -149,8 +149,8 @@ impl<T> Builder<T> {
             self.nodes.push(BuildNode {
                 label: 0,
                 exact: None,
-                star: None,
                 dot: None,
+                has_star: false,
             });
         }
     }
@@ -172,8 +172,8 @@ impl<T> Builder<T> {
                 self.nodes.push(BuildNode {
                     label: id,
                     exact: None,
-                    star: None,
                     dot: None,
+                    has_star: false,
                 });
                 next
             }
@@ -299,13 +299,12 @@ impl<T> Builder<T> {
                 values.push(v);
                 mask |= MASK_EXACT;
             }
-            if let Some(v) = node.star.take() {
-                values.push(v);
-                mask |= MASK_STAR;
-            }
             if let Some(v) = node.dot.take() {
                 values.push(v);
                 mask |= MASK_DOT;
+            }
+            if node.has_star {
+                mask |= MASK_HAS_STAR;
             }
             sealed_nodes.push(Node {
                 label: label_offset[node.label as usize],
@@ -355,6 +354,11 @@ impl Node {
     #[inline]
     fn mask(self) -> u8 {
         (self.child_mask >> MASK_SHIFT) as u8
+    }
+
+    #[inline]
+    fn has_star(self) -> bool {
+        (self.mask() & MASK_HAS_STAR) != 0
     }
 }
 
@@ -411,8 +415,26 @@ impl<T> Sealed<T> {
             .map(|i| start + i)
     }
 
+    #[inline]
+    fn find_star_child(&self, node: usize) -> Option<usize> {
+        let (start, children) = self.children(node);
+        // '*' (0x2A) sorts before '-', '0'-'9', and 'a'-'z', so it is almost
+        // always the first child. Check index 0 directly before falling back
+        // to binary search.
+        if let Some(first) = children.first() {
+            let off = first.label as usize;
+            if self.labels[off] == b'*' && self.labels[off + 1] == b'.' {
+                return Some(start);
+            }
+        }
+        children
+            .binary_search_by(|c| self.cmp_label::<false>(c.label, b"*"))
+            .ok()
+            .map(|i| start + i)
+    }
+
     /// Index into `values` of this node's first value: sampled base plus
-    /// the popcount of every earlier mask in the block. Free for ZST values.
+    /// the popcount of every earlier value mask in the block. Free for ZST values.
     #[inline]
     fn value_index(&self, node: usize) -> usize {
         if std::mem::size_of::<T>() == 0 {
@@ -421,7 +443,7 @@ impl<T> Sealed<T> {
         let block = node / VALUE_BLOCK;
         let mut idx = self.value_base[block] as usize;
         for n in &self.nodes[block * VALUE_BLOCK..node] {
-            idx += (n.child_mask >> MASK_SHIFT).count_ones() as usize;
+            idx += (n.mask() & VALUE_MASK).count_ones() as usize;
         }
         idx
     }
@@ -433,19 +455,10 @@ impl<T> Sealed<T> {
     }
 
     #[inline]
-    fn star(&self, node: usize) -> Option<&T> {
-        let mask = self.nodes[node].mask();
-        (mask & MASK_STAR != 0)
-            .then(|| &self.values[self.value_index(node) + usize::from(mask & MASK_EXACT)])
-    }
-
-    #[inline]
     fn dot(&self, node: usize) -> Option<&T> {
         let mask = self.nodes[node].mask();
-        (mask & MASK_DOT != 0).then(|| {
-            &self.values
-                [self.value_index(node) + (mask & (MASK_EXACT | MASK_STAR)).count_ones() as usize]
-        })
+        (mask & MASK_DOT != 0)
+            .then(|| &self.values[self.value_index(node) + usize::from(mask & MASK_EXACT)])
     }
 }
 
@@ -495,60 +508,31 @@ impl<T: Clone + 'static> DomainTrie<T> {
     }
 
     fn insert_inner(&mut self, domain: &str, data: T, mode: InsertMode) -> bool {
-        let trimmed = domain.trim();
-        let lowered: Cow<'_, str> = if trimmed
-            .bytes()
-            .any(|b| b.is_ascii_uppercase() || !b.is_ascii())
-        {
-            Cow::Owned(trimmed.to_lowercase())
-        } else {
-            Cow::Borrowed(trimmed)
+        let lowered: Cow<'_, str> = match validate_and_classify(domain, true) {
+            DomainClass::Invalid => return false,
+            DomainClass::AsciiLower => Cow::Borrowed(domain),
+            DomainClass::AsciiMixed => Cow::Owned(domain.to_ascii_lowercase()),
+            DomainClass::NonAscii => Cow::Owned(domain.to_lowercase()),
         };
-        // Trailing dots go from the base domain, as `search` drops them
-        // from queries: `example.com.` would otherwise end in an empty
-        // label no query can reach (issue #822). The prefix forms below
-        // are parsed first, so `+.`/`*.`/`.` stay rejected.
         let domain = &*lowered;
-        if domain.trim_end_matches('.').is_empty() {
-            return false;
-        }
 
         // Upstream `+.` (domain.go Insert): the apex domain itself plus
         // subdomains at any depth — i.e. the bare path AND the `""`
-        // dot-wildcard path. Exact + Dot reproduces that; a Star entry would
-        // be redundant because Dot already covers depth >= 1.
+        // dot-wildcard path.
         if let Some(rest) = domain.strip_prefix("+.") {
-            let rest = rest.trim_end_matches('.');
-            if rest.is_empty() {
-                return false;
-            }
             self.insert_into_tree(rest, data.clone(), MatchKind::Exact, mode);
             self.insert_into_tree(rest, data, MatchKind::Dot, mode);
             self.len += 2;
             return true;
         }
 
-        if let Some(rest) = domain.strip_prefix("*.") {
-            let rest = rest.trim_end_matches('.');
-            if rest.is_empty() {
-                return false;
-            }
-            self.insert_into_tree(rest, data, MatchKind::Star, mode);
-            self.len += 1;
-            return true;
-        }
-
         if let Some(rest) = domain.strip_prefix('.') {
-            let rest = rest.trim_end_matches('.');
-            if rest.is_empty() {
-                return false;
-            }
             self.insert_into_tree(rest, data, MatchKind::Dot, mode);
             self.len += 1;
             return true;
         }
 
-        self.insert_into_tree(domain.trim_end_matches('.'), data, MatchKind::Exact, mode);
+        self.insert_into_tree(domain, data, MatchKind::Exact, mode);
         self.len += 1;
         true
     }
@@ -560,12 +544,14 @@ impl<T: Clone + 'static> DomainTrie<T> {
         builder.ensure_root();
         let mut node = 0u32;
         for label in base_domain.rsplit('.') {
+            if label == "*" {
+                builder.nodes[node as usize].has_star = true;
+            }
             node = builder.child_or_insert(node, label);
         }
         let slot = &mut builder.nodes[node as usize];
         let slot = match kind {
             MatchKind::Exact => &mut slot.exact,
-            MatchKind::Star => &mut slot.star,
             MatchKind::Dot => &mut slot.dot,
         };
         match mode {
@@ -593,28 +579,24 @@ impl<T: Clone + 'static> DomainTrie<T> {
         if self.len == 0 {
             return None;
         }
-        let trimmed = domain.trim();
-        let query = trimmed.trim_end_matches('.');
-        if query.is_empty() {
-            return None;
-        }
-        if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.search_best::<true>(query)
-        } else {
-            self.search_best::<false>(query)
+        match validate_and_classify(domain, false) {
+            DomainClass::Invalid => None,
+            DomainClass::AsciiLower => self.search_best::<false>(domain),
+            DomainClass::AsciiMixed => self.search_best::<true>(domain),
+            DomainClass::NonAscii => {
+                let lower = domain.to_lowercase();
+                self.search_best::<false>(&lower)
+            }
         }
     }
 
     /// Search with a pre-lowercased domain. Skips the case-folding check.
     pub fn search_normalized(&self, domain_lower: &str) -> Option<&T> {
-        if self.len == 0 {
+        if self.len == 0 || matches!(validate_and_classify(domain_lower, false), DomainClass::Invalid)
+        {
             return None;
         }
-        let query = domain_lower.trim_end_matches('.');
-        if query.is_empty() {
-            return None;
-        }
-        self.search_best::<false>(query)
+        self.search_best::<false>(domain_lower)
     }
 
     /// Search with a pre-lowercased domain, returning the **minimum** value
@@ -629,118 +611,27 @@ impl<T: Clone + 'static> DomainTrie<T> {
     where
         T: Ord,
     {
-        if self.len == 0 {
+        if self.len == 0 || matches!(validate_and_classify(domain_lower, false), DomainClass::Invalid)
+        {
             return None;
         }
-        let query = domain_lower.trim_end_matches('.');
-        if query.is_empty() {
-            return None;
-        }
-        let n = label_count(query);
         let mut best: Option<&T> = None;
         match &self.state {
-            TrieState::Building(b) => {
-                let mut node = 0u32;
-                for (d, label) in query.rsplit('.').enumerate() {
-                    let Some(child) = b.child(node, label) else {
-                        break;
-                    };
-                    node = child;
-                    let slot = &b.nodes[node as usize];
-                    let remaining = n - d - 1;
-                    if remaining == 0 {
-                        fold_min(&mut best, slot.exact.as_ref());
-                    } else {
-                        if remaining == 1 {
-                            fold_min(&mut best, slot.star.as_ref());
-                        }
-                        fold_min(&mut best, slot.dot.as_ref());
-                    }
-                }
-            }
-            TrieState::Sealed(s) => {
-                let mut node = 0usize;
-                for (d, label) in query.rsplit('.').enumerate() {
-                    let Some(child) = s.find_child::<false>(node, label.as_bytes()) else {
-                        break;
-                    };
-                    node = child;
-                    let remaining = n - d - 1;
-                    if remaining == 0 {
-                        fold_min(&mut best, s.exact(node));
-                    } else {
-                        if remaining == 1 {
-                            fold_min(&mut best, s.star(node));
-                        }
-                        fold_min(&mut best, s.dot(node));
-                    }
-                }
-            }
+            TrieState::Building(b) => search_min_builder(b, 0, domain_lower, &mut best),
+            TrieState::Sealed(s) => search_min_sealed(s, 0, domain_lower, &mut best),
         }
         best
     }
 
-    /// Most-specific match: walk the query's labels from the TLD down; an
-    /// exact hit at the leaf returns immediately, otherwise the deepest
-    /// wildcard seen wins (`*.` over `.` at the same depth).
+    /// Most-specific match, matching Go mihomo `DomainTrie.search` priority:
+    /// 1. exact child label
+    /// 2. `*` wildcard child label
+    /// 3. `.` dot-wildcard at the current node
     fn search_best<const CI: bool>(&self, query: &str) -> Option<&T> {
-        let n = label_count(query);
-        let mut best: Option<&T> = None;
         match &self.state {
-            TrieState::Building(b) => {
-                let mut node = 0u32;
-                for (d, label) in query.rsplit('.').enumerate() {
-                    let child = if CI {
-                        b.child_ci(node, label)
-                    } else {
-                        b.child(node, label)
-                    };
-                    let Some(child) = child else {
-                        break;
-                    };
-                    node = child;
-                    let slot = &b.nodes[node as usize];
-                    let remaining = n - d - 1;
-                    if remaining == 0 {
-                        if let Some(v) = slot.exact.as_ref() {
-                            return Some(v);
-                        }
-                    } else if remaining == 1 {
-                        if let Some(v) = slot.star.as_ref() {
-                            best = Some(v);
-                        } else if let Some(v) = slot.dot.as_ref() {
-                            best = Some(v);
-                        }
-                    } else if let Some(v) = slot.dot.as_ref() {
-                        best = Some(v);
-                    }
-                }
-            }
-            TrieState::Sealed(s) => {
-                let mut node = 0usize;
-                for (d, label) in query.rsplit('.').enumerate() {
-                    let Some(child) = s.find_child::<CI>(node, label.as_bytes()) else {
-                        break;
-                    };
-                    node = child;
-                    let remaining = n - d - 1;
-                    if remaining == 0 {
-                        if let Some(v) = s.exact(node) {
-                            return Some(v);
-                        }
-                    } else if remaining == 1 {
-                        if let Some(v) = s.star(node) {
-                            best = Some(v);
-                        } else if let Some(v) = s.dot(node) {
-                            best = Some(v);
-                        }
-                    } else if let Some(v) = s.dot(node) {
-                        best = Some(v);
-                    }
-                }
-            }
+            TrieState::Building(b) => search_builder::<T, CI>(b, 0, query),
+            TrieState::Sealed(s) => search_sealed::<T, CI>(s, 0, query),
         }
-        best
     }
 
     pub fn is_empty(&self) -> bool {
@@ -748,9 +639,190 @@ impl<T: Clone + 'static> DomainTrie<T> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DomainClass {
+    Invalid,
+    AsciiLower,
+    AsciiMixed,
+    NonAscii,
+}
+
+/// Validates a domain pattern or query identically to Go mihomo's
+/// `ValidAndSplitDomain` (`component/trie/domain.go`) and classifies its
+/// casing/ASCII-ness in a single byte pass.
 #[inline]
-fn label_count(query: &str) -> usize {
-    query.bytes().filter(|&b| b == b'.').count() + 1
+fn validate_and_classify(domain: &str, allow_leading_dot: bool) -> DomainClass {
+    let bytes = domain.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return DomainClass::Invalid;
+    }
+    if bytes[len - 1] == b'.' {
+        return DomainClass::Invalid;
+    }
+    if bytes[0].is_ascii_whitespace() || bytes[len - 1].is_ascii_whitespace() {
+        return DomainClass::Invalid;
+    }
+    if !allow_leading_dot && bytes[0] == b'.' {
+        return DomainClass::Invalid;
+    }
+
+    let mut has_upper = false;
+    let mut has_non_ascii = false;
+    let mut has_wildcard = false;
+    let mut prev_dot = false;
+
+    for &b in bytes {
+        if b == b'.' {
+            if prev_dot {
+                return DomainClass::Invalid;
+            }
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+            if b >= 0x80 {
+                has_non_ascii = true;
+            } else if b.is_ascii_uppercase() {
+                has_upper = true;
+            } else if b == b'+' || b == b'*' {
+                has_wildcard = true;
+            }
+        }
+    }
+
+    if has_non_ascii
+        && (domain.chars().next().is_some_and(char::is_whitespace)
+            || domain.chars().next_back().is_some_and(char::is_whitespace))
+    {
+        return DomainClass::Invalid;
+    }
+
+    if has_wildcard && !validate_wildcards(domain) {
+        return DomainClass::Invalid;
+    }
+
+    if has_non_ascii {
+        DomainClass::NonAscii
+    } else if has_upper {
+        DomainClass::AsciiMixed
+    } else {
+        DomainClass::AsciiLower
+    }
+}
+
+#[cold]
+fn validate_wildcards(domain: &str) -> bool {
+    let has_dot = domain.contains('.');
+    for (i, part) in domain.split('.').enumerate() {
+        if part.contains('+') && (part != "+" || i != 0 || !has_dot) {
+            return false;
+        }
+        if part.contains('*') && part != "*" {
+            return false;
+        }
+    }
+    true
+}
+
+fn search_builder<'a, T, const CI: bool>(b: &'a Builder<T>, node: u32, rem: &str) -> Option<&'a T> {
+    if rem.is_empty() {
+        return b.nodes[node as usize].exact.as_ref();
+    }
+    let (prefix, label) = match rem.rsplit_once('.') {
+        Some((p, l)) => (p, l),
+        None => ("", rem),
+    };
+    let child = if CI {
+        b.child_ci(node, label)
+    } else {
+        b.child(node, label)
+    };
+    if let Some(child) = child {
+        if let Some(v) = search_builder::<T, CI>(b, child, prefix) {
+            return Some(v);
+        }
+    }
+    if b.nodes[node as usize].has_star {
+        if let Some(child) = b.child(node, "*") {
+            if let Some(v) = search_builder::<T, CI>(b, child, prefix) {
+                return Some(v);
+            }
+        }
+    }
+    b.nodes[node as usize].dot.as_ref()
+}
+
+fn search_sealed<'a, T, const CI: bool>(s: &'a Sealed<T>, node: usize, rem: &str) -> Option<&'a T> {
+    if rem.is_empty() {
+        return s.exact(node);
+    }
+    let (prefix, label) = match rem.rsplit_once('.') {
+        Some((p, l)) => (p, l),
+        None => ("", rem),
+    };
+    if let Some(child) = s.find_child::<CI>(node, label.as_bytes()) {
+        if let Some(v) = search_sealed::<T, CI>(s, child, prefix) {
+            return Some(v);
+        }
+    }
+    if s.nodes[node].has_star() {
+        if let Some(child) = s.find_star_child(node) {
+            if let Some(v) = search_sealed::<T, CI>(s, child, prefix) {
+                return Some(v);
+            }
+        }
+    }
+    s.dot(node)
+}
+
+fn search_min_builder<'a, T: Ord>(
+    b: &'a Builder<T>,
+    node: u32,
+    rem: &str,
+    best: &mut Option<&'a T>,
+) {
+    if rem.is_empty() {
+        fold_min(best, b.nodes[node as usize].exact.as_ref());
+        return;
+    }
+    fold_min(best, b.nodes[node as usize].dot.as_ref());
+    let (prefix, label) = match rem.rsplit_once('.') {
+        Some((p, l)) => (p, l),
+        None => ("", rem),
+    };
+    if let Some(child) = b.child(node, label) {
+        search_min_builder(b, child, prefix, best);
+    }
+    if b.nodes[node as usize].has_star {
+        if let Some(child) = b.child(node, "*") {
+            search_min_builder(b, child, prefix, best);
+        }
+    }
+}
+
+fn search_min_sealed<'a, T: Ord>(
+    s: &'a Sealed<T>,
+    node: usize,
+    rem: &str,
+    best: &mut Option<&'a T>,
+) {
+    if rem.is_empty() {
+        fold_min(best, s.exact(node));
+        return;
+    }
+    fold_min(best, s.dot(node));
+    let (prefix, label) = match rem.rsplit_once('.') {
+        Some((p, l)) => (p, l),
+        None => ("", rem),
+    };
+    if let Some(child) = s.find_child::<false>(node, label.as_bytes()) {
+        search_min_sealed(s, child, prefix, best);
+    }
+    if s.nodes[node].has_star() {
+        if let Some(child) = s.find_star_child(node) {
+            search_min_sealed(s, child, prefix, best);
+        }
+    }
 }
 
 fn fold_min<'a, T: Ord>(best: &mut Option<&'a T>, candidate: Option<&'a T>) {
@@ -913,23 +985,24 @@ mod tests {
         assert_eq!(trie.search("foo.com"), None);
     }
 
-    /// Issue #822: a fully qualified key (`example.com.`) is reachable, in
-    /// every key form, and a dots-only key is rejected.
+    /// Mihomo parity (`ValidAndSplitDomain`): trailing dots are rejected on
+    /// both insert and search, and dots-only keys are rejected.
     #[test]
-    fn trailing_dot_keys_are_reachable() {
+    fn trailing_dot_keys_are_rejected() {
         let mut trie = DomainTrie::new();
-        assert!(trie.insert("exact.test.", 1));
-        assert!(trie.insert("*.star.test.", 2));
-        assert!(trie.insert("+.plus.test..", 3));
-        assert_eq!(trie.search("exact.test"), Some(&1));
-        assert_eq!(trie.search("exact.test."), Some(&1));
-        assert_eq!(trie.search("a.star.test"), Some(&2));
-        assert_eq!(trie.search("plus.test"), Some(&3));
-        assert_eq!(trie.search("a.b.plus.test."), Some(&3));
+        assert!(!trie.insert("exact.test.", 1));
+        assert!(!trie.insert("*.star.test.", 2));
+        assert!(!trie.insert("+.plus.test..", 3));
         assert!(!trie.insert(".", 4));
         assert!(!trie.insert("...", 4));
+        assert!(trie.is_empty());
+
+        assert!(trie.insert("exact.test", 1));
+        assert_eq!(trie.search("exact.test"), Some(&1));
+        assert_eq!(trie.search("exact.test."), None);
         trie.seal();
         assert_eq!(trie.search("exact.test"), Some(&1));
+        assert_eq!(trie.search("exact.test."), None);
     }
 
     #[test]
@@ -1178,5 +1251,191 @@ mod tests {
         trie.insert_overwrite("other.com", 3);
         assert_eq!(trie.search("example.com"), Some(&1));
         assert_eq!(trie.search("other.com"), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Ported from Go mihomo component/trie/domain_test.go & domain_set_test.go
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn mihomo_trie_basic() {
+        let mut trie = DomainTrie::new();
+        for d in ["example.com", "google.com", "localhost"] {
+            assert!(trie.insert(d, 1));
+        }
+        for sealed in [false, true] {
+            if sealed {
+                trie.seal();
+            }
+            assert_eq!(trie.search("example.com"), Some(&1));
+            assert!(!trie.insert("", 1));
+            assert_eq!(trie.search(""), None);
+            assert_eq!(trie.search("localhost"), Some(&1));
+            assert_eq!(trie.search("www.google.com"), None);
+        }
+    }
+
+    #[test]
+    fn mihomo_trie_wildcard() {
+        let mut trie = DomainTrie::new();
+        let domains = [
+            "*.example.com",
+            "sub.*.example.com",
+            "*.dev",
+            ".org",
+            ".example.net",
+            ".apple.*",
+            "+.foo.com",
+            "+.stun.*.*",
+            "+.stun.*.*.*",
+            "+.stun.*.*.*.*",
+            "stun.l.google.com",
+        ];
+        for d in domains {
+            assert!(trie.insert(d, 1), "should insert {d}");
+        }
+        for sealed in [false, true] {
+            if sealed {
+                trie.seal();
+            }
+            assert!(trie.search("sub.example.com").is_some());
+            assert!(trie.search("sub.foo.example.com").is_some());
+            assert!(trie.search("test.org").is_some());
+            assert!(trie.search("test.example.net").is_some());
+            assert!(trie.search("test.apple.com").is_some());
+            assert!(trie.search("test.foo.com").is_some());
+            assert!(trie.search("foo.com").is_some());
+            assert!(trie.search("global.stun.website.com").is_some());
+            assert!(trie.search("foo.sub.example.com").is_none());
+            assert!(trie.search("foo.example.dev").is_none());
+            assert!(trie.search("example.com").is_none());
+        }
+    }
+
+    #[test]
+    fn mihomo_trie_priority() {
+        let mut trie = DomainTrie::new();
+        let domains = [".dev", "example.dev", "*.example.dev", "test.example.dev"];
+        for (idx, d) in domains.iter().enumerate() {
+            assert!(trie.insert(d, idx + 1));
+        }
+        for sealed in [false, true] {
+            if sealed {
+                trie.seal();
+            }
+            assert_eq!(trie.search("test.dev"), Some(&1));
+            assert_eq!(trie.search("foo.bar.dev"), Some(&1));
+            assert_eq!(trie.search("example.dev"), Some(&2));
+            assert_eq!(trie.search("foo.example.dev"), Some(&3));
+            assert_eq!(trie.search("test.example.dev"), Some(&4));
+        }
+    }
+
+    #[test]
+    fn mihomo_trie_boundary() {
+        let mut trie = DomainTrie::new();
+        assert!(trie.insert("*.dev", 1));
+        assert!(!trie.insert(".", 1));
+        assert!(!trie.insert("..dev", 1));
+        assert_eq!(trie.search("dev"), None);
+        assert_eq!(trie.search(".dev"), None);
+        trie.seal();
+        assert_eq!(trie.search("dev"), None);
+        assert_eq!(trie.search(".dev"), None);
+    }
+
+    #[test]
+    fn mihomo_trie_wildcard_boundary() {
+        let mut trie = DomainTrie::new();
+        assert!(trie.insert("+.*", 1));
+        assert!(trie.insert("stun.*.*.*", 1));
+        for sealed in [false, true] {
+            if sealed {
+                trie.seal();
+            }
+            assert!(trie.search("example.com").is_some());
+            assert!(trie.search("com").is_some());
+        }
+    }
+
+    #[test]
+    fn mihomo_trie_invalid_wildcard_placement() {
+        let valid = [
+            "+.example.com",
+            "*.example.com",
+            "+.*",
+            "stun.*.*.*",
+            "*",
+            "a.*",
+            "*.a",
+        ];
+        for d in valid {
+            let mut trie = DomainTrie::new();
+            assert!(trie.insert(d, 1), "should accept {d:?}");
+        }
+
+        let invalid = [
+            "stun.+", "a.+.b", "a.+", "+", "+.+.com", "a*b.com", "*a.com", "a*.com",
+        ];
+        for d in invalid {
+            let mut trie = DomainTrie::new();
+            assert!(!trie.insert(d, 1), "should reject {d:?}");
+        }
+    }
+
+    #[test]
+    fn mihomo_trie_space() {
+        let mut trie = DomainTrie::new();
+        assert!(trie.insert("google.com", 1));
+        assert!(!trie.insert(" google.com", 1));
+        assert!(!trie.insert(" google.com ", 1));
+        assert!(trie.insert("Mijia Cloud", 2));
+        for sealed in [false, true] {
+            if sealed {
+                trie.seal();
+            }
+            assert_eq!(trie.search("google.com"), Some(&1));
+            assert_eq!(trie.search(" google.com"), None);
+            assert_eq!(trie.search("google.com "), None);
+            assert_eq!(trie.search("Mijia Cloud"), Some(&2));
+            assert_eq!(trie.search("mijia cloud"), Some(&2));
+        }
+    }
+
+    #[test]
+    fn mihomo_domain_set_wildcards_and_unicode() {
+        let mut trie = DomainTrie::new();
+        for d in [
+            "*.*.*.baidu.com",
+            "www.baidu.*",
+            "stun.*.*",
+            "*.*.qq.com",
+            "test.*.baidu.com",
+            "*.apple.com",
+            "中文.example",
+            "+.测试.cn",
+            "Ä.example.org",
+        ] {
+            assert!(trie.insert(d, 1), "should insert {d}");
+        }
+        for sealed in [false, true] {
+            if sealed {
+                trie.seal();
+            }
+            assert!(trie.search("www.baidu.com").is_some());
+            assert!(trie.search("test.test.baidu.com").is_some());
+            assert!(trie.search("test.test.qq.com").is_some());
+            assert!(trie.search("stun.ab.cd").is_some());
+            assert!(trie.search("test.baidu.com").is_none());
+            assert!(trie.search("www.google.com").is_none());
+            assert!(trie.search("a.www.google.com").is_none());
+            assert!(trie.search("test.qq.com").is_none());
+            assert!(trie.search("test.test.test.qq.com").is_none());
+            assert!(trie.search("中文.example").is_some());
+            assert!(trie.search("www.测试.cn").is_some());
+            assert!(trie.search("日本語.example").is_none());
+            assert!(trie.search("Ä.example.org").is_some());
+            assert!(trie.search("ä.example.org").is_some());
+        }
     }
 }

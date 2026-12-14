@@ -38,8 +38,13 @@ struct Configs {
     tproxy_port: u16,
     #[serde(rename = "allow-lan")]
     allow_lan: bool,
-    #[serde(rename = "tun-enable")]
-    tun_enable: bool,
+    tun: Tun,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Tun {
+    enable: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -47,7 +52,7 @@ struct Configs {
 struct ConnectionTotals {
     upload_total: u64,
     download_total: u64,
-    connections: Vec<IgnoredAny>,
+    connections: Option<Vec<IgnoredAny>>,
 }
 
 #[derive(Deserialize)]
@@ -78,7 +83,7 @@ pub async fn status(ctx: &Ctx) -> anyhow::Result<()> {
             "controller": ctx.client.authority(),
             "version": version,
             "configs": configs,
-            "connections": totals.connections.len(),
+            "connections": totals.connections.as_ref().map_or(0, Vec::len),
             "uploadTotal": totals.upload_total,
             "downloadTotal": totals.download_total,
         }));
@@ -106,7 +111,7 @@ pub async fn status(ctx: &Ctx) -> anyhow::Result<()> {
     )?;
     writeln!(text, "mode         {}", configs.mode)?;
     writeln!(text, "log level    {}", configs.log_level)?;
-    writeln!(text, "tun          {}", on_off(configs.tun_enable))?;
+    writeln!(text, "tun          {}", on_off(configs.tun.enable))?;
     if !ports.is_empty() {
         writeln!(text, "ports        {}", ports.join(", "))?;
     }
@@ -114,7 +119,7 @@ pub async fn status(ctx: &Ctx) -> anyhow::Result<()> {
     writeln!(
         text,
         "connections  {} open, {} up, {} down since start",
-        totals.connections.len(),
+        totals.connections.as_ref().map_or(0, Vec::len),
         format::bytes(totals.upload_total),
         format::bytes(totals.download_total)
     )?;
@@ -144,9 +149,9 @@ pub async fn tun(ctx: &Ctx, state: Option<Switch>) -> anyhow::Result<()> {
     }
     let configs = configs(ctx).await?;
     if ctx.json {
-        return print_json(&json!({ "tun-enable": configs.tun_enable }));
+        return print_json(&json!({ "tun-enable": configs.tun.enable }));
     }
-    print(&format!("{}\n", on_off(configs.tun_enable)))
+    print(&format!("{}\n", on_off(configs.tun.enable)))
 }
 
 pub async fn rules(ctx: &Ctx, filter: Option<&str>) -> anyhow::Result<()> {

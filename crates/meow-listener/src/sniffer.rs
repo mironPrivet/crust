@@ -5,16 +5,28 @@ use std::collections::HashMap;
 use tokio::net::TcpStream;
 use tracing::debug;
 
-enum Proto {
-    Tls,
-    Http,
-}
+const PROTO_TLS: u8 = 1 << 0;
+const PROTO_HTTP: u8 = 1 << 1;
 
 pub struct SnifferRuntime {
     cfg: SnifferConfig,
     skip: DomainTrie<()>,
     force: DomainTrie<()>,
-    port_map: HashMap<u16, Proto>,
+    port_map: HashMap<u16, u8>,
+}
+
+fn sniff_by_protos(protos: u8, buf: &[u8]) -> Option<smol_str::SmolStr> {
+    if (protos & PROTO_TLS) != 0 {
+        if let Some(host) = sniff_tls(buf) {
+            return Some(host);
+        }
+    }
+    if (protos & PROTO_HTTP) != 0 {
+        if let Some(host) = sniff_http(buf) {
+            return Some(host);
+        }
+    }
+    None
 }
 
 /// Whether `buf` is the start of a TLS handshake record not yet complete:
@@ -55,10 +67,10 @@ impl SnifferRuntime {
         }
         let mut port_map = HashMap::new();
         for &p in &cfg.tls_ports {
-            port_map.insert(p, Proto::Tls);
+            *port_map.entry(p).or_insert(0) |= PROTO_TLS;
         }
         for &p in &cfg.http_ports {
-            port_map.insert(p, Proto::Http);
+            *port_map.entry(p).or_insert(0) |= PROTO_HTTP;
         }
         Self {
             cfg,
@@ -78,7 +90,7 @@ impl SnifferRuntime {
     /// failure, skip-domain discard) collapse to a silent no-op that leaves
     /// `metadata` unchanged.
     pub async fn sniff(&self, stream: &TcpStream, metadata: &mut Metadata) {
-        let Some(proto) = self.wanted_proto(metadata) else {
+        let Some(protos) = self.wanted_protos(metadata) else {
             return;
         };
 
@@ -101,7 +113,7 @@ impl SnifferRuntime {
                         // filters junk that happens to start with 0x16),
                         // and a short or incomplete header/record.
                         // Anything else parses on the first chunk.
-                        let need_more = matches!(proto, Proto::Tls)
+                        let need_more = (protos & PROTO_TLS) != 0
                             && n < buf.len()
                             && tls_record_incomplete(&buf[..n]);
                         if !need_more {
@@ -122,24 +134,21 @@ impl SnifferRuntime {
             return;
         };
 
-        let sniffed = match proto {
-            Proto::Tls => sniff_tls(&buf[..n]),
-            Proto::Http => sniff_http(&buf[..n]),
-        };
+        let sniffed = sniff_by_protos(protos, &buf[..n]);
 
         if let Some(host) = sniffed {
             self.maybe_apply_sniff(&host, metadata);
         }
     }
 
-    /// The protocol to sniff `metadata`'s flow for, or `None` when the
+    /// The protocol bitmask to sniff `metadata`'s flow for, or `None` when the
     /// sniffer is off, the flow already has a domain (`parse-pure-ip`), or
     /// its port is not listed.
-    fn wanted_proto(&self, metadata: &Metadata) -> Option<&Proto> {
+    fn wanted_protos(&self, metadata: &Metadata) -> Option<u8> {
         if !self.cfg.enable || !self.is_sniff_eligible(metadata) || self.addr_skipped(metadata) {
             return None;
         }
-        self.port_map.get(&metadata.dst_port)
+        self.port_map.get(&metadata.dst_port).copied()
     }
 
     /// Whether a UDP flow to `metadata` is to be sniffed as QUIC.
@@ -180,14 +189,10 @@ impl SnifferRuntime {
     /// [`Self::sniff`] over bytes the inbound already read (the TUN lwIP
     /// path's sniff-window prefix).
     pub fn sniff_bytes(&self, buf: &[u8], metadata: &mut Metadata) {
-        let Some(proto) = self.wanted_proto(metadata) else {
+        let Some(protos) = self.wanted_protos(metadata) else {
             return;
         };
-        let sniffed = match proto {
-            Proto::Tls => sniff_tls(buf),
-            Proto::Http => sniff_http(buf),
-        };
-        if let Some(host) = sniffed {
+        if let Some(host) = sniff_by_protos(protos, buf) {
             self.maybe_apply_sniff(&host, metadata);
         }
     }
@@ -228,8 +233,12 @@ impl SnifferRuntime {
         debug!("sniffer: {} → {}", metadata, host);
         metadata.sniff_host = host.into();
         if self.cfg.override_destination {
+            // Upstream `replaceDomain`: the name replaces the address.
             metadata.host = host.into();
+            metadata.dst_ip = None;
         }
+        // ... and a sniffed flow is no snooped/hosts-mapped one anymore.
+        metadata.dns_mode = meow_common::DnsMode::Normal;
     }
 }
 
@@ -498,6 +507,31 @@ mod tests {
         rt.sniff(&server, &mut meta).await;
         assert_eq!(meta.sniff_host, "example.com");
         assert_eq!(meta.host, "example.com");
+    }
+
+    /// Upstream `replaceDomain`: the sniffed name replaces the address —
+    /// `DstIP` is cleared and the flow is `normal` again.
+    #[tokio::test]
+    async fn sniffer_override_destination_clears_the_address() {
+        let rt = make_runtime(SnifferConfig {
+            enable: true,
+            parse_pure_ip: true,
+            override_destination: true,
+            tls_ports: vec![443],
+            ..Default::default()
+        });
+        let (mut client, server) = make_stream_pair().await;
+        client
+            .write_all(&build_client_hello("example.com"))
+            .await
+            .unwrap();
+        let mut meta = make_metadata("93.184.216.34", 443);
+        meta.dst_ip = Some("93.184.216.34".parse().unwrap());
+        meta.dns_mode = meow_common::DnsMode::Mapping;
+        rt.sniff(&server, &mut meta).await;
+        assert_eq!(meta.host, "example.com");
+        assert_eq!(meta.dst_ip, None);
+        assert_eq!(meta.dns_mode, meow_common::DnsMode::Normal);
     }
 
     #[tokio::test]
@@ -858,5 +892,35 @@ mod tests {
         let mut meta = make_metadata("", 80);
         rt.sniff(&server, &mut meta).await;
         assert_eq!(meta.sniff_host, "example.com");
+    }
+
+    #[tokio::test]
+    async fn sniffer_dual_protocol_port_tries_both_tls_and_http() {
+        let cfg = SnifferConfig {
+            enable: true,
+            parse_pure_ip: false,
+            tls_ports: vec![8080],
+            http_ports: vec![8080],
+            ..Default::default()
+        };
+        let rt = make_runtime(cfg);
+
+        // TLS traffic on port 8080
+        let (mut client, server) = make_stream_pair().await;
+        let hello = build_client_hello("tls.example.com");
+        client.write_all(&hello).await.unwrap();
+        let mut meta = make_metadata("", 8080);
+        rt.sniff(&server, &mut meta).await;
+        assert_eq!(meta.sniff_host, "tls.example.com");
+
+        // HTTP traffic on the same port 8080
+        let (mut client, server) = make_stream_pair().await;
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: http.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut meta = make_metadata("", 8080);
+        rt.sniff(&server, &mut meta).await;
+        assert_eq!(meta.sniff_host, "http.example.com");
     }
 }

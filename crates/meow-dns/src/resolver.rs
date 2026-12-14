@@ -1,3 +1,4 @@
+use crate::answer_set::{AnswerSet, Negative};
 use crate::cache::{DnsCache, DnsCacheSnapshotEntry, FamilyCacheHit, FamilyNeg, QueryFamilies};
 use crate::client::{prefer_errno, ClientError, DnsClient, FamilyAnswer, FamilySet};
 use crate::fakeip::{Pool, Skipper};
@@ -5,7 +6,7 @@ use crate::response_policy::{ResponseAction, ResponseRule};
 use crate::upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerUrl};
 use dashmap::DashMap;
 use futures::stream::{FuturesUnordered, StreamExt};
-use hickory_proto::op::Message;
+use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
 use ipnet::IpNet;
 use meow_common::conn_note;
@@ -275,13 +276,15 @@ pub struct FallbackFilter {
     pub ipcidr: Vec<IpNet>,
     /// Domain patterns — match means skip primary entirely, go straight to fallback.
     pub domain: DomainTrie<()>,
+    /// `fallback-filter.geosite` matchers; a hit gates like `domain`.
+    pub domain_matchers: Vec<crate::fakeip::HostMatcher>,
     pub geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
 }
 
 impl FallbackFilter {
     /// True if the domain pattern gate matches (primary should be skipped).
     pub fn domain_gated(&self, domain: &str) -> bool {
-        self.domain.search(domain).is_some()
+        self.domain.search(domain).is_some() || self.domain_matchers.iter().any(|m| m(domain))
     }
 
     /// True if the resolved IPs should be discarded and fallback used.
@@ -293,24 +296,78 @@ impl FallbackFilter {
             }
         }
         if self.geoip_enabled {
-            if let Some(reader) = &self.geoip_reader {
+            let is_lan_code = self.geoip_code.eq_ignore_ascii_case("lan");
+            if is_lan_code {
                 for addr in addrs {
-                    if let Some(record) = reader
-                        .lookup(*addr)
-                        .ok()
-                        .and_then(|r| r.decode::<maxminddb::geoip2::Country>().ok())
-                        .flatten()
-                    {
-                        let code = record.country.iso_code;
-                        match code {
-                            Some(c) if c == self.geoip_code.as_str() => {}
-                            _ => return true,
-                        }
+                    if !is_lan_ip(*addr) {
+                        return true;
+                    }
+                }
+            } else if let Some(reader) = &self.geoip_reader {
+                for addr in addrs {
+                    // Matches Go mihomo `dnsFallbackFilter.MatchIp`: LAN IPs
+                    // are never geoip-gated.
+                    if is_lan_ip(*addr) {
+                        continue;
+                    }
+                    if !geoip_record_has_code(reader, *addr, self.geoip_code.as_str()) {
+                        return true;
                     }
                 }
             }
         }
         false
+    }
+}
+
+/// Whether `addr`'s record in `reader` names `code`. Handles the three
+/// database shapes mihomo's `IPReader.LookupCode` does: MaxMind
+/// (`country.iso_code`), `sing-geoip` (the record is the code) and
+/// `Meta-geoip0` (`geoip.metadb`: a code or a list of codes).
+fn geoip_record_has_code(
+    reader: &maxminddb::Reader<Vec<u8>>,
+    addr: std::net::IpAddr,
+    code: &str,
+) -> bool {
+    let Ok(result) = reader.lookup(addr) else {
+        return false;
+    };
+    if matches!(
+        reader.metadata.database_type.as_str(),
+        "Meta-geoip0" | "sing-geoip"
+    ) {
+        if let Ok(Some(one)) = result.decode::<String>() {
+            return one.eq_ignore_ascii_case(code);
+        }
+        return matches!(
+            result.decode::<Vec<String>>(),
+            Ok(Some(many)) if many.iter().any(|c| c.eq_ignore_ascii_case(code))
+        );
+    }
+    matches!(
+        result.decode::<maxminddb::geoip2::Country>(),
+        Ok(Some(record)) if record.country.iso_code.is_some_and(|c| c.eq_ignore_ascii_case(code))
+    )
+}
+
+/// Mirrors Go mihomo `GEOIP.isLan` (`rules/common/geoip.go`): private,
+/// unspecified, loopback, multicast, and link-local unicast addresses.
+fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_multicast()
+                || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_unique_local()
+                || v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+        }
     }
 }
 
@@ -337,9 +394,16 @@ pub struct Resolver {
     /// TTL stamped on synthesised A/AAAA responses. Short by design so
     /// clients re-query rather than caching a fake IP after pool eviction.
     fakeip_ttl: Duration,
+    /// mihomo `fallback-lazy-query`: query `fallback:` only after the main
+    /// answer was rejected instead of racing it from the start.
+    fallback_lazy_query: bool,
+    /// Handle to the owning `Arc`, set once by [`Self::arm_retry`]; the
+    /// background retry of a failed exchange needs an owned resolver.
+    retry_self: std::sync::OnceLock<std::sync::Weak<Resolver>>,
     /// Whether IPv6 resolution is enabled. Driven by the top-level `ipv6`
-    /// config flag and fixed at construction time.
-    ipv6: bool,
+    /// config flag; `PATCH /configs` flips it live (mihomo's
+    /// `resolver.DisableIPv6`), see [`Resolver::set_ipv6`].
+    ipv6: std::sync::atomic::AtomicBool,
     /// Dedicated resolver built from `dns.direct-nameserver` (mihomo
     /// `DirectHostResolver`). Carried by this generation so a config swap
     /// replaces main and direct lookups together.
@@ -380,7 +444,7 @@ impl Resolver {
     pub(crate) fn response_fake_ip(&self, host: &str, qtype: u16) -> Option<IpAddr> {
         match qtype {
             1 => self.fakeip_v4.as_ref().map(|pool| pool.lookup(host)),
-            28 if self.ipv6 => self.fakeip_v6.as_ref().map(|pool| pool.lookup(host)),
+            28 if self.ipv6_enabled() => self.fakeip_v6.as_ref().map(|pool| pool.lookup(host)),
             _ => None,
         }
     }
@@ -423,14 +487,31 @@ impl Drop for InflightGuard<'_> {
 pub const DEFAULT_FAKE_IP_TTL: Duration = Duration::from_secs(1);
 
 /// TTL stamped on answers that have no upstream TTL to honor: hosts-trie
-/// mappings. Matches the DNS server's pre-TTL-propagation default so hosts
-/// answers behave exactly as before.
-pub const HOSTS_ANSWER_TTL: Duration = Duration::from_secs(60);
+/// mappings. mihomo's `withHosts` hard-codes 10 s.
+pub const HOSTS_ANSWER_TTL: Duration = Duration::from_secs(10);
 
-fn clamp_ttl(raw: Duration) -> Duration {
-    const MIN_TTL: Duration = Duration::from_secs(10);
-    const MAX_TTL: Duration = Duration::from_secs(3600);
-    raw.clamp(MIN_TTL, MAX_TTL)
+/// The cache-hit form of a positive family answer: a lone plain address stays
+/// the allocation-free `Answer`; anything else is relayed as a set.
+///
+/// A hit never carries less than 1 s: mihomo's `updateTTL` clamps each aged
+/// record to `[1, original]`, so a still-fresh entry in its last second reads
+/// 1, while a *fresh* upstream answer keeps its own TTL (0 included).
+fn cached_answer(
+    ips: &crate::cache::IpList,
+    ttl: Duration,
+    shape: Option<&Arc<crate::answer_set::AnswerShape>>,
+) -> AddressLookupResult {
+    let ttl = ttl.max(Duration::from_secs(1));
+    match (ips.as_slice(), shape) {
+        ([ip], None) => AddressLookupResult::Answer(*ip, ttl),
+        _ => AddressLookupResult::Set(AnswerSet {
+            ips: ips.clone(),
+            ttl,
+            shape: shape.cloned(),
+            // A cache hit: the sections age to the remaining lifetime.
+            aged: true,
+        }),
+    }
 }
 
 /// Read the platform's configured recursive resolvers, used as bootstrap
@@ -453,9 +534,21 @@ async fn system_nameservers() -> Vec<SocketAddr> {
 
 #[derive(Clone, Debug)]
 pub(crate) enum AddressLookupResult {
+    /// One plain address record — the allocation-free common case, and the
+    /// only shape hosts and fake-IP answers take.
     Answer(IpAddr, Duration),
-    NoData,
-    NxDomain,
+    /// A hosts-table or fake-IP address: mihomo answers these on a copy of
+    /// the request (`withHosts` / `withFakeIP`), which dresses the reply
+    /// differently from a relayed upstream message.
+    Local(IpAddr, Duration),
+    /// The upstream's multi-record or CNAME-bearing answer, relayed intact
+    /// (mihomo `withResolver` returns the upstream message unchanged).
+    Set(AnswerSet),
+    /// NOERROR with no address; carries the upstream's SOA / CNAME to relay.
+    NoData(Negative),
+    NxDomain(Negative),
+    /// An upstream error rcode (NOTIMP, FORMERR, ...) relayed as it came.
+    Rcode(ResponseCode),
     Failed,
 }
 
@@ -511,7 +604,9 @@ impl FamilySet {
         let family_ok = |ans: &Option<FamilyAnswer>| {
             matches!(
                 ans,
-                Some(FamilyAnswer::NoData(_)) | Some(FamilyAnswer::NxDomain(_))
+                Some(FamilyAnswer::NoData(..))
+                    | Some(FamilyAnswer::NxDomain(..))
+                    | Some(FamilyAnswer::Rcode(_))
             )
         };
         let v4_ok = !want.contains(QueryFamilies::IPV4) || family_ok(&self.v4);
@@ -519,23 +614,6 @@ impl FamilySet {
         // No positive (an `Answer` is always non-empty by construction) and
         // every requested family answered definitively.
         !self.has_positive() && v4_ok && v6_ok
-    }
-
-    /// Clamp every carried TTL into the cache's `[MIN, MAX]` window. The client
-    /// returns raw upstream TTLs; the resolver owns the clamp policy so it is
-    /// applied exactly once, both for the answer and the cache write.
-    fn clamped(mut self) -> Self {
-        for ans in [&mut self.v4, &mut self.v6].into_iter().flatten() {
-            match ans {
-                FamilyAnswer::Answer { ttl, .. }
-                | FamilyAnswer::NoData(ttl)
-                | FamilyAnswer::NxDomain(ttl) => {
-                    *ttl = clamp_ttl(*ttl);
-                }
-                _ => {}
-            }
-        }
-        self
     }
 }
 
@@ -605,7 +683,7 @@ async fn query_pool_set(
             break;
         };
         let set = match result {
-            Ok(set) => set.clamped(),
+            Ok(set) => set,
             Err(error) => {
                 // Upstream failures are otherwise invisible: the pool
                 // returns `None` and the caller reports "no address" with
@@ -860,7 +938,9 @@ impl Resolver {
             fakeip_v6: None,
             fakeip_skipper: None,
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
-            ipv6,
+            fallback_lazy_query: false,
+            retry_self: std::sync::OnceLock::new(),
+            ipv6: std::sync::atomic::AtomicBool::new(ipv6),
             direct: None,
         }
     }
@@ -1155,13 +1235,25 @@ impl Resolver {
             fakeip_v6: None,
             fakeip_skipper: None,
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
-            ipv6,
+            fallback_lazy_query: false,
+            retry_self: std::sync::OnceLock::new(),
+            ipv6: std::sync::atomic::AtomicBool::new(ipv6),
             direct: None,
         })
     }
 
     pub fn ipv6_enabled(&self) -> bool {
+        self.ipv6.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Flip IPv6 resolution live, on this generation and its
+    /// `direct-nameserver` sibling (mihomo `PATCH /configs ipv6`).
+    pub fn set_ipv6(&self, enabled: bool) {
         self.ipv6
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        if let Some(direct) = &self.direct {
+            direct.set_ipv6(enabled);
+        }
     }
 
     /// The nameserver-policy matcher built from `dns.nameserver-policy`,
@@ -1404,7 +1496,7 @@ impl Resolver {
         } else {
             host
         };
-        let required = if self.ipv6 {
+        let required = if self.ipv6_enabled() {
             QueryFamilies::BOTH
         } else {
             QueryFamilies::IPV4
@@ -1599,9 +1691,51 @@ impl Resolver {
     /// have no upstream TTL to honor.
     pub async fn lookup_ipv4_with_ttl(&self, host: &str) -> Option<(IpAddr, Duration)> {
         match self.lookup_ipv4_result(host).await {
-            AddressLookupResult::Answer(ip, ttl) => Some((ip, ttl)),
-            AddressLookupResult::NoData
-            | AddressLookupResult::NxDomain
+            AddressLookupResult::Answer(ip, ttl) | AddressLookupResult::Local(ip, ttl) => {
+                Some((ip, ttl))
+            }
+            AddressLookupResult::Set(set) => set.ips.first().map(|ip| (*ip, set.ttl)),
+            AddressLookupResult::NoData(_)
+            | AddressLookupResult::NxDomain(_)
+            | AddressLookupResult::Rcode(_)
+            | AddressLookupResult::Failed => None,
+        }
+    }
+
+    /// Every address of one family for `host` plus the TTL the upstream
+    /// answer carries (aged by the cache) — what `/dns/query` reports, like
+    /// mihomo's `DefaultResolver.ExchangeContext`, which is the real
+    /// resolver: no fake-IP synthesis, no IPv6 short-circuit. A hosts entry
+    /// still answers first (TTL [`HOSTS_ANSWER_TTL`]). `None` when the lookup
+    /// yields no address.
+    pub async fn lookup_family_with_ttl(
+        &self,
+        host: &str,
+        ipv6: bool,
+    ) -> Option<(Vec<IpAddr>, Duration)> {
+        if self.use_hosts {
+            if let Some(HostsLookup::Addresses(ips)) = self.lookup_hosts_entry(host) {
+                let ips: Vec<IpAddr> = ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| ip.is_ipv6() == ipv6)
+                    .collect();
+                return (!ips.is_empty()).then_some((ips, HOSTS_ANSWER_TTL));
+            }
+        }
+        let record_type = if ipv6 {
+            RecordType::AAAA
+        } else {
+            RecordType::A
+        };
+        match self.lookup_real_with_ttl(host, record_type).await {
+            AddressLookupResult::Answer(ip, ttl) | AddressLookupResult::Local(ip, ttl) => {
+                Some((vec![ip], ttl))
+            }
+            AddressLookupResult::Set(set) => Some((set.ips.to_vec(), set.ttl)),
+            AddressLookupResult::NoData(_)
+            | AddressLookupResult::NxDomain(_)
+            | AddressLookupResult::Rcode(_)
             | AddressLookupResult::Failed => None,
         }
     }
@@ -1618,8 +1752,8 @@ impl Resolver {
                         ips.iter()
                             .find(|ip| ip.is_ipv4())
                             .copied()
-                            .map_or(AddressLookupResult::NoData, |ip| {
-                                AddressLookupResult::Answer(ip, HOSTS_ANSWER_TTL)
+                            .map_or(AddressLookupResult::NoData(Negative::local()), |ip| {
+                                AddressLookupResult::Local(ip, HOSTS_ANSWER_TTL)
                             }),
                     );
                 }
@@ -1635,7 +1769,7 @@ impl Resolver {
         if self.mode == DnsMode::FakeIp {
             if let Some(pool) = &self.fakeip_v4 {
                 if !self.skipper_bypasses(host) {
-                    return LocalLookup::Decided(AddressLookupResult::Answer(
+                    return LocalLookup::Decided(AddressLookupResult::Local(
                         pool.lookup(host),
                         self.fakeip_ttl,
                     ));
@@ -1653,7 +1787,8 @@ impl Resolver {
             LocalLookup::Decided(r) => return r,
             LocalLookup::Upstream(name) => name,
         };
-        self.lookup_real_with_ttl(target, RecordType::A).await
+        let result = self.lookup_real_with_ttl(target, RecordType::A).await;
+        Self::for_hosts_alias(result, host, target)
     }
 
     pub async fn lookup_ipv6(&self, host: &str) -> Option<IpAddr> {
@@ -1663,9 +1798,13 @@ impl Resolver {
     /// AAAA counterpart of [`Self::lookup_ipv4_with_ttl`] — same TTL contract.
     pub async fn lookup_ipv6_with_ttl(&self, host: &str) -> Option<(IpAddr, Duration)> {
         match self.lookup_ipv6_result(host).await {
-            AddressLookupResult::Answer(ip, ttl) => Some((ip, ttl)),
-            AddressLookupResult::NoData
-            | AddressLookupResult::NxDomain
+            AddressLookupResult::Answer(ip, ttl) | AddressLookupResult::Local(ip, ttl) => {
+                Some((ip, ttl))
+            }
+            AddressLookupResult::Set(set) => set.ips.first().map(|ip| (*ip, set.ttl)),
+            AddressLookupResult::NoData(_)
+            | AddressLookupResult::NxDomain(_)
+            | AddressLookupResult::Rcode(_)
             | AddressLookupResult::Failed => None,
         }
     }
@@ -1674,8 +1813,8 @@ impl Resolver {
     /// IPv6-disable short-circuit, hosts trie, fake-IP synthesis, and fresh
     /// cache entries (issue #515).
     pub(crate) fn lookup_ipv6_local<'a>(&'a self, host: &'a str) -> LocalLookup<'a> {
-        if !self.ipv6 {
-            return LocalLookup::Decided(AddressLookupResult::NoData);
+        if !self.ipv6_enabled() {
+            return LocalLookup::Decided(AddressLookupResult::NoData(Negative::bare()));
         }
         if self.use_hosts {
             match self.lookup_hosts_entry(host) {
@@ -1684,8 +1823,8 @@ impl Resolver {
                         ips.iter()
                             .find(|ip| ip.is_ipv6())
                             .copied()
-                            .map_or(AddressLookupResult::NoData, |ip| {
-                                AddressLookupResult::Answer(ip, HOSTS_ANSWER_TTL)
+                            .map_or(AddressLookupResult::NoData(Negative::local()), |ip| {
+                                AddressLookupResult::Local(ip, HOSTS_ANSWER_TTL)
                             }),
                     );
                 }
@@ -1702,14 +1841,14 @@ impl Resolver {
         if self.mode == DnsMode::FakeIp {
             if let Some(pool) = &self.fakeip_v6 {
                 if !self.skipper_bypasses(host) {
-                    return LocalLookup::Decided(AddressLookupResult::Answer(
+                    return LocalLookup::Decided(AddressLookupResult::Local(
                         pool.lookup(host),
                         self.fakeip_ttl,
                     ));
                 }
             } else if self.fakeip_v4.is_some() && !self.skipper_bypasses(host) {
                 // v4-only fake-ip config: suppress AAAA so clients fall back.
-                return LocalLookup::Decided(AddressLookupResult::NoData);
+                return LocalLookup::Decided(AddressLookupResult::NoData(Negative::bare()));
             }
         }
         if let Some(hit) = self.fresh_family_hit(host, QueryFamilies::IPV6) {
@@ -1723,7 +1862,26 @@ impl Resolver {
             LocalLookup::Decided(r) => return r,
             LocalLookup::Upstream(name) => name,
         };
-        self.lookup_real_with_ttl(target, RecordType::AAAA).await
+        let result = self.lookup_real_with_ttl(target, RecordType::AAAA).await;
+        Self::for_hosts_alias(result, host, target)
+    }
+
+    /// A hosts alias is resolved under its target's name, so the relayed
+    /// records' owners/CNAME links would name the target rather than the
+    /// question: the alias path keeps the addresses (under the question name)
+    /// and drops the chain layout.
+    fn for_hosts_alias(
+        result: AddressLookupResult,
+        host: &str,
+        target: &str,
+    ) -> AddressLookupResult {
+        match result {
+            AddressLookupResult::Set(mut set) if host != target => {
+                set.shape = None;
+                AddressLookupResult::Set(set)
+            }
+            other => other,
+        }
     }
 
     /// Fresh cache hit for one family — `None` when the cache cannot answer
@@ -1736,9 +1894,11 @@ impl Resolver {
             &cached.v6
         };
         match hit {
-            FamilyCacheHit::Answer(ips, ttl) => Some(AddressLookupResult::Answer(ips[0], *ttl)),
-            FamilyCacheHit::NoData => Some(AddressLookupResult::NoData),
-            FamilyCacheHit::NxDomain => Some(AddressLookupResult::NxDomain),
+            FamilyCacheHit::Answer(ips, ttl, shape) => {
+                Some(cached_answer(ips, *ttl, shape.as_ref()))
+            }
+            FamilyCacheHit::NoData(n) => Some(AddressLookupResult::NoData(n.clone())),
+            FamilyCacheHit::NxDomain(n) => Some(AddressLookupResult::NxDomain(n.clone())),
             FamilyCacheHit::Miss => None,
         }
     }
@@ -1755,6 +1915,14 @@ impl Resolver {
         host: &str,
         record_type: RecordType,
     ) -> AddressLookupResult {
+        let result = self.lookup_real_once(host, record_type).await;
+        if matches!(result, AddressLookupResult::Failed) {
+            self.spawn_retry(host, QueryFamilies::from_record_type(record_type));
+        }
+        result
+    }
+
+    async fn lookup_real_once(&self, host: &str, record_type: RecordType) -> AddressLookupResult {
         let family = QueryFamilies::from_record_type(record_type);
         if family.is_empty() {
             return AddressLookupResult::Failed;
@@ -1766,13 +1934,17 @@ impl Resolver {
                 &cached.v6
             };
             match hit {
-                FamilyCacheHit::Answer(ips, ttl) => {
-                    return AddressLookupResult::Answer(ips[0], *ttl);
+                FamilyCacheHit::Answer(ips, ttl, shape) => {
+                    return cached_answer(ips, *ttl, shape.as_ref());
                 }
-                FamilyCacheHit::NoData => return AddressLookupResult::NoData,
-                FamilyCacheHit::NxDomain => return AddressLookupResult::NxDomain,
+                FamilyCacheHit::NoData(n) => return AddressLookupResult::NoData(n.clone()),
+                FamilyCacheHit::NxDomain(n) => return AddressLookupResult::NxDomain(n.clone()),
                 FamilyCacheHit::Miss => {}
             }
+        }
+
+        if let Some(stale) = self.stale_hit(host, family) {
+            return stale;
         }
 
         let result = self.run_pipeline(host, family).await;
@@ -1793,9 +1965,11 @@ impl Resolver {
                     &cached.v6
                 };
                 return match hit {
-                    FamilyCacheHit::Answer(ips, ttl) => AddressLookupResult::Answer(ips[0], *ttl),
-                    FamilyCacheHit::NoData => AddressLookupResult::NoData,
-                    FamilyCacheHit::NxDomain => AddressLookupResult::NxDomain,
+                    FamilyCacheHit::Answer(ips, ttl, shape) => {
+                        cached_answer(ips, *ttl, shape.as_ref())
+                    }
+                    FamilyCacheHit::NoData(n) => AddressLookupResult::NoData(n.clone()),
+                    FamilyCacheHit::NxDomain(n) => AddressLookupResult::NxDomain(n.clone()),
                     FamilyCacheHit::Miss => AddressLookupResult::Failed,
                 };
             }
@@ -1807,15 +1981,30 @@ impl Resolver {
             &set.v6
         };
         match answer {
-            Some(FamilyAnswer::Answer { ips, ttl }) => ips
-                .iter()
-                .copied()
-                .find(|ip| family.contains_ip(*ip))
-                .map_or(AddressLookupResult::NoData, |ip| {
-                    AddressLookupResult::Answer(ip, *ttl)
-                }),
-            Some(FamilyAnswer::NoData(_)) => AddressLookupResult::NoData,
-            Some(FamilyAnswer::NxDomain(_)) => AddressLookupResult::NxDomain,
+            Some(FamilyAnswer::Answer { ips, ttl, shape }) => {
+                let mut matching = ips.iter().copied().filter(|ip| family.contains_ip(*ip));
+                match (matching.next(), matching.next()) {
+                    (None, _) => AddressLookupResult::NoData(Negative::bare()),
+                    (Some(ip), None) if shape.is_none() => AddressLookupResult::Answer(ip, *ttl),
+                    _ => AddressLookupResult::Set(AnswerSet {
+                        ips: ips
+                            .iter()
+                            .copied()
+                            .filter(|ip| family.contains_ip(*ip))
+                            .collect(),
+                        ttl: *ttl,
+                        shape: shape.clone(),
+                        aged: false,
+                    }),
+                }
+            }
+            Some(FamilyAnswer::NoData(_, sections)) => {
+                AddressLookupResult::NoData(Negative::fresh(sections.clone()))
+            }
+            Some(FamilyAnswer::NxDomain(_, sections)) => {
+                AddressLookupResult::NxDomain(Negative::fresh(sections.clone()))
+            }
+            Some(FamilyAnswer::Rcode(code)) => AddressLookupResult::Rcode(*code),
             Some(FamilyAnswer::Failed) | None => AddressLookupResult::Failed,
         }
     }
@@ -1836,7 +2025,7 @@ impl Resolver {
         let ips: Vec<_> = ips
             .iter()
             .copied()
-            .filter(|ip| self.ipv6 || ip.is_ipv4())
+            .filter(|ip| self.ipv6_enabled() || ip.is_ipv4())
             .filter(|ip| !self.in_fake_ip_range(*ip))
             .collect();
         (!ips.is_empty()).then_some(ips)
@@ -2005,7 +2194,7 @@ impl Resolver {
             if entry.nameservers.is_empty() {
                 Self::note_empty_exclusive_pool(host);
             }
-            return query_pool_set(&entry.nameservers, host, want, self.ipv6).await;
+            return query_pool_set(&entry.nameservers, host, want, self.ipv6_enabled()).await;
         }
 
         // Domain-gate: skip primary entirely, go straight to fallback.
@@ -2015,6 +2204,20 @@ impl Resolver {
                 return self.query_fallback_set(host, want).await;
             }
         }
+
+        // mihomo `ipExchange` asks `fallback:` at the same time as the main
+        // servers (unless `fallback-lazy-query`) and only waits for it when
+        // the main answer is rejected. A policy match is terminal there, so
+        // it never races the fallback.
+        let mut racing_fallback = (matched.is_none()
+            && !self.fallback_lazy_query
+            && self.fallback.is_some())
+        .then(|| {
+            let clients = self.fallback.clone().unwrap_or_default();
+            let host = host.to_owned();
+            let ipv6 = self.ipv6_enabled();
+            tokio::spawn(async move { query_pool_set(&clients, &host, want, ipv6).await })
+        });
 
         // Symmetric first-wins negative bookkeeping (review issue F): the first
         // tier's definitive negative is kept and later tiers' negatives never
@@ -2026,7 +2229,8 @@ impl Resolver {
         // Nameserver-policy lookup.
         if let Some((entry, _)) = matched {
             conn_note!(Dns, "nameserver-policy matched {host}");
-            let (set, err) = query_pool_set(&entry.nameservers, host, want, self.ipv6).await;
+            let (set, err) =
+                query_pool_set(&entry.nameservers, host, want, self.ipv6_enabled()).await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
                 if set.has_positive() {
@@ -2054,7 +2258,7 @@ impl Resolver {
 
         // Global nameservers (parallel, first-positive / first-definitive-negative).
         {
-            let (set, err) = query_pool_set(&self.main, host, want, self.ipv6).await;
+            let (set, err) = query_pool_set(&self.main, host, want, self.ipv6_enabled()).await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
                 if set.has_positive() {
@@ -2068,7 +2272,8 @@ impl Resolver {
                             "fallback-filter rejects {}; asking the fallback servers",
                             IpList(&set.positive_ips())
                         );
-                        let (set, err) = self.query_fallback_set(host, want).await;
+                        let (set, err) =
+                            self.finish_fallback(&mut racing_fallback, host, want).await;
                         return (set, prefer_errno(err, upstream_err));
                     }
                     return (Some(set), upstream_err);
@@ -2080,7 +2285,7 @@ impl Resolver {
         }
 
         {
-            let (set, err) = self.query_fallback_set(host, want).await;
+            let (set, err) = self.finish_fallback(&mut racing_fallback, host, want).await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
                 if set.has_positive() {
@@ -2094,13 +2299,27 @@ impl Resolver {
         (negative, upstream_err)
     }
 
+    /// The fallback tier's result: the already-racing query when one was
+    /// started, otherwise a fresh one.
+    async fn finish_fallback(
+        &self,
+        racing: &mut Option<tokio::task::JoinHandle<(Option<FamilySet>, Option<ClientError>)>>,
+        host: &str,
+        want: QueryFamilies,
+    ) -> (Option<FamilySet>, Option<ClientError>) {
+        match racing.take() {
+            Some(task) => task.await.unwrap_or((None, None)),
+            None => self.query_fallback_set(host, want).await,
+        }
+    }
+
     async fn query_fallback_set(
         &self,
         host: &str,
         want: QueryFamilies,
     ) -> (Option<FamilySet>, Option<ClientError>) {
         match self.fallback.as_deref() {
-            Some(clients) => query_pool_set(clients, host, want, self.ipv6).await,
+            Some(clients) => query_pool_set(clients, host, want, self.ipv6_enabled()).await,
             None => (None, None),
         }
     }
@@ -2123,37 +2342,45 @@ impl Resolver {
         ] {
             let Some(answer) = answer else { continue };
             match answer {
-                FamilyAnswer::Answer { ips, ttl } => {
-                    self.cache.merge_family(
+                FamilyAnswer::Answer { ips, ttl, shape } => {
+                    self.cache.merge_family_shaped(
                         host,
                         family,
                         ips,
                         *ttl,
                         Some(&set.source),
                         FamilyNeg::None,
+                        shape.clone(),
+                        None,
                     );
                 }
-                FamilyAnswer::NoData(ttl) => {
-                    self.cache.merge_family(
+                FamilyAnswer::NoData(ttl, sections) => {
+                    self.cache.merge_family_shaped(
                         host,
                         family,
                         &[],
                         *ttl,
                         Some(&set.source),
                         FamilyNeg::NoData,
+                        None,
+                        sections.clone(),
                     );
                 }
-                FamilyAnswer::NxDomain(ttl) => {
-                    self.cache.merge_family(
+                FamilyAnswer::NxDomain(ttl, sections) => {
+                    self.cache.merge_family_shaped(
                         host,
                         family,
                         &[],
                         *ttl,
                         Some(&set.source),
                         FamilyNeg::NxDomain,
+                        None,
+                        sections.clone(),
                     );
                 }
-                FamilyAnswer::Failed => {}
+                // Nothing to cache: transient failures, and error rcodes
+                // (no records, so mihomo's minimal TTL is 0 and it skips them).
+                FamilyAnswer::Rcode(_) | FamilyAnswer::Failed => {}
             }
         }
     }
@@ -2259,6 +2486,14 @@ impl Resolver {
     /// client that reads them connects straight to the real IP, bypassing
     /// the fake-IP mapping the tunnel relies on for domain-based routing
     /// and sniffing.
+    /// mihomo `withFakeIP`: an HTTPS/SVCB query for a name the skipper does
+    /// not bypass is answered with an empty NOERROR and never reaches an
+    /// upstream (a hosts mapping does not exempt it — the hosts middleware
+    /// only handles A/AAAA/CNAME).
+    pub fn fake_ip_answers_svc_empty(&self, host: &str) -> bool {
+        self.mode == DnsMode::FakeIp && !self.skipper_bypasses(host)
+    }
+
     pub fn fake_ip_active_for(&self, host: &str) -> bool {
         if self.mode != DnsMode::FakeIp {
             return false;
@@ -2277,7 +2512,7 @@ impl Resolver {
             // (lookup_ipv6_local), even without an explicit fake-ip rule.
             (
                 28,
-                self.ipv6 && (self.fakeip_v6.is_some() || self.fakeip_v4.is_some()),
+                self.ipv6_enabled() && (self.fakeip_v6.is_some() || self.fakeip_v4.is_some()),
             ),
         ]
         .into_iter()
@@ -2403,6 +2638,47 @@ impl Resolver {
     pub fn set_fakeip_skipper(&mut self, skipper: Skipper) {
         self.fakeip_skipper = Some(skipper);
     }
+    /// `fallback-lazy-query`: only ask `fallback:` once the main answer has
+    /// been rejected (mihomo `ipExchange`).
+    pub fn set_fallback_lazy_query(&mut self, lazy: bool) {
+        self.fallback_lazy_query = lazy;
+    }
+
+    /// Let this resolver retry a failed upstream exchange once in the
+    /// background, like mihomo's `exchangeWithoutCache` (a failed first
+    /// attempt re-runs the query via its singleflight group; the retry's
+    /// own failure is not retried again, so a dead upstream sees exactly
+    /// two queries). Call once, right after the resolver is shared.
+    pub fn arm_retry(self: &Arc<Self>) {
+        let _ = self.retry_self.set(Arc::downgrade(self));
+    }
+
+    /// Serve an expired cached answer (TTL 1) and refresh it in the
+    /// background — mihomo's stale-while-revalidate message cache. Only an
+    /// armed resolver (see [`Self::arm_retry`]) does so.
+    fn stale_hit(&self, host: &str, family: QueryFamilies) -> Option<AddressLookupResult> {
+        self.retry_self.get()?;
+        let hit = self.cache.get_stale_family(host, family)?;
+        let result = match hit {
+            FamilyCacheHit::Answer(ips, ttl, shape) => cached_answer(&ips, ttl, shape.as_ref()),
+            FamilyCacheHit::NoData(n) => AddressLookupResult::NoData(n),
+            FamilyCacheHit::NxDomain(n) => AddressLookupResult::NxDomain(n),
+            FamilyCacheHit::Miss => return None,
+        };
+        self.spawn_retry(host, family);
+        Some(result)
+    }
+
+    fn spawn_retry(&self, host: &str, family: QueryFamilies) {
+        let Some(me) = self.retry_self.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let host = host.to_owned();
+        tokio::spawn(async move {
+            let _ = me.run_pipeline(&host, family).await;
+        });
+    }
+
     /// Override the synthesised-answer TTL (default `DEFAULT_FAKE_IP_TTL`).
     pub fn set_fakeip_ttl(&mut self, ttl: Duration) {
         self.fakeip_ttl = ttl;
@@ -2533,6 +2809,7 @@ mod tests {
             let mut response =
                 Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
             response.metadata.response_code = response_code;
+            response.metadata.recursion_available = true;
             response.add_query(query.clone());
             if let Some(ip) = answer {
                 response.add_answer(Record::from_rdata(query.name, 60, RData::A(A(ip))));
@@ -2811,7 +3088,7 @@ mod tests {
         let result = resolver.lookup_ipv6_result("v4only.example").await;
         let elapsed = start.elapsed();
         assert!(
-            matches!(result, AddressLookupResult::NoData),
+            matches!(result, AddressLookupResult::NoData(_)),
             "expected NoData, got {result:?}"
         );
         // The per-query timeout is 5 s; first-definitive-negative must return
@@ -3166,6 +3443,7 @@ mod tests {
                 let query = request.queries[0].clone();
                 let mut response =
                     Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.metadata.recursion_available = true;
                 response.add_query(query.clone());
                 response.add_answer(Record::from_rdata(
                     query.name,
@@ -3206,12 +3484,29 @@ mod tests {
                 let query = request.queries[0].clone();
                 let mut response =
                     Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.metadata.recursion_available = true;
                 response.add_query(query.clone());
                 if query.query_type == RecordType::A {
                     response.add_answer(Record::from_rdata(
                         query.name,
                         60,
                         RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
+                    ));
+                } else {
+                    // A NODATA is cached for its SOA's negative TTL; without
+                    // an SOA mihomo's `putMsgToCache` stores nothing.
+                    response.add_authority(Record::from_rdata(
+                        "example.".parse().unwrap(),
+                        60,
+                        RData::SOA(SOA::new(
+                            "ns.example.".parse().unwrap(),
+                            "hostmaster.example.".parse().unwrap(),
+                            1,
+                            3600,
+                            900,
+                            1209600,
+                            60,
+                        )),
                     ));
                 }
                 socket
@@ -3235,11 +3530,11 @@ mod tests {
         ));
         assert!(matches!(
             resolver.lookup_ipv6_result("nodata.example").await,
-            AddressLookupResult::NoData
+            AddressLookupResult::NoData(_)
         ));
         assert!(matches!(
             resolver.lookup_ipv6_result("nodata.example").await,
-            AddressLookupResult::NoData
+            AddressLookupResult::NoData(_)
         ));
         assert!(matches!(
             resolver.lookup_ipv4_result("nodata.example").await,
@@ -3674,46 +3969,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn clamp_ttl_table_driven() {
-        // (label, raw TTL, expected clamped TTL) — MIN_TTL 10s, MAX_TTL 3600s.
-        let cases: [(&str, Duration, Duration); 4] = [
-            ("zero returns min", Duration::ZERO, Duration::from_secs(10)),
-            (
-                "below min returns min",
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-            (
-                "in range returns raw",
-                Duration::from_secs(120),
-                Duration::from_secs(120),
-            ),
-            (
-                "above max returns max",
-                Duration::from_secs(99_999),
-                Duration::from_secs(3600),
-            ),
-        ];
-
-        // Collect instead of asserting inline so every case runs and all
-        // mismatches are reported in one failure.
-        let mut failures: Vec<String> = Vec::new();
-        for (label, raw, expected) in cases {
-            let got = clamp_ttl(raw);
-            if got != expected {
-                failures.push(format!(
-                    "{label}: clamp_ttl({raw:?}) = {got:?}, expected {expected:?}"
-                ));
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "clamp_ttl cases failed:\n{}",
-            failures.join("\n")
-        );
-    }
-
     #[tokio::test]
     async fn inflight_entry_cleared_after_lookup_miss() {
         let hosts: DomainTrie<HostEntry> = DomainTrie::new();
@@ -4053,6 +4308,21 @@ mod tests {
         assert!(r_off.lookup_hosts_all("example.test").is_none());
     }
 
+    // `fallback-filter.geosite` matchers gate exactly like `domain`.
+    #[test]
+    fn fallback_filter_domain_matchers_gate() {
+        let ff = FallbackFilter {
+            geoip_enabled: false,
+            geoip_code: "CN".to_string(),
+            ipcidr: vec![],
+            domain: DomainTrie::new(),
+            domain_matchers: vec![Arc::new(|host: &str| host.ends_with(".cn.test"))],
+            geoip_reader: None,
+        };
+        assert!(ff.domain_gated("a.cn.test"));
+        assert!(!ff.domain_gated("a.com"));
+    }
+
     // fallback-filter domain gate skips primary and returns None when no fallback.
     // Upstream: dns/resolver.go::ipWithFallback. NOT primary-then-discard — skip entirely.
     #[tokio::test]
@@ -4064,6 +4334,7 @@ mod tests {
             geoip_code: "CN".to_string(),
             ipcidr: vec![],
             domain: domain_trie,
+            domain_matchers: Vec::new(),
             geoip_reader: None,
         };
         let hosts = DomainTrie::new();
@@ -4088,12 +4359,33 @@ mod tests {
             geoip_code: "CN".to_string(),
             ipcidr: vec![cidr],
             domain: DomainTrie::new(),
+            domain_matchers: Vec::new(),
             geoip_reader: None,
         };
         let bogon: IpAddr = "240.1.2.3".parse().unwrap();
         let clean: IpAddr = "8.8.8.8".parse().unwrap();
         assert!(ff.ip_gated(&[bogon]), "bogon IP must be gated");
         assert!(!ff.ip_gated(&[clean]), "clean IP must not be gated");
+    }
+
+    #[test]
+    fn fallback_filter_geoip_lan_parity() {
+        let ff = FallbackFilter {
+            geoip_enabled: true,
+            geoip_code: "LAN".into(),
+            ipcidr: vec![],
+            domain: DomainTrie::new(),
+            domain_matchers: Vec::new(),
+            geoip_reader: None,
+        };
+        let lan_v4: IpAddr = "192.168.1.1".parse().unwrap();
+        let loopback_v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let lan_v6: IpAddr = "fc00::1".parse().unwrap();
+        let public_v4: IpAddr = "8.8.8.8".parse().unwrap();
+        assert!(!ff.ip_gated(&[lan_v4]), "private IPv4 is LAN");
+        assert!(!ff.ip_gated(&[loopback_v4]), "loopback IPv4 is LAN");
+        assert!(!ff.ip_gated(&[lan_v6]), "ULA IPv6 is LAN");
+        assert!(ff.ip_gated(&[public_v4]), "public IPv4 is not LAN");
     }
 
     /// A `PolicyEntry` with `n` dummy upstream clients — `nameservers.len()`
@@ -4376,17 +4668,17 @@ mod tests {
         assert_eq!(resolver.resolve_ips("missing.example").await.unwrap(), None);
         assert!(matches!(
             resolver.lookup_ipv4_result("missing.example").await,
-            AddressLookupResult::NxDomain
+            AddressLookupResult::NxDomain(_)
         ));
         // v6 NXDOMAIN is cached from the parallel A+AAAA query — both
         // families return NXDOMAIN and are cached per-family.
         assert!(matches!(
             resolver.lookup_ipv6_result("missing.example").await,
-            AddressLookupResult::NxDomain
+            AddressLookupResult::NxDomain(_)
         ));
         assert!(matches!(
             resolver.lookup_ipv4_result("missing.example").await,
-            AddressLookupResult::NxDomain
+            AddressLookupResult::NxDomain(_)
         ));
         // Both A and AAAA were queried once (parallel dual-stack path);
         // subsequent lookups are served from cache.
@@ -4530,6 +4822,7 @@ mod tests {
                 geoip_code: String::new(),
                 ipcidr: vec![],
                 domain,
+                domain_matchers: Vec::new(),
                 geoip_reader: None,
             });
             resolver.pipeline_inner(host, QueryFamilies::IPV4).await;
@@ -4581,6 +4874,7 @@ mod tests {
                 // must discard it, exclusive must not.
                 ipcidr: vec!["10.0.0.0/8".parse().unwrap()],
                 domain: DomainTrie::new(),
+                domain_matchers: Vec::new(),
                 geoip_reader: None,
             });
             let (set, err) = resolver.pipeline_inner(host, QueryFamilies::IPV4).await;

@@ -82,9 +82,16 @@ impl Transport for H2Layer {
         // Build and validate the request before opening the h2 connection.
         // Invalid config should fail deterministically instead of depending on
         // whether a peer is available to complete the h2 handshake.
+        // upstream: transport/vmess/h2.go — PUT + Accept-Encoding: identity.
+        let path: std::borrow::Cow<'_, str> = if self.config.path.starts_with('/') {
+            std::borrow::Cow::Borrowed(&self.config.path)
+        } else {
+            std::borrow::Cow::Owned(format!("/{}", self.config.path))
+        };
         let request = http::Request::builder()
-            .method(http::Method::POST)
-            .uri(format!("http://{}{}", host, self.config.path))
+            .method(http::Method::PUT)
+            .uri(format!("http://{host}{path}"))
+            .header(http::header::ACCEPT_ENCODING, "identity")
             .body(())
             .map_err(|e| TransportError::Config(format!("h2: invalid request config: {e}")))?;
 

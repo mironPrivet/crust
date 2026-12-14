@@ -990,7 +990,7 @@ async fn run_xudp_flow(
         );
         let conn: Arc<dyn ProxyPacketConn> = Arc::from(
             inner
-                .dial_udp(proxy.as_ref(), &metadata)
+                .dial_udp_tracked(proxy.as_ref(), &metadata, &rule_name, &rule_payload)
                 .await
                 .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
         );

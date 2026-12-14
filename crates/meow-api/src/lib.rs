@@ -4,8 +4,10 @@
 //! plus the built-in web dashboard.
 
 pub mod cors;
+mod dns_query;
 pub mod doctor;
 pub mod endpoint;
+pub mod inbound;
 pub mod log_stream;
 mod logbook;
 pub mod routes;
@@ -358,9 +360,17 @@ impl ApiServer {
                 provider_dialer_registry,
                 ntp_reconcile,
                 listener_gate: None,
+                inbound: Default::default(),
                 cors,
             }),
         }
+    }
+
+    /// The live inbound control the embedder installs its bound ports and
+    /// rebind hook into (`PATCH /configs` port / allow-lan / bind-address /
+    /// lan-ACL / skip-auth keys act through it).
+    pub fn inbound_control(&self) -> Arc<inbound::InboundControl> {
+        Arc::clone(&self.state.inbound)
     }
 
     /// A fresh router over the shared state — one per configured endpoint

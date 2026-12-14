@@ -21,6 +21,17 @@ fall into two classes:
   These surface as `WARN` log lines, never errors — a verbatim mihomo
   config keeps loading.
 
+## Repairs (owner decision, CF-05..CF-08)
+
+Class A defects that are typo-level, or that Go mihomo accepts, no longer stop the
+daemon: the document is repaired **in memory** and each repair is logged at `WARN` as
+`config repaired: ...`. `-t` lists them and exits 0, `PUT /configs` accepts the
+candidate with the usual status, the file is never rewritten. See the repair table in
+`website/guide/configuration.md` and `crates/meow-config/src/{repair,rule_repair}.rs`.
+`strict: true` is the opt-in that keeps the original hard errors (the repair pass is
+skipped). Hardening that protects the process (control bytes, sizes, depth) is not
+repaired.
+
 ## Unknown keys
 
 Any key the typed schema does not model is a Class B defect (issue

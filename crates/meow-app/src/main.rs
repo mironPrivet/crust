@@ -621,6 +621,19 @@ fn run_application_inner(
                 feature = "listener-vless"
             ))]
             ensure_listener_construction_valid(&config)?;
+            // Owner decision (CF-05..08): a repairable config passes `-t`
+            // with exit 0; the in-memory repairs are listed so the
+            // operator can fix the file. The file itself is never rewritten.
+            let repairs = meow_config::repair::take_repairs();
+            if !repairs.is_empty() {
+                eprintln!(
+                    "{} config repair(s) applied in memory (the file is unchanged):",
+                    repairs.len()
+                );
+                for r in &repairs {
+                    eprintln!("config repaired: {r}");
+                }
+            }
             if args.config_string.is_some() {
                 info!("Configuration test passed (--config-string)");
             } else {
@@ -2042,6 +2055,13 @@ async fn run(
     // them cleanly (releasing FirewallGuard, WireGuardListenerGuard, and every
     // listener's JoinSet with zero leaked Tokio tasks).
     let mut listener_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    // The top-level `port`/`socks-port`/`mixed-port` shorthands are owned by
+    // `DefaultInbounds` so `PATCH /configs` can rebind them (mihomo
+    // `ReCreateHTTP`/`ReCreateSocks`/`ReCreateMixed`); `redir`/`tproxy`
+    // only report their bound port.
+    let mut default_slots: [InboundSlot; 3] = Default::default();
+    let mut default_fixed_ports = [0u16; 2];
+    let mut default_max_conns = 256usize;
     for nl in &mut named_listeners {
         // A named `type: tun` owns no socket — skip the bind entirely
         // (`""` is not a bindable address). It spawns here like every
@@ -2101,9 +2121,18 @@ async fn run(
                     }
                     let bound = socket.local_addr().unwrap_or(addr);
                     nl.port = bound.port();
+                    // `type: http` / `type: socks` are single-protocol like
+                    // mihomo's; only `mixed` sniffs the first byte.
+                    let protocols = match &nl.spec {
+                        ListenerSpec::Http => meow_listener::ListenerProtocols::Http,
+                        ListenerSpec::Socks5 => meow_listener::ListenerProtocols::Socks,
+                        _ => meow_listener::ListenerProtocols::Mixed,
+                    };
                     let listener = MixedListener::new(tunnel.clone(), bound, nl.name.clone())
+                        .with_protocols(protocols)
                         .with_sniffer(Arc::clone(&sniffer_runtime))
                         .with_auth(Arc::clone(&auth))
+                        .with_users(nl.users.clone())
                         .with_lan_acl(Arc::clone(&config.listeners.lan_acl))
                         .with_max_connections(nl.max_connections)
                         .with_tcp_keepalive(config.listeners.tcp_keepalive)
@@ -2112,11 +2141,27 @@ async fn run(
                         // association inside the listener — its mark cannot
                         // come from the listen socket's inheritance.
                         .with_routing_mark(nl.routing_mark);
-                    listener_tasks.push(tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
                         if let Err(e) = listener.run_on(socket).await {
                             error!("Listener error: {}", e);
                         }
-                    }));
+                    });
+                    let slot = match nl.name.as_str() {
+                        "DEFAULT-HTTP" => Some(0),
+                        "DEFAULT-SOCKS" => Some(1),
+                        "DEFAULT-MIXED" => Some(2),
+                        _ => None,
+                    };
+                    if let Some(i) = slot {
+                        default_max_conns = nl.max_connections;
+                        default_slots[i] = InboundSlot {
+                            task: Some(handle),
+                            key: Some(format!("{}:{}", nl.listen, nl.port)),
+                            port: nl.port,
+                        };
+                    } else {
+                        listener_tasks.push(handle);
+                    }
                 }
                 #[cfg(not(feature = "listener-mixed"))]
                 tracing::warn!(
@@ -2171,6 +2216,11 @@ async fn run(
                             continue;
                         }
                     };
+                    match nl.name.as_str() {
+                        "DEFAULT-REDIR" => default_fixed_ports[0] = nl.port,
+                        "DEFAULT-TPROXY" => default_fixed_ports[1] = nl.port,
+                        _ => {}
+                    }
                     listener_tasks.push(tokio::spawn(async move {
                         if let Err(e) = listener.run_on(socket).await {
                             error!("TProxy listener error: {}", e);
@@ -2506,7 +2556,7 @@ async fn run(
         .max_connections
         .unwrap_or(meow_listener::tunnel::DEFAULT_MAX_CONNECTIONS);
     for (idx, tf) in config.tunnels.iter().enumerate() {
-        let name = format!("tunnel-{idx}");
+        let name = tf.name.clone().unwrap_or_else(|| format!("tunnel-{idx}"));
         let spec = meow_listener::TunnelForwardListener::new(
             tf.tcp,
             tf.udp,
@@ -2585,6 +2635,17 @@ async fn run(
     if let Some(ref tls_addr) = config.api.external_controller_tls {
         warn!("external-controller-tls '{tls_addr}' ignored — the HTTPS controller is not compiled into this build (feature 'api-tls')");
     }
+    let inbounds = Arc::new(DefaultInbounds {
+        tunnel: tunnel.clone(),
+        sniffer: Arc::clone(&sniffer_runtime),
+        auth: Arc::clone(&auth),
+        lan_acl: Arc::clone(&config.listeners.lan_acl),
+        keepalive: config.listeners.tcp_keepalive,
+        max_connections: default_max_conns,
+        fixed_ports: default_fixed_ports,
+        slots: tokio::sync::Mutex::new(std::mem::take(&mut default_slots)),
+    });
+    let default_inbounds = inbounds;
     if api_endpoint_servable(&config.api) {
         // `external-ui-url` auto-download is gated behind the optional
         // `external-ui-download` feature (it pulls in the `zip` crate, against
@@ -2637,6 +2698,35 @@ async fn run(
                 Arc::new(move |cfg| supervisor.reconcile(cfg)) as meow_api::routes::NtpReconcile
             }),
         ));
+        {
+            let raw = raw_config.read();
+            let allow_lan = raw.allow_lan.unwrap_or(false);
+            let ports = default_inbounds.ports_now();
+            let rebind: meow_api::inbound::Rebind = {
+                let inbounds = Arc::clone(&default_inbounds);
+                Arc::new(move |want| {
+                    let inbounds = Arc::clone(&inbounds);
+                    Box::pin(async move { inbounds.rebind(want).await })
+                })
+            };
+            let prefixes = |p: &Option<Vec<String>>| p.clone().filter(|l| !l.is_empty());
+            api_server.inbound_control().install(
+                meow_api::inbound::InboundLive {
+                    ports,
+                    allow_lan,
+                    bind_address: raw.bind_address.clone().unwrap_or_else(|| "*".to_string()),
+                    lan_allowed: raw
+                        .lan_allowed_ips
+                        .clone()
+                        .unwrap_or_else(|| vec!["0.0.0.0/0".to_string(), "::/0".to_string()]),
+                    lan_disallowed: prefixes(&raw.lan_disallowed_ips),
+                    skip_auth: prefixes(&raw.skip_auth_prefixes),
+                },
+                Some(rebind),
+                Arc::clone(&config.listeners.lan_acl),
+                Arc::clone(&auth),
+            );
+        }
         // Every configured endpoint attempts its own bind: the plain TCP
         // controller stays startup-fatal (issue #641), while the TLS/unix/
         // pipe listeners are best-effort — a bad one is logged and skipped
@@ -2868,6 +2958,7 @@ async fn run(
     for task in listener_tasks {
         let _ = task.await;
     }
+    default_inbounds.shutdown().await;
     // Tear down any active TUN listener (top-level or named) and await its
     // lwIP/route teardown before process exit.
     let tun_handle = tunnel.inner().tun_handle.write().take();
@@ -2916,6 +3007,170 @@ fn publish_controller(
               path compiles — --no-default-features makes every call site \
               cfg'd out"
 )]
+/// One top-level shorthand inbound (`port` / `socks-port` / `mixed-port`).
+#[derive(Default)]
+struct InboundSlot {
+    task: Option<tokio::task::JoinHandle<()>>,
+    /// `listen:port` the running listener was bound with (mihomo's
+    /// `RawAddress`): an unchanged address keeps the listener.
+    key: Option<String>,
+    port: u16,
+}
+
+/// The `port` / `socks-port` / `mixed-port` shorthand listeners, owned here
+/// so `PATCH /configs` can re-create them like mihomo's `ReCreateHTTP`,
+/// `ReCreateSocks` and `ReCreateMixed`. `redir`/`tproxy` are fixed at
+/// startup and only reported.
+struct DefaultInbounds {
+    // Only read by the `listener-mixed` rebind path.
+    #[allow(dead_code)]
+    tunnel: Tunnel,
+    #[allow(dead_code)]
+    sniffer: Arc<SnifferRuntime>,
+    #[allow(dead_code)]
+    auth: Arc<meow_common::AuthConfig>,
+    #[allow(dead_code)]
+    lan_acl: Arc<meow_common::LanAcl>,
+    #[allow(dead_code)]
+    keepalive: meow_common::TcpKeepaliveConfig,
+    #[allow(dead_code)]
+    max_connections: usize,
+    /// Bound `redir-port`, `tproxy-port` (0 = none).
+    fixed_ports: [u16; 2],
+    /// `[http, socks, mixed]`.
+    slots: tokio::sync::Mutex<[InboundSlot; 3]>,
+}
+
+/// mihomo's `genAddr`: the address a shorthand listener binds under the
+/// requested `allow-lan` / `bind-address`.
+fn default_inbound_listen(bind_address: &str, allow_lan: bool) -> String {
+    if !allow_lan {
+        return "127.0.0.1".to_string();
+    }
+    match bind_address {
+        "*" | "" => "0.0.0.0".to_string(),
+        other => other.to_string(),
+    }
+}
+
+impl DefaultInbounds {
+    fn ports_now(&self) -> meow_api::inbound::InboundPorts {
+        let slots = self.slots.try_lock();
+        let port = |i: usize| slots.as_ref().map_or(0, |s| s[i].port);
+        meow_api::inbound::InboundPorts {
+            http: port(0),
+            socks: port(1),
+            redir: self.fixed_ports[0],
+            tproxy: self.fixed_ports[1],
+            mixed: port(2),
+        }
+    }
+
+    async fn shutdown(&self) {
+        let mut slots = self.slots.lock().await;
+        for slot in slots.iter_mut() {
+            if let Some(task) = slot.task.take() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+
+    /// Reconcile the three shorthand listeners with `want` the way
+    /// mihomo's `ReCreate*` do: an unchanged address keeps the listener;
+    /// otherwise the old one is closed first, port `0` leaves it off, and
+    /// a bind failure is logged and leaves it off.
+    async fn rebind(
+        &self,
+        want: meow_api::inbound::InboundWant,
+    ) -> meow_api::inbound::InboundPorts {
+        let listen = default_inbound_listen(&want.bind_address, want.allow_lan);
+        let mut slots = self.slots.lock().await;
+        let wanted = [
+            (
+                "DEFAULT-HTTP",
+                want.http,
+                meow_listener::ListenerProtocols::Http,
+            ),
+            (
+                "DEFAULT-SOCKS",
+                want.socks,
+                meow_listener::ListenerProtocols::Socks,
+            ),
+            (
+                "DEFAULT-MIXED",
+                want.mixed,
+                meow_listener::ListenerProtocols::Mixed,
+            ),
+        ];
+        for (i, (name, port, protocols)) in wanted.into_iter().enumerate() {
+            let key = format!("{listen}:{port}");
+            let slot = &mut slots[i];
+            if slot.task.is_some() && slot.key.as_deref() == Some(key.as_str()) {
+                continue;
+            }
+            if let Some(task) = slot.task.take() {
+                task.abort();
+                let _ = task.await;
+            }
+            *slot = InboundSlot::default();
+            if port == 0 {
+                continue;
+            }
+            #[cfg(feature = "listener-mixed")]
+            {
+                let bound = self.spawn_one(name, &listen, port, protocols).await;
+                match bound {
+                    Ok((task, port)) => {
+                        *slot = InboundSlot {
+                            task: Some(task),
+                            key: Some(key),
+                            port,
+                        };
+                    }
+                    Err(e) => listener_failed(name, &e),
+                }
+            }
+            #[cfg(not(feature = "listener-mixed"))]
+            {
+                let _ = (name, protocols);
+                warn!("listener '{name}': requires feature 'listener-mixed'");
+            }
+        }
+        drop(slots);
+        self.ports_now()
+    }
+
+    #[cfg(feature = "listener-mixed")]
+    async fn spawn_one(
+        &self,
+        name: &str,
+        listen: &str,
+        port: i64,
+        protocols: meow_listener::ListenerProtocols,
+    ) -> std::result::Result<(tokio::task::JoinHandle<()>, u16), String> {
+        let port = u16::try_from(port).map_err(|_| format!("invalid port {port}"))?;
+        let addr = bind_socket_addr(listen, port).map_err(|e| e.to_string())?;
+        let socket = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("bind {addr} failed: {e}"))?;
+        let bound = socket.local_addr().unwrap_or(addr);
+        let listener = MixedListener::new(self.tunnel.clone(), bound, name.to_string())
+            .with_protocols(protocols)
+            .with_sniffer(Arc::clone(&self.sniffer))
+            .with_auth(Arc::clone(&self.auth))
+            .with_lan_acl(Arc::clone(&self.lan_acl))
+            .with_max_connections(self.max_connections)
+            .with_tcp_keepalive(self.keepalive);
+        let task = tokio::spawn(async move {
+            if let Err(e) = listener.run_on(socket).await {
+                error!("Listener error: {}", e);
+            }
+        });
+        Ok((task, bound.port()))
+    }
+}
+
 fn listener_failed(name: &str, message: &str) {
     error!("listener '{name}': {message}");
     meow_common::logbook::event(
@@ -3724,6 +3979,7 @@ mod tests {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            users: None,
         }];
         let err = meow_api::ensure_listeners_supported(&named, without_shadowsocks)
             .expect_err("ss listener must fail on a feature-less build");
@@ -3750,6 +4006,7 @@ mod tests {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            users: None,
         }];
         let err = meow_api::ensure_listeners_supported(&named, without_anytls)
             .expect_err("anytls listener must fail on a feature-less build");

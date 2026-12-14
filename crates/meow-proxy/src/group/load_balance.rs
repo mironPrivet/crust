@@ -4,10 +4,11 @@ use meow_common::{
     ProviderSlot, Proxy, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
 };
 use smol_str::SmolStr;
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::{DialFailureTracker, UsageTracker};
 
@@ -32,6 +33,9 @@ pub struct LoadBalanceGroup {
     provider_slots: Vec<ProviderSlot>,
     strategy: LbStrategy,
     counter: AtomicUsize,
+    /// `sticky-sessions` memory: key -> (member index, expiry). Go keeps a
+    /// 1000-entry LRU with a 10 minute age (`strategyStickySessions`).
+    sticky: Mutex<HashMap<u64, (usize, Instant)>>,
     /// Group health-check `url:` (upstream `TestUrl`) — pick-time member
     /// eligibility is `alive_for_url(test_url)`, and the sweep/API read it
     /// via `Proxy::test_url`.
@@ -46,6 +50,10 @@ pub struct LoadBalanceGroup {
     /// members too via `member_proxies()` (issue #543).
     dial_failures: DialFailureTracker,
     chain_health: Arc<ChainHealth>,
+    /// `proxies:` entries the group's `exclude-filter` / `exclude-type`
+    /// dropped: not members, but still probed by the group's health check
+    /// ([`ProxyAdapter::sweep_proxies`]).
+    probe_only: Vec<Arc<dyn Proxy>>,
 }
 
 impl LoadBalanceGroup {
@@ -65,6 +73,7 @@ impl LoadBalanceGroup {
             provider_slots: slots,
             strategy,
             counter: AtomicUsize::new(0),
+            sticky: Mutex::new(HashMap::new()),
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             expected_status: String::new(),
             health: ProxyHealth::new(),
@@ -72,6 +81,7 @@ impl LoadBalanceGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::default(),
+            probe_only: Vec::new(),
         }
     }
 
@@ -118,10 +128,14 @@ impl LoadBalanceGroup {
     }
 
     /// Smallest positive delay across alive members (0 = none measured).
-    fn min_alive_delay(&self, mut delay: impl FnMut(&Arc<dyn Proxy>) -> u16) -> u16 {
+    fn min_alive_delay(
+        &self,
+        mut is_alive: impl FnMut(&Arc<dyn Proxy>) -> bool,
+        mut delay: impl FnMut(&Arc<dyn Proxy>) -> u16,
+    ) -> u16 {
         let mut best = 0u16;
         self.for_each_member(|p| {
-            if p.alive() {
+            if is_alive(p) {
                 let d = delay(p);
                 if d > 0 && (best == 0 || d < best) {
                     best = d;
@@ -147,6 +161,14 @@ impl LoadBalanceGroup {
     #[must_use]
     pub fn with_expected_status(mut self, expected_status: String) -> Self {
         self.expected_status = expected_status;
+        self
+    }
+
+    /// Attach the `proxies:` entries the group's `exclude-filter` /
+    /// `exclude-type` dropped, which its health check still probes.
+    #[must_use]
+    pub fn with_probe_only(mut self, dropped: Vec<Arc<dyn Proxy>>) -> Self {
+        self.probe_only = dropped;
         self
     }
 
@@ -185,8 +207,22 @@ impl LoadBalanceGroup {
     /// (count eligible, then re-walk under fresh slot read-guards) could
     /// observe a member death or a provider-slot swap between passes and
     /// shift the pick or yield `None` for one dial (issue #621).
+    ///
+    /// Like mihomo, a TCP pick with no alive member still answers the
+    /// group's FIRST member (`return proxies[0]` in every strategy), so
+    /// the flow is dialed (and fails there) rather than refused here.
     fn pick(&self, metadata: &Metadata, udp_only: bool, advance: bool) -> Option<Arc<dyn Proxy>> {
         self.pick_excluding(metadata, udp_only, advance, &[])
+            .or_else(|| {
+                if udp_only {
+                    return None;
+                }
+                if self.provider_slots.is_empty() {
+                    self.static_proxies.first().cloned()
+                } else {
+                    self.member_proxies().and_then(|m| m.into_iter().next())
+                }
+            })
     }
 
     /// The TCP pick, or for a `dialer-proxy` front hop the strategy's pick
@@ -221,7 +257,13 @@ impl LoadBalanceGroup {
         let usable = |p: &Arc<dyn Proxy>| {
             self.eligible(p, udp_only) && !blocked.iter().any(|(name, _)| name == p.name())
         };
-        let members = self.member_proxies().unwrap_or_default();
+        let owned_members;
+        let members: &[Arc<dyn Proxy>] = if self.provider_slots.is_empty() {
+            &self.static_proxies
+        } else {
+            owned_members = self.member_proxies().unwrap_or_default();
+            &owned_members
+        };
         // Prefer healthy (non-overloaded, non-draining, non-degraded) members
         // when at least one healthy usable alternative exists; if all usable
         // members are degraded/overloaded, keep routing across all of them.
@@ -252,21 +294,15 @@ impl LoadBalanceGroup {
                 };
                 Some(Arc::clone(eligible[c % eligible.len()]))
             }
-            LbStrategy::ConsistentHashing | LbStrategy::StickySessions => {
+            LbStrategy::ConsistentHashing => {
                 // mihomo `strategyConsistentHashing`: jump-hash the
                 // destination key over the FULL member list; on an
                 // ineligible member retry with the incremented hash, up
-                // to five times, then fall back to a linear scan
-                // (adapter/outbound/loadbalance.go).
+                // to five times, then fall back to a linear scan.
                 if members.is_empty() {
                     return None;
                 }
-                let mut key = if matches!(self.strategy, LbStrategy::StickySessions) {
-                    let src = metadata.src_ip.map(|i| i.to_string()).unwrap_or_default();
-                    fnv1a64(format!("{src}|{}", get_key(metadata)).as_bytes())
-                } else {
-                    fnv1a64(get_key(metadata).as_bytes())
-                };
+                let mut key = fnv1a64(get_key(metadata).as_bytes());
                 for _ in 0..5 {
                     let idx = jump_hash(key, members.len()) as usize;
                     let p = &members[idx];
@@ -277,8 +313,69 @@ impl LoadBalanceGroup {
                 }
                 members.iter().find(|p| preferred(p)).map(Arc::clone)
             }
+            LbStrategy::StickySessions => {
+                // mihomo `strategyStickySessions`: key = src IP + dst key;
+                // a remembered index (10 min, 1000 entries) is reused
+                // while its member is alive, otherwise a time-salted jump
+                // hash picks; at most 4 tries, then member 0 is
+                // remembered and returned. No linear scan, unlike CH.
+                if members.is_empty() {
+                    return None;
+                }
+                let src = metadata.src_ip.map(|i| i.to_string()).unwrap_or_default();
+                let key = fnv1a64(format!("{src}{}", get_key(metadata)).as_bytes());
+                let now = Instant::now();
+                let salted = || {
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos() as u64);
+                    jump_hash(key.wrapping_add(nanos), members.len()) as usize
+                };
+                let mut cache = self.sticky.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let cached = cache
+                    .get(&key)
+                    .filter(|(_, exp)| *exp > now)
+                    .map(|(idx, _)| *idx);
+                let has = cached.is_some();
+                let idx = match cached {
+                    Some(i) if i < members.len() => i,
+                    _ => salted(),
+                };
+                let mut now_idx = idx;
+                for _ in 1..5 {
+                    if preferred(&members[now_idx]) {
+                        if !has || now_idx != idx {
+                            sticky_store(&mut cache, key, now_idx, now);
+                        }
+                        return Some(Arc::clone(&members[now_idx]));
+                    }
+                    now_idx = salted();
+                }
+                sticky_store(&mut cache, key, 0, now);
+                None
+            }
         }
     }
+}
+
+/// Insert into the sticky memory, dropping expired entries and, past the
+/// 1000-entry cap, the entry closest to expiry (Go's LRU capacity).
+fn sticky_store(cache: &mut HashMap<u64, (usize, Instant)>, key: u64, idx: usize, now: Instant) {
+    const CAP: usize = 1000;
+    const TTL: Duration = Duration::from_secs(600);
+    if cache.len() >= CAP && !cache.contains_key(&key) {
+        cache.retain(|_, (_, exp)| *exp > now);
+        if cache.len() >= CAP {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (_, exp))| *exp)
+                .map(|(k, _)| *k)
+            {
+                cache.remove(&oldest);
+            }
+        }
+    }
+    cache.insert(key, (idx, now + TTL));
 }
 
 /// mihomo `getKey`: the consistent-hashing key derives from the
@@ -392,7 +489,7 @@ impl ProxyAdapter for LoadBalanceGroup {
         // either — otherwise an empty `select_udp` would surface as
         // NoProxyAvailable (a real failure) instead of the capability
         // refusal it is.
-        self.any_member(|p| self.eligible(p, true))
+        !self.display.disable_udp && self.any_member(|p| self.eligible(p, true))
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
@@ -474,11 +571,11 @@ impl Proxy for LoadBalanceGroup {
     }
 
     fn last_delay(&self) -> u16 {
-        self.min_alive_delay(|p| p.last_delay())
+        self.min_alive_delay(|p| p.alive(), |p| p.last_delay())
     }
 
     fn last_delay_for_url(&self, url: &str) -> u16 {
-        self.min_alive_delay(|p| p.last_delay_for_url(url))
+        self.min_alive_delay(|p| p.alive_for_url(url), |p| p.last_delay_for_url(url))
     }
 
     fn delay_history(&self) -> Vec<DelayHistory> {
@@ -493,6 +590,12 @@ impl Proxy for LoadBalanceGroup {
             out.push(p.name().to_string());
             true
         });
+        Some(out)
+    }
+
+    fn sweep_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
+        let mut out = Proxy::member_proxies(self).unwrap_or_default();
+        out.extend(self.probe_only.iter().cloned());
         Some(out)
     }
 
@@ -768,6 +871,7 @@ mod tests {
             provider_slots: Vec::new(),
             strategy: LbStrategy::RoundRobin,
             counter: AtomicUsize::new(usize::MAX - 1),
+            sticky: Mutex::new(HashMap::new()),
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             expected_status: String::new(),
             health: ProxyHealth::new(),
@@ -775,6 +879,7 @@ mod tests {
             usage: super::UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::default(),
+            probe_only: Vec::new(),
         };
         let meta = meta_no_src();
         // Should not panic; indices are (usize::MAX-1)%4 and (usize::MAX)%4
@@ -977,28 +1082,63 @@ mod tests {
     // ─── C. All-dead and zero-proxy error paths ───────────────────────────────
 
     #[test]
-    fn all_proxies_dead_round_robin_returns_no_proxy_available() {
-        // upstream Go: returns the round-robin slot (a dead proxy). NOT here.
-        // ADR-0002 Class A.
-        let a = MockProxy::new("A");
-        let b = MockProxy::new("B");
-        a.set_alive(false);
-        b.set_alive(false);
-        let proxies: Vec<Arc<dyn Proxy>> = vec![a, b];
-        let group = make_rr(proxies);
-        assert!(group.select(&meta_no_src()).is_none());
+    fn all_proxies_dead_routes_to_first_member_like_go() {
+        // Go: every strategy ends in `return proxies[0]` when nothing is
+        // alive, so the flow is dialed through (and fails at) member 0.
+        for strategy in [
+            LbStrategy::RoundRobin,
+            LbStrategy::ConsistentHashing,
+            LbStrategy::StickySessions,
+        ] {
+            let a = MockProxy::new("A");
+            let b = MockProxy::new("B");
+            a.set_alive(false);
+            b.set_alive(false);
+            let proxies: Vec<Arc<dyn Proxy>> = vec![a, b];
+            let group = LoadBalanceGroup::new("lb", proxies, strategy);
+            assert_eq!(
+                group.select(&meta_dst_host("example.com")).unwrap().name(),
+                "A"
+            );
+        }
     }
 
     #[test]
-    fn all_proxies_dead_consistent_hashing_returns_no_proxy_available() {
-        // upstream Go panics with index out of bounds. NOT here — ADR-0002 Class A.
-        let a = MockProxy::new("A");
-        let b = MockProxy::new("B");
-        a.set_alive(false);
-        b.set_alive(false);
-        let proxies: Vec<Arc<dyn Proxy>> = vec![a, b];
+    fn sticky_sessions_keeps_the_member_per_client_and_destination() {
+        let proxies: Vec<Arc<dyn Proxy>> = (0..5)
+            .map(|i| MockProxy::new(&i.to_string()) as Arc<dyn Proxy>)
+            .collect();
+        let group = LoadBalanceGroup::new("lb", proxies, LbStrategy::StickySessions);
+        let mut meta = meta_dst_host("www.example.com");
+        meta.src_ip = Some("10.0.0.7".parse().unwrap());
+        let first = group.select(&meta).unwrap().name().to_string();
+        for _ in 0..20 {
+            assert_eq!(group.select(&meta).unwrap().name(), first);
+        }
+        // Another host of the same registrable domain shares the key.
+        let mut other = meta_dst_host("cdn.example.com");
+        other.src_ip = meta.src_ip;
+        assert_eq!(group.select(&other).unwrap().name(), first);
+    }
+
+    #[test]
+    fn absent_strategy_is_consistent_hashing_ordering() {
+        // Same host family -> same member regardless of call count.
+        let proxies: Vec<Arc<dyn Proxy>> = (0..3)
+            .map(|i| MockProxy::new(&i.to_string()) as Arc<dyn Proxy>)
+            .collect();
         let group = make_ch(proxies);
-        assert!(group.select(&meta_dst_host("example.com")).is_none());
+        let a = group
+            .select(&meta_dst_host("a.example.org"))
+            .unwrap()
+            .name()
+            .to_string();
+        let b = group
+            .select(&meta_dst_host("b.example.org"))
+            .unwrap()
+            .name()
+            .to_string();
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -1501,9 +1641,10 @@ mod tests {
         let _ = group.select(&meta);
         a_ref.set_alive(false);
         b_ref.set_alive(false);
-        assert!(
-            group.select(&meta).is_none(),
-            "all dead → None, not a dead pick"
+        assert_eq!(
+            group.select(&meta).unwrap().name(),
+            "P1",
+            "all dead → first member, like Go"
         );
         b_ref.set_alive(true);
         for _ in 0..3 {

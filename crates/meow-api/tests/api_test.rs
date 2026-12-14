@@ -98,6 +98,7 @@ fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<A
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     })
 }
@@ -141,6 +142,7 @@ fn test_state_with_route(raw: RawConfig, named: Vec<(&str, Arc<dyn Proxy>)>) -> 
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     })
 }
@@ -191,6 +193,7 @@ fn test_state_with_secret(secret: &str) -> Arc<AppState> {
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     })
 }
@@ -243,6 +246,7 @@ async fn listeners_endpoint_discloses_tproxy_firewall_mode() {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            users: None,
         },
         NamedListener {
             name: "mixed".into(),
@@ -252,6 +256,7 @@ async fn listeners_endpoint_discloses_tproxy_firewall_mode() {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            users: None,
         },
     ];
 
@@ -502,6 +507,7 @@ fn vless_reality_named_listener(
         max_connections: 256,
         route_override: None,
         routing_mark: None,
+        users: None,
     }
 }
 
@@ -859,6 +865,7 @@ async fn external_ui_serves_static_directory() {
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     });
     let app = create_router(state);
@@ -932,6 +939,7 @@ async fn external_ui_serves_nested_dashboard_subdir() {
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     });
     let app = create_router(state);
@@ -1099,7 +1107,6 @@ async fn state_with_file_providers(config: &str, providers: &[(&str, &str)]) -> 
 }
 
 /// A provider file of SOCKS5 nodes named `names`, all pointing at `server`.
-/// (`type: direct` would not do: a direct node always calls itself `DIRECT`.)
 fn socks5_nodes(names: &[&str], server: std::net::SocketAddr) -> String {
     use std::fmt::Write as _;
     let mut yaml = String::from("proxies:\n");
@@ -1211,19 +1218,17 @@ async fn provider_members_carry_provider_name() {
         serde_json::json!(["home", "hk-01", "jp-01"])
     );
 
-    // A provider node resolves on `/proxies/{name}` too, naming its provider.
+    // A provider node is not a route-table entry: mihomo's
+    // `/proxies/{name}` answers 404 for it.
     let (status, node) = get_json(&state, "/proxies/hk-01").await;
-    assert_eq!(status, StatusCode::OK, "{node}");
-    assert_eq!(node["name"], "hk-01");
-    assert_eq!(node["provider-name"], "airport");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{node}");
     let (_, home) = get_json(&state, "/proxies/home").await;
     assert_eq!(home["provider-name"], "");
 }
 
-/// `GET /proxies/{name}/delay` used to 404 for a provider node, so a client
-/// probing each member of a `use:` group there saw every provider node as
-/// down. It now probes the provider's own adapter, the same one
-/// `/providers/proxies/{provider}/{name}/healthcheck` probes.
+/// A provider node is probed under its provider, as mihomo has it —
+/// `/proxies/{name}/delay` is a 404 for it. The probe goes to the
+/// provider's own adapter.
 #[tokio::test]
 async fn provider_member_delay_resolves_through_proxies_route() {
     let nodes = socks5_nodes(&["hk-01"], spawn_socks5_relay().await);
@@ -1234,6 +1239,12 @@ async fn provider_member_delay_resolves_through_proxies_route() {
     let (status, body) = get_json(
         &state,
         &format!("/proxies/hk-01/delay?url={url}&timeout=5000"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = get_json(
+        &state,
+        &format!("/providers/proxies/airport/hk-01/healthcheck?url={url}&timeout=5000"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1265,7 +1276,7 @@ async fn provider_member_delay_resolves_through_proxies_route() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["message"], "resource not found");
+    assert_eq!(body["message"], "Resource not found");
 }
 
 /// Names the route table and the providers share resolve the way groups
@@ -1297,9 +1308,12 @@ rules: ['MATCH,PROXY']
     let (status, twin) = get_json(&state, "/proxies/twin").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(twin["provider-name"], "", "the inline proxy wins");
-    let (status, shared) = get_json(&state, "/proxies/shared").await;
+    // Provider nodes are not route-table entries.
+    let (status, _) = get_json(&state, "/proxies/shared").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, shared) = get_json(&state, "/providers/proxies/alpha/shared").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(shared["provider-name"], "alpha", "first provider by name");
+    assert_eq!(shared["provider-name"], "alpha");
     let (status, beta) = get_json(&state, "/providers/proxies/beta/shared").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(beta["provider-name"], "beta");
@@ -1426,6 +1440,580 @@ rules: ['MATCH,DIRECT']
         assert_eq!(status, StatusCode::OK, "{path}");
         assert_eq!(group["hidden"], true, "{path}");
         assert_eq!(group["icon"], "https://example.com/hk.png", "{path}");
+    }
+}
+
+/// API-03/04: the `/proxies`, `/group` and `/providers/proxies` JSON carries
+/// the key set mihomo's `Proxy.MarshalJSON` emits, with the same types.
+#[tokio::test]
+async fn proxy_json_has_mihomo_key_set() {
+    let raw: RawConfig = serde_saphyr::from_str(
+        r#"
+mode: rule
+proxies:
+  - {name: n1, type: direct}
+proxy-groups:
+  - {name: sel, type: select, proxies: [n1]}
+  - {name: ut, type: url-test, proxies: [n1], url: "http://127.0.0.1:1/x"}
+rules: ['MATCH,sel']
+"#,
+    )
+    .unwrap();
+    let state = test_state(raw);
+    let (_, all) = get_json(&state, "/proxies").await;
+    let keys = |v: &serde_json::Value| -> std::collections::BTreeSet<String> {
+        v.as_object().unwrap().keys().cloned().collect()
+    };
+    let common = [
+        "alive",
+        "dialer-proxy",
+        "extra",
+        "history",
+        "interface",
+        "mptcp",
+        "name",
+        "provider-name",
+        "routing-mark",
+        "smux",
+        "tfo",
+        "type",
+        "udp",
+        "uot",
+        "xudp",
+    ];
+    let leaf: std::collections::BTreeSet<String> = common
+        .iter()
+        .chain(&["id"])
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(keys(&all["proxies"]["n1"]), leaf);
+    assert_eq!(keys(&all["proxies"]["DIRECT"]), leaf);
+    assert_eq!(all["proxies"]["n1"]["routing-mark"], 0);
+    assert_eq!(all["proxies"]["n1"]["extra"], serde_json::json!({}));
+    assert!(all["proxies"]["n1"]["id"].as_str().unwrap().len() == 36);
+
+    let mut sel: std::collections::BTreeSet<String> =
+        common.iter().map(ToString::to_string).collect();
+    sel.extend(["all", "now", "testUrl", "hidden", "icon", "emptyFallback"].map(String::from));
+    assert_eq!(keys(&all["proxies"]["sel"]), sel);
+    assert_eq!(all["proxies"]["sel"]["testUrl"], "");
+    assert_eq!(all["proxies"]["sel"]["emptyFallback"], "COMPATIBLE");
+    sel.extend(["fixed", "expectedStatus"].map(String::from));
+    assert_eq!(keys(&all["proxies"]["ut"]), sel);
+    assert_eq!(all["proxies"]["ut"]["expectedStatus"], "*");
+    assert!(all["proxies"]["ut"].get("delay").is_none());
+
+    // /group: a list of the same objects.
+    let (_, groups) = get_json(&state, "/group").await;
+    let list = groups["proxies"].as_array().unwrap();
+    assert!(list.iter().any(|g| g["name"] == "sel"));
+    assert!(list.iter().all(|g| g.get("all").is_some()));
+
+    // `default` pseudo-provider lists every outbound.
+    let (_, providers) = get_json(&state, "/providers/proxies").await;
+    let default = &providers["providers"]["default"];
+    assert_eq!(default["vehicleType"], "Compatible");
+    assert_eq!(default["type"], "Proxy");
+    assert_eq!(default["expectedStatus"], "*");
+    assert_eq!(default["testUrl"], "");
+    let names: Vec<&str> = default["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["DIRECT", "REJECT", "n1", "sel", "ut"]);
+    let (status, one) = get_json(&state, "/providers/proxies/default").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one["name"], "default");
+    // A group's own provider carries its health-check URL: mihomo fills in
+    // `C.DefaultTestURL` for a group that sets none.
+    assert_eq!(
+        providers["providers"]["sel"]["testUrl"],
+        "https://www.gstatic.com/generate_204"
+    );
+    let (_, one_sel) = get_json(&state, "/providers/proxies/sel").await;
+    assert_eq!(one_sel["testUrl"], "https://www.gstatic.com/generate_204");
+    let (status, one) = get_json(&state, "/providers/proxies/nope").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(one["message"], "Resource not found");
+}
+
+/// API-04: `GET /configs` carries mihomo's key set (`lan-allowed-ips`,
+/// `tun.stack`, `geox-url`, ...) with its null-vs-empty conventions, and
+/// nothing mihomo does not report is lost for the keys crust added.
+#[tokio::test]
+async fn get_configs_has_mihomo_key_set() {
+    let state = test_state(test_raw_config());
+    let json = get_configs_json(&state).await;
+    let go_keys = [
+        "port",
+        "socks-port",
+        "redir-port",
+        "tproxy-port",
+        "mixed-port",
+        "tun",
+        "tuic-server",
+        "ss-config",
+        "vmess-config",
+        "authentication",
+        "skip-auth-prefixes",
+        "lan-allowed-ips",
+        "lan-disallowed-ips",
+        "allow-lan",
+        "bind-address",
+        "inbound-tfo",
+        "inbound-mptcp",
+        "mode",
+        "unified-delay",
+        "log-level",
+        "ipv6",
+        "interface-name",
+        "routing-mark",
+        "geox-url",
+        "geo-auto-update",
+        "geo-update-interval",
+        "geodata-mode",
+        "geodata-loader",
+        "geosite-matcher",
+        "tcp-concurrent",
+        "find-process-mode",
+        "sniffing",
+        "global-ua",
+        "etag-support",
+        "keep-alive-idle",
+        "keep-alive-interval",
+        "disable-keep-alive",
+    ];
+    for key in go_keys {
+        assert!(json.get(key).is_some(), "missing {key}: {json}");
+    }
+    assert_eq!(json["skip-auth-prefixes"], serde_json::Value::Null);
+    assert_eq!(json["lan-disallowed-ips"], serde_json::Value::Null);
+    assert_eq!(json["authentication"], serde_json::Value::Null);
+    assert_eq!(
+        json["lan-allowed-ips"],
+        serde_json::json!(["0.0.0.0/0", "::/0"])
+    );
+    assert_eq!(json["bind-address"], "*");
+    assert_eq!(json["tun"]["stack"], "gVisor");
+    assert_eq!(
+        json["tun"]["inet4-address"],
+        serde_json::json!(["198.18.0.1/30"])
+    );
+    assert_eq!(json["tun"]["dns-hijack"], serde_json::json!(["0.0.0.0:53"]));
+    assert_eq!(json["etag-support"], true);
+    assert!(json["global-ua"]
+        .as_str()
+        .unwrap()
+        .starts_with("clash.meta/"));
+    assert!(json["geox-url"]["mmdb"]
+        .as_str()
+        .unwrap()
+        .ends_with("geoip.metadb"));
+
+    let mut raw = test_raw_config();
+    raw.authentication = Some(vec!["alice:secret".into()]);
+    raw.lan_disallowed_ips = Some(vec!["10.0.0.0/8".into()]);
+    let json = get_configs_json(&test_state(raw)).await;
+    // User names only: mihomo's `Authenticator.Users()` never has passwords.
+    assert_eq!(json["authentication"], serde_json::json!(["alice"]));
+    assert_eq!(
+        json["lan-disallowed-ips"],
+        serde_json::json!(["10.0.0.0/8"])
+    );
+}
+
+async fn put_configs_raw(state: &Arc<AppState>, uri: &str, body: &str) -> (StatusCode, String) {
+    let resp = create_router(Arc::clone(state))
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// API-10: `PUT /configs` takes mihomo's body forms: `payload` is raw YAML
+/// (Clash Verge, FlClash), `path` an absolute file, `{}`/`null` reload the
+/// default config; the base64 payload crust used to require still works.
+#[tokio::test]
+async fn put_configs_accepts_mihomo_body_forms() {
+    let _globals_lane = process_globals_lane().await;
+    use base64::Engine as _;
+    let state = test_state(test_raw_config());
+    let yaml = "mode: global\nrules:\n  - MATCH,DIRECT\n";
+
+    // Raw YAML payload.
+    let body = serde_json::json!({"path": "", "payload": yaml}).to_string();
+    let (status, text) = put_configs_raw(&state, "/configs?force=true", &body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    assert_eq!(state.tunnel.mode().to_string(), "global");
+
+    // The crust extension: the same document, base64-encoded.
+    let yaml = "mode: direct\nrules:\n  - MATCH,DIRECT\n";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(yaml);
+    let body = serde_json::json!({"payload": b64}).to_string();
+    let (status, text) = put_configs_raw(&state, "/configs", &body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    assert_eq!(state.tunnel.mode().to_string(), "direct");
+
+    // `payload` wins over `path`.
+    let body = serde_json::json!({"path": "/etc/passwd", "payload": "mode: rule\nrules:\n  - MATCH,DIRECT\n"})
+        .to_string();
+    let (status, text) = put_configs_raw(&state, "/configs", &body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    assert_eq!(state.tunnel.mode().to_string(), "rule");
+
+    // `path`: relative and out-of-home are refused with mihomo's texts.
+    let (status, text) = put_configs_raw(&state, "/configs", r#"{"path":"rel.yaml"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(text, r#"{"message":"path is not a absolute path"}"#);
+    let (status, text) = put_configs_raw(&state, "/configs", r#"{"path":"/etc/passwd"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        text.contains("path is not subpath of home directory or SAFE_PATHS: /etc/passwd"),
+        "{text}"
+    );
+
+    // `{}` and `null`: mihomo reloads the default config file.
+    let backing = state.config_path.clone().unwrap();
+    std::fs::write(&backing, "mode: global\nrules:\n  - MATCH,DIRECT\n").unwrap();
+    for empty in ["{}", "null"] {
+        let (status, text) = put_configs_raw(&state, "/configs", empty).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{empty}: {text}");
+    }
+    assert_eq!(state.tunnel.mode().to_string(), "global");
+
+    // Malformed bodies: 400 {"message":"Body invalid"}.
+    for bad in ["", "{", "[]", r#"{"payload":5}"#, r#"{"path":5}"#] {
+        let (status, text) = put_configs_raw(&state, "/configs", bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(text, r#"{"message":"Body invalid"}"#, "{bad}");
+    }
+    // Go decodes the first JSON value and ignores what follows.
+    let body = r#"{"payload":"mode: rule\nrules:\n  - MATCH,DIRECT\n"} trailing"#;
+    let (status, text) = put_configs_raw(&state, "/configs", body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+}
+
+/// API-05/06: the delay endpoints validate `timeout`/`expected` as mihomo
+/// does (`ParseInt` int16 for a proxy, int32 for a group; `NewUnsignedRanges`
+/// for `expected`), and a status outside `expected` never fails the call.
+#[tokio::test]
+async fn delay_params_follow_mihomo_validation() {
+    let adapter = TestAdapter::new("T", DialBehavior::InstantStatus(500, "Oops")).into_proxy();
+    let group = fallback_group("G", vec![Arc::clone(&adapter)]);
+    let state = state_with_proxies(vec![("T", adapter), ("G", group)]);
+    let get = |path: String| {
+        let state = Arc::clone(&state);
+        async move {
+            let resp = delay_req(create_router(state), path).await;
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let u = url_q();
+    for (query, status, body) in [
+        // timeout: int16 for a proxy; <=0 expires at once.
+        ("timeout=32767&expected=200", StatusCode::OK, None),
+        (
+            "timeout=32768",
+            StatusCode::BAD_REQUEST,
+            Some("Body invalid"),
+        ),
+        ("timeout=-1", StatusCode::GATEWAY_TIMEOUT, Some("Timeout")),
+        ("timeout=%2B5", StatusCode::OK, None),
+        (
+            "timeout=%205",
+            StatusCode::BAD_REQUEST,
+            Some("Body invalid"),
+        ),
+        // expected: `abc` is invalid, a reversed range and 70000 parse.
+        (
+            "timeout=1000&expected=abc",
+            StatusCode::BAD_REQUEST,
+            Some("Body invalid"),
+        ),
+        ("timeout=1000&expected=300-200", StatusCode::OK, None),
+        ("timeout=1000&expected=70000", StatusCode::OK, None),
+        (
+            "timeout=1000&expected=200/204,300-399",
+            StatusCode::OK,
+            None,
+        ),
+        (
+            "timeout=1000&expected=1-2-3",
+            StatusCode::BAD_REQUEST,
+            Some("Body invalid"),
+        ),
+    ] {
+        let (got, text) = get(format!("/proxies/T/delay?url={u}&{query}")).await;
+        assert_eq!(got, status, "{query}: {text}");
+        if let Some(message) = body {
+            assert_eq!(text, format!(r#"{{"message":"{message}"}}"#), "{query}");
+        }
+    }
+    // A group's timeout is int32, so 32768 is fine there.
+    let (got, text) = get(format!("/group/G/delay?url={u}&timeout=32768")).await;
+    assert_eq!(got, StatusCode::OK, "{text}");
+    let (got, text) = get(format!("/group/G/delay?url={u}&timeout=0")).await;
+    assert_eq!(got, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(text, r#"{"message":"get delay: all proxies timeout"}"#);
+    let (got, text) = get(format!("/group/G/delay?url={u}&timeout=1000&expected=zz")).await;
+    assert_eq!(got, StatusCode::BAD_REQUEST, "{text}");
+    // Unknown route values keep the capitalised Go message.
+    let (got, text) = get(format!("/group/NOPE/delay?url={u}&timeout=1000")).await;
+    assert_eq!(got, StatusCode::NOT_FOUND);
+    assert_eq!(text, r#"{"message":"Resource not found"}"#);
+}
+
+async fn send_raw(
+    state: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    content_type: Option<&str>,
+    body: &str,
+) -> (StatusCode, Option<String>, String) {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(ct) = content_type {
+        req = req.header("content-type", ct);
+    }
+    let resp = create_router(Arc::clone(state))
+        .oneshot(req.body(axum::body::Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, ct, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// API-08: a malformed or ill-typed JSON body answers mihomo's
+/// `400 {"message":"Body invalid"}` (application/json), never axum's
+/// plain-text 400/422; what Go's decoder tolerates (trailing bytes,
+/// duplicate keys, key case, unknown keys) is tolerated.
+#[tokio::test]
+async fn malformed_bodies_answer_body_invalid() {
+    let _globals_lane = process_globals_lane().await;
+    let mut raw = test_raw_config();
+    raw.proxy_groups = Some(vec![RawProxyGroup {
+        name: "G".into(),
+        group_type: "select".into(),
+        proxies: Some(vec!["DIRECT".into()]),
+        ..Default::default()
+    }]);
+    let state = test_state(raw);
+    let invalid = r#"{"message":"Body invalid"}"#;
+    for (method, uri, body) in [
+        ("PATCH", "/configs", ""),
+        ("PATCH", "/configs", "{"),
+        ("PATCH", "/configs", "[]"),
+        ("PATCH", "/configs", r#""x""#),
+        ("PATCH", "/configs", r#"{"mode":5}"#),
+        ("PATCH", "/configs", r#"{"log-level":"warn"}"#),
+        ("PATCH", "/configs", r#"{"ipv6":"yes"}"#),
+        ("PATCH", "/configs", r#"{"allow-lan":1}"#),
+        ("PATCH", "/configs", r#"{"port":"x"}"#),
+        ("PATCH", "/configs", r#"{"port":1.5}"#),
+        ("PATCH", "/configs", r#"{"port":99999999999999999999}"#),
+        ("PATCH", "/configs", r#"{"find-process-mode":"bogus"}"#),
+        ("PATCH", "/configs", r#"{"lan-allowed-ips":["bad"]}"#),
+        ("PATCH", "/configs", r#"{"tun":5}"#),
+        ("PUT", "/proxies/G", ""),
+        ("PUT", "/proxies/G", "{"),
+        ("PUT", "/proxies/G", "[]"),
+        ("PUT", "/proxies/G", r#"{"name":5}"#),
+    ] {
+        let (status, ct, text) =
+            send_raw(&state, method, uri, Some("application/json"), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri} {body}");
+        assert_eq!(ct.as_deref(), Some("application/json"), "{body}");
+        assert_eq!(text, invalid, "{method} {uri} {body}");
+    }
+    // Accepted by Go's decoder.
+    for body in [
+        r#"{"mode":"rule"} junk"#,
+        r#"{"mode":"global","mode":"rule"}"#,
+        r#"{"MODE":"rule","Log-Level":"info","foo":{"bar":[1]}}"#,
+        r#"{"port":null,"redir-port":0}"#,
+        "{}",
+    ] {
+        let (status, _, text) =
+            send_raw(&state, "PATCH", "/configs", Some("application/json"), body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}: {text}");
+    }
+    // A text/plain body is decoded all the same.
+    let (status, _, text) = send_raw(
+        &state,
+        "PATCH",
+        "/configs",
+        Some("text/plain"),
+        r#"{"mode":"rule"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+}
+
+/// `PUT /proxies/{group}` with an unknown member answers mihomo's text,
+/// without the `Proxy error:` label.
+#[tokio::test]
+async fn selector_update_error_text_matches_mihomo() {
+    let raw: RawConfig = serde_saphyr::from_str(
+        "mode: rule\nproxy-groups:\n  - {name: sel, type: select, proxies: [DIRECT]}\nrules: ['MATCH,sel']\n",
+    )
+    .unwrap();
+    let state = test_state(raw);
+    for body in [r#"{"name":"nope"}"#, r#"{"name":""}"#, "null", r#"{}"#] {
+        let (status, _, text) = send_raw(
+            &state,
+            "PUT",
+            "/proxies/sel",
+            Some("application/json"),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            text, r#"{"message":"Selector update error: proxy not exist"}"#,
+            "{body}"
+        );
+    }
+    let (status, _, _) = send_raw(
+        &state,
+        "PUT",
+        "/proxies/sel",
+        Some("application/json"),
+        r#"{"name":"DIRECT"} trailing"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// API-12: an unknown route is Go's `http.NotFound` (text/plain, nosniff),
+/// and chi's mounted roots answer with a trailing slash too.
+#[tokio::test]
+async fn unknown_routes_and_trailing_slashes_follow_chi() {
+    let state = test_state(test_raw_config());
+    for path in [
+        "/nope",
+        "/version/",
+        "/Version",
+        "/cache",
+        "/dns/",
+        "/proxy",
+        "/api/version",
+    ] {
+        let (status, ct, text) = send_raw(&state, "GET", path, None, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(ct.as_deref(), Some("text/plain; charset=utf-8"), "{path}");
+        assert_eq!(text, "404 page not found\n", "{path}");
+    }
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::get("/nope")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+
+    for path in [
+        "/proxies/",
+        "/proxies/DIRECT/",
+        "/group/",
+        "/rules/",
+        "/configs/",
+        "/connections/",
+        "/providers/proxies/",
+        "/providers/rules/",
+        "/proxies/?x=1",
+    ] {
+        let (status, _, text) = send_raw(&state, "GET", path, None, "").await;
+        assert_eq!(status, StatusCode::OK, "{path}: {text}");
+    }
+    // Sub-paths of a mount are not roots: still 404.
+    for path in ["/proxies/DIRECT/delay/", "/rules/disable/", "/proxies//"] {
+        let (status, _, _) = send_raw(&state, "GET", path, None, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+/// API-13/14: `DELETE /connections/{id}` is a 204 no-op for an unknown id,
+/// and a plain `GET /connections` ignores `interval` (only the WebSocket
+/// path reads it), as mihomo does.
+#[tokio::test]
+async fn connections_routes_follow_mihomo() {
+    let state = test_state_default();
+    for id in ["nonexistent", "00000000-0000-0000-0000-000000000000", "%20"] {
+        let (status, _, text) =
+            send_raw(&state, "DELETE", &format!("/connections/{id}"), None, "").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{id}: {text}");
+    }
+    for query in ["?interval=abc", "?interval=0", "?x"] {
+        let (status, _, text) =
+            send_raw(&state, "GET", &format!("/connections{query}"), None, "").await;
+        assert_eq!(status, StatusCode::OK, "{query}: {text}");
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(json["connections"].is_null());
+    }
+}
+
+/// API-01: a `type: direct` node keeps its configured name, so dashboards
+/// can list and select it (`PUT /proxies/{group} {"name":"my-direct"}`).
+#[tokio::test]
+async fn renamed_direct_proxy_keeps_its_name() {
+    let raw: RawConfig = serde_saphyr::from_str(
+        r#"
+mode: rule
+proxies:
+  - {name: my-direct, type: direct}
+proxy-groups:
+  - {name: sel, type: select, proxies: [my-direct, DIRECT]}
+  - {name: auto, type: url-test, proxies: [my-direct]}
+rules: ['MATCH,sel']
+"#,
+    )
+    .unwrap();
+    let state = test_state(raw);
+    let (status, sel) = get_json(&state, "/proxies/sel").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sel["all"], serde_json::json!(["my-direct", "DIRECT"]));
+    assert_eq!(sel["now"], "my-direct");
+    let (_, node) = get_json(&state, "/proxies/my-direct").await;
+    assert_eq!(node["name"], "my-direct");
+    assert_eq!(node["type"], "Direct");
+    let (_, builtin) = get_json(&state, "/proxies/DIRECT").await;
+    assert_eq!(builtin["name"], "DIRECT");
+
+    for (group, member, expected) in [
+        ("sel", "DIRECT", StatusCode::NO_CONTENT),
+        ("sel", "my-direct", StatusCode::NO_CONTENT),
+        ("sel", "nope", StatusCode::BAD_REQUEST),
+        ("auto", "my-direct", StatusCode::NO_CONTENT),
+    ] {
+        let resp = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::put(format!("/proxies/{group}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(format!(r#"{{"name":"{member}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected, "{group} -> {member}");
     }
 }
 
@@ -1634,6 +2222,7 @@ async fn patch_configs_global_ua_lifecycle() {
     };
     let get_ua = |state: &Arc<AppState>| {
         let app = create_router(Arc::clone(state));
+        let state = Arc::clone(state);
         async move {
             let json = body_json(
                 app.oneshot(
@@ -1645,9 +2234,21 @@ async fn patch_configs_global_ua_lifecycle() {
                 .unwrap(),
             )
             .await;
+            let crust = body_json(
+                create_router(state)
+                    .oneshot(
+                        Request::get("/crust/configs")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert!(json.get("global-client-fingerprint").is_none());
             (
                 json["global-ua"].as_str().unwrap().to_string(),
-                json["global-client-fingerprint"]
+                crust["global-client-fingerprint"]
                     .as_str()
                     .unwrap()
                     .to_string(),
@@ -1655,7 +2256,7 @@ async fn patch_configs_global_ua_lifecycle() {
         }
     };
 
-    // Unset: the mihomo-compatible empty string, both keys exposed. A
+    // Unset: the effective default UA and an empty fingerprint. A
     // racing writer may have left a UA installed, so clear it ourselves
     // first and read under the lane — a commit between the clear and the
     // read would swap the live global mid-assertion.
@@ -1665,7 +2266,11 @@ async fn patch_configs_global_ua_lifecycle() {
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
         if meow_common::global_ua().is_none() {
-            assert_eq!(get_ua(&state).await, ("".into(), "".into()));
+            // An unset UA reports the effective default, as mihomo does.
+            assert_eq!(
+                get_ua(&state).await,
+                (meow_common::effective_user_agent().to_string(), "".into())
+            );
             break;
         }
         attempts += 1;
@@ -1729,7 +2334,11 @@ async fn patch_configs_global_ua_lifecycle() {
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
         if meow_common::global_ua().is_none() {
-            assert_eq!(get_ua(&state).await, ("".into(), "".into()));
+            // An unset UA reports the effective default, as mihomo does.
+            assert_eq!(
+                get_ua(&state).await,
+                (meow_common::effective_user_agent().to_string(), "".into())
+            );
             break;
         }
         attempts += 1;
@@ -1839,7 +2448,7 @@ async fn patch_configs_tcp_concurrent_lifecycle() {
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
         let before = meow_common::dial::tcp_concurrent();
         let resp = patch(r#"{"tcp-concurrent":"yes","mode":"direct"}"#).await;
-        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(meow_common::dial::tcp_concurrent(), before);
         assert_eq!(
             state.raw_config.read().tcp_concurrent,
@@ -1899,21 +2508,14 @@ async fn patch_configs_tcp_concurrent_lifecycle() {
         attempts += 1;
         assert!(attempts < 20, "writers kept resetting tcp-concurrent");
     }
-    // Omission resets to the meow-rs default `true` (upstream's default
-    // is `false` — the divergence is deliberate).
-    let mut attempts = 0;
-    loop {
-        let resp = put("mode: rule\nrules:\n  - MATCH,DIRECT\n").await;
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-        let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
-        if meow_common::dial::tcp_concurrent() {
-            assert!(get_concurrent(&state).await);
-            assert_eq!(state.raw_config.read().tcp_concurrent, None);
-            break;
-        }
-        attempts += 1;
-        assert!(attempts < 20, "writers kept resetting tcp-concurrent");
-    }
+    // Omission keeps the running value (a dashboard's bare reload payload
+    // must not flip a live policy; `GET /configs` after it shows what ran
+    // before): the previous PUT left `false`, so it stays `false`.
+    let resp = put("mode: rule\nrules:\n  - MATCH,DIRECT\n").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
+    assert!(!meow_common::dial::tcp_concurrent());
+    assert!(!get_concurrent(&state).await);
 }
 
 /// `find-process-mode` rides the same live-policy lane as
@@ -2014,7 +2616,7 @@ async fn patch_configs_find_process_mode_lifecycle() {
     // An unknown spelling fails JSON extraction before anything applies:
     // the bundled `mode` mutation must not land either.
     let resp = patch(r#"{"find-process-mode":"sometimes","mode":"direct"}"#).await;
-    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         state.tunnel.process_lookup_mode(),
         meow_common::ProcessLookupMode::Always
@@ -2169,7 +2771,18 @@ async fn put_configs_commits_global_ua_and_client_fingerprint() {
             )
             .await;
             assert_eq!(json["global-ua"], "mihomo/v1.18.0");
-            assert_eq!(json["global-client-fingerprint"], "chrome");
+            let crust = body_json(
+                create_router(Arc::clone(&state))
+                    .oneshot(
+                        Request::get("/crust/configs")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(crust["global-client-fingerprint"], "chrome");
             break;
         }
         attempts += 1;
@@ -2250,6 +2863,7 @@ async fn put_configs_force_invalid_global_ua_commits_live_value() {
         let resp = put(
             "/configs?force=true",
             concat!(
+                "strict: true\n",
                 "global-ua: \"bad\\r\\nua\"\n",
                 "proxy-groups:\n",
                 "  - {name: dup, type: select, proxies: [DIRECT]}\n",
@@ -2301,9 +2915,9 @@ async fn put_configs_force_invalid_global_ua_commits_live_value() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/rules")
+                .uri("/rules/append")
                 .header("content-type", "application/json")
-                .body(axum::body::Body::from(r#"{"rules":["MATCH,DIRECT"]}"#))
+                .body(axum::body::Body::from(r#"{"rule":"MATCH,DIRECT"}"#))
                 .unwrap(),
         )
         .await
@@ -2355,21 +2969,20 @@ async fn put_configs_roundtrips_top_level_knobs() {
             .unwrap()
         }
     };
-    let get = || {
+    let get_at = |uri: &'static str| {
         let app = create_router(Arc::clone(&state));
         async move {
             body_json(
-                app.oneshot(
-                    Request::get("/configs")
-                        .body(axum::body::Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap(),
+                app.oneshot(Request::get(uri).body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap(),
             )
             .await
         }
     };
+    let get = || get_at("/configs");
+    // crust-only keys sit on their own endpoint; `/configs` carries mihomo's.
+    let get_crust = || get_at("/crust/configs");
 
     // GET reports keep-alive from the live process global. The lane
     // `process_globals_lane` keeps every config-committing sibling out
@@ -2398,10 +3011,12 @@ async fn put_configs_roundtrips_top_level_knobs() {
         assert_eq!(json["keep-alive-idle"], 45);
         assert_eq!(json["keep-alive-interval"], 5);
         assert_eq!(json["disable-keep-alive"], true);
-        assert_eq!(json["store-selected"], false);
-        assert_eq!(json["store-fake-ip"], true);
+        assert!(json.get("store-selected").is_none());
+        let crust = get_crust().await;
+        assert_eq!(crust["store-selected"], false);
+        assert_eq!(crust["store-fake-ip"], true);
     }
-    let json = get().await;
+    let json = get_crust().await;
     assert_eq!(
         json["ntp"],
         serde_json::json!({
@@ -2448,7 +3063,7 @@ async fn put_configs_roundtrips_top_level_knobs() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    let json = get().await;
+    let json = get_crust().await;
     assert_eq!(json["ntp"]["enable"], true, "PATCH must not touch ntp:");
     assert_eq!(
         json["store-selected"], false,
@@ -2504,7 +3119,8 @@ async fn put_configs_force_fallback_rejects_effective_knob_diffs() {
     };
     // Duplicate group names fail strict AND lenient — the unbuildable
     // document the verbatim fallback would otherwise commit as written.
-    const UNBUILDABLE: &str = "proxy-groups:\n\
+    const UNBUILDABLE: &str = "strict: true\n\
+         proxy-groups:\n\
          \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
          \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
 
@@ -2683,7 +3299,8 @@ async fn put_configs_force_verbatim_publishes_dns_disable() {
     // Duplicate group names fail strict AND lenient — the verbatim lane
     // commits the document as written. Its `dns.enable: false` must still
     // install into the resolver slot the kept leaf reads.
-    const UNBUILDABLE: &str = "proxy-groups:\n\
+    const UNBUILDABLE: &str = "strict: true\n\
+         proxy-groups:\n\
          \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
          \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
     let payload = base64::engine::general_purpose::STANDARD.encode(format!(
@@ -2754,7 +3371,8 @@ async fn put_configs_force_fallback_rejects_dangling_ntp_target() {
     };
     // Duplicate group names fail strict AND lenient — the unbuildable
     // document the verbatim fallback would otherwise commit as written.
-    const UNBUILDABLE: &str = "proxy-groups:\n\
+    const UNBUILDABLE: &str = "strict: true\n\
+         proxy-groups:\n\
          \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
          \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
 
@@ -2861,7 +3479,8 @@ async fn put_configs_force_fallback_gates_sub_rules_shape() {
     };
     // Duplicate group names fail strict AND lenient — the verbatim
     // fallback is the only path the candidates below can reach.
-    const UNBUILDABLE: &str = "proxy-groups:\n\
+    const UNBUILDABLE: &str = "strict: true\n\
+         proxy-groups:\n\
          \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
          \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
 
@@ -2986,7 +3605,9 @@ async fn append_sub_rule_lines_dry_parse() {
         .unwrap();
     let json = body_json(resp).await;
     let rules = json["rules"].as_array().unwrap();
-    for payload in ["blk", "(DOMAIN,ok.test),blk", "(DOMAIN,ok.test),blk,DIRECT"] {
+    // Conditional payload is the cond alone (mihomo's SUB-RULE payload);
+    // the plain meow-only form keeps the block name.
+    for payload in ["blk", "(DOMAIN,ok.test)"] {
         assert!(
             rules
                 .iter()
@@ -3551,7 +4172,8 @@ async fn get_connections_empty() {
     assert_eq!(json["uploadTotal"], 0);
     assert_eq!(json["downloadTotal"], 0);
     assert!(json["memory"].is_number());
-    assert!(json["connections"].as_array().unwrap().is_empty());
+    // mihomo marshals its nil slice: `null`, not `[]`.
+    assert!(json["connections"].is_null(), "{json}");
 }
 
 // ── Rules CRUD tests ─────────────────────────────────────────────
@@ -3613,7 +4235,14 @@ async fn disable_rules_sets_extra_disabled() {
     assert_eq!(rules[0]["extra"]["disabled"], false);
     assert_eq!(rules[1]["extra"]["disabled"], true);
     assert_eq!(rules[1]["extra"]["hitCount"], 0);
-    assert_eq!(rules[1]["extra"]["hitAt"], "1970-01-01T00:00:00Z");
+    // Go prints the never-hit time in its local zone: the epoch, with the
+    // host's offset (`...+05:00`, or `Z` on a UTC host).
+    let hit_at = rules[1]["extra"]["hitAt"].as_str().unwrap();
+    let parsed =
+        time::OffsetDateTime::parse(hit_at, &time::format_description::well_known::Rfc3339)
+            .unwrap();
+    assert_eq!(parsed.unix_timestamp(), 0, "{hit_at}");
+    assert_eq!(rules[1]["extra"]["missAt"], hit_at);
 }
 
 /// The lines a client rebuilds from `GET /rules` (mihomo names:
@@ -3656,12 +4285,8 @@ async fn rules_round_trip_keeps_disabled_switch() {
         })
         .collect();
     assert_eq!(lines[0], "Domain,example.com,DIRECT");
-    let resp = send(
-        "POST",
-        "/rules",
-        serde_json::json!({ "rules": lines }).to_string(),
-    );
-    assert_eq!(resp.await.unwrap().status(), StatusCode::NO_CONTENT);
+    // A rebuilt line parses back through the append route, and the rebuild
+    // keeps the disabled switch by type, payload and target.
     let resp = send(
         "POST",
         "/rules/append",
@@ -3676,89 +4301,27 @@ async fn rules_round_trip_keeps_disabled_switch() {
     assert_eq!(after[2]["type"], "DomainSuffix");
 }
 
+/// mihomo registers `GET` only on `/rules`: `POST` and `PUT` answer 405 with
+/// `Allow: GET` (rule editing lives on `/rules/append`, `/rules/reorder`
+/// and `DELETE /rules/{index}`).
 #[tokio::test]
-async fn replace_rules() {
-    let _globals_lane = process_globals_lane().await;
+async fn rules_root_is_get_only() {
     let state = test_state_default();
-    let app = create_router(Arc::clone(&state));
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/rules")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"rules":["DOMAIN-SUFFIX,google.com,DIRECT","MATCH,REJECT"]}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-
-    // Verify
-    let app2 = create_router(Arc::clone(&state));
-    let resp2 = app2
-        .oneshot(
-            Request::get("/rules")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let json = body_json(resp2).await;
-    let rules = json["rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 2);
-    assert_eq!(rules[0]["type"], "DomainSuffix");
-
-    // Also verify raw_config was updated
-    let raw = state.raw_config.read();
-    let raw_rules = raw.rules.as_ref().unwrap();
-    assert_eq!(raw_rules[0], "DOMAIN-SUFFIX,google.com,DIRECT");
-}
-
-#[tokio::test]
-async fn update_rule_at_index() {
-    let _globals_lane = process_globals_lane().await;
-    let state = test_state_default();
-    let app = create_router(Arc::clone(&state));
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/rules")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"index":0,"rule":"DOMAIN-KEYWORD,test,REJECT"}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-
-    let raw = state.raw_config.read();
-    assert_eq!(raw.rules.as_ref().unwrap()[0], "DOMAIN-KEYWORD,test,REJECT");
-}
-
-#[tokio::test]
-async fn update_rule_out_of_range() {
-    let state = test_state_default();
-    let app = create_router(state);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/rules")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"index":99,"rule":"MATCH,DIRECT"}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    for method in ["POST", "PUT"] {
+        let resp = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/rules")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"rules":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        assert_eq!(resp.headers()["allow"], "GET", "{method}");
+    }
 }
 
 #[tokio::test]
@@ -5007,6 +5570,8 @@ async fn spawn_sub_origin(body: &'static str) -> std::net::SocketAddr {
                     }
                 }
             }
+            // A probe measuring 0 ms is a 503 in mihomo; keep loopback replies above it.
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -5256,8 +5821,15 @@ async fn group_routes_filter_leaf_proxies() {
         .await
         .unwrap();
     let json = body_json(groups).await;
-    assert!(json["proxies"].get("Choice").is_some());
-    assert!(json["proxies"].get("DIRECT").is_none());
+    // mihomo: a list of group objects, not a name-keyed map.
+    let names: Vec<&str> = json["proxies"]
+        .as_array()
+        .expect("/group is a list")
+        .iter()
+        .map(|g| g["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"Choice"), "{names:?}");
+    assert!(!names.contains(&"DIRECT"), "{names:?}");
 
     let leaf = app
         .oneshot(
@@ -5691,6 +6263,9 @@ mod delay_support {
         InstantStatus(u16, &'static str),
         /// Dials to the port fail as refused; the rest succeed instantly.
         RefusesPort(u16),
+        /// Succeeds with no latency at all: a probe measures 0 ms, which
+        /// mihomo's delay route answers 503.
+        SubMillisecond,
     }
 
     pub struct TestAdapter {
@@ -5836,13 +6411,23 @@ mod delay_support {
         }
         async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
             self.dial_starts.lock().unwrap().push(Instant::now());
+            // "Instant" upstreams still take 2 ms so a probe never measures
+            // 0 ms (mihomo answers 503 for that; see `SubMillisecond`).
+            if matches!(
+                &self.behavior,
+                DialBehavior::InstantOk
+                    | DialBehavior::InstantStatus(..)
+                    | DialBehavior::RefusesPort(_)
+            ) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
             match &self.behavior {
                 DialBehavior::RefusesPort(port) if metadata.dst_port == *port => {
                     Err(MeowError::Proxy("connection refused".into()))
                 }
-                DialBehavior::InstantOk | DialBehavior::RefusesPort(_) => {
-                    Ok(Box::new(CannedConn::ok()))
-                }
+                DialBehavior::InstantOk
+                | DialBehavior::SubMillisecond
+                | DialBehavior::RefusesPort(_) => Ok(Box::new(CannedConn::ok())),
                 DialBehavior::SleepThenOk(d) => {
                     tokio::time::sleep(*d).await;
                     Ok(Box::new(CannedConn::ok()))
@@ -5977,6 +6562,7 @@ mod delay_support {
             dns_server: Default::default(),
             ui_storage: Default::default(),
             listener_gate: None,
+            inbound: Default::default(),
             cors: Default::default(),
         })
     }
@@ -6039,6 +6625,7 @@ mod delay_support {
             dns_server: Default::default(),
             ui_storage: Default::default(),
             listener_gate: None,
+            inbound: Default::default(),
             cors: Default::default(),
         })
     }
@@ -6104,10 +6691,11 @@ async fn b_series_delay_error_table() {
 
     let cases = vec![
         Case {
-            label: "b1 missing url is 400 Body invalid",
+            // mihomo does not validate `url`: the probe itself fails.
+            label: "b1 missing url is a failed probe, 503",
             path: "/proxies/T/delay?timeout=1000".to_string(),
-            expected_status: StatusCode::BAD_REQUEST,
-            expected_body: Some(br#"{"message":"Body invalid"}"#),
+            expected_status: StatusCode::SERVICE_UNAVAILABLE,
+            expected_body: Some(br#"{"message":"An error occurred in the delay test"}"#),
         },
         Case {
             label: "b2 missing timeout is 400 Body invalid",
@@ -6122,16 +6710,17 @@ async fn b_series_delay_error_table() {
             expected_body: Some(br#"{"message":"Body invalid"}"#),
         },
         Case {
-            label: "b4 timeout zero is 400",
+            // mihomo parses 0 fine; its context has already expired.
+            label: "b4 timeout zero is 504 Timeout",
             path: format!("/proxies/T/delay?url={}&timeout=0", url_q()),
-            expected_status: StatusCode::BAD_REQUEST,
-            expected_body: None,
+            expected_status: StatusCode::GATEWAY_TIMEOUT,
+            expected_body: Some(br#"{"message":"Timeout"}"#),
         },
         Case {
-            label: "b5 unknown proxy is 404 resource not found",
+            label: "b5 unknown proxy is 404 Resource not found",
             path: format!("/proxies/NOPE/delay?url={}&timeout=1000", url_q()),
             expected_status: StatusCode::NOT_FOUND,
-            expected_body: Some(br#"{"message":"resource not found"}"#),
+            expected_body: Some(br#"{"message":"Resource not found"}"#),
         },
     ];
 
@@ -6274,7 +6863,7 @@ async fn d2_d3_group_delay_404_table() {
             let bytes = resp.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(
                 &bytes[..],
-                br#"{"message":"resource not found"}"#,
+                br#"{"message":"Resource not found"}"#,
                 "case {case_label}: unexpected error body"
             );
         }
@@ -6300,7 +6889,10 @@ async fn d4_group_delay_timeout_hits_504() {
     let resp = delay_req(app, format!("/group/G/delay?url={}&timeout=50", url_q())).await;
     assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&bytes[..], br#"{"message":"Timeout"}"#);
+    assert_eq!(
+        &bytes[..],
+        br#"{"message":"get delay: all proxies timeout"}"#
+    );
 }
 
 #[tokio::test]
@@ -6370,9 +6962,10 @@ async fn d6_group_delay_reports_provider_slot_members() {
 }
 
 /// A member whose probe fails is left out of the answer, which stays a 200
-/// as long as another member passed: a transport error and a status
-/// outside `expected` both count as failing. Their failures still land in
-/// their histories.
+/// as long as another member passed. A transport error fails a probe; an
+/// HTTP status never does, whatever `expected` says (mihomo's `URLTest`
+/// only marks the per-URL state), so the 500 member is reported too.
+/// Failures still land in their histories.
 #[tokio::test]
 async fn d7_group_delay_leaves_out_failed_members() {
     let ok = TestAdapter::new("ok", DialBehavior::InstantOk).into_proxy();
@@ -6400,15 +6993,18 @@ async fn d7_group_delay_leaves_out_failed_members() {
     let obj = body.as_object().unwrap();
     assert_eq!(
         obj.keys().collect::<Vec<_>>(),
-        ["ok"],
-        "only the member that passed is reported: {body}"
+        ["bad-status", "ok"],
+        "only the transport failure is left out: {body}"
     );
     assert!(obj["ok"].as_u64().unwrap() >= 1);
-    for (label, failed) in [("refused", &refused), ("bad-status", &bad_status)] {
-        let history = failed.delay_history();
-        assert_eq!(history.len(), 1, "{label}: failure recorded");
-        assert_eq!(history[0].delay, 0, "{label}: recorded as down");
-    }
+    let history = refused.delay_history();
+    assert_eq!(history.len(), 1, "refused: failure recorded");
+    assert_eq!(history[0].delay, 0, "refused: recorded as down");
+    // A status outside `expected` is a successful probe in mihomo's global
+    // history (only its per-URL state goes dead).
+    let history = bad_status.delay_history();
+    assert_eq!(history.len(), 1, "bad-status: probe recorded");
+    assert!(history[0].delay > 0, "bad-status: recorded with its delay");
 }
 
 /// The batch shares one deadline: a member still probing when it passes is
@@ -6459,7 +7055,7 @@ async fn d9_group_delay_is_504_when_no_member_passes() {
             label: "every member fails",
             members: vec![
                 ("refused", DialBehavior::ImmediateError),
-                ("bad-status", DialBehavior::InstantStatus(500, "Oops")),
+                ("refused-too", DialBehavior::ImmediateError),
             ],
             timeout_ms: 1000,
         },
@@ -6504,7 +7100,7 @@ async fn d9_group_delay_is_504_when_no_member_passes() {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(
             &bytes[..],
-            br#"{"message":"Timeout"}"#,
+            br#"{"message":"get delay: all proxies timeout"}"#,
             "{}: unexpected body",
             case.label
         );
@@ -6718,7 +7314,12 @@ async fn e5_group_delay_url_test_no_reselection() {
         DialBehavior::SleepThenOk(std::time::Duration::from_millis(5)),
     )
     .into_proxy();
-    let group = url_test_group("G", vec![Arc::clone(&a), Arc::clone(&b)]);
+    // A url-test group probes its members with its own `testUrl` (mihomo's
+    // `URLTest.URLTest` ignores the request's url), so give it a probe-able one.
+    let group: Arc<dyn Proxy> = Arc::new(
+        meow_proxy::UrlTestGroup::new("G", vec![Arc::clone(&a), Arc::clone(&b)], 150)
+            .with_runtime_options(url_q().to_string(), String::new(), None),
+    );
     assert_eq!(group.current().as_deref(), Some("A"));
     let state = state_with_proxies(vec![("A", a), ("B", b), ("G", Arc::clone(&group))]);
     let app = create_router(state);
@@ -6729,6 +7330,30 @@ async fn e5_group_delay_url_test_no_reselection() {
         Some("A"),
         "delay probe must not trigger UrlTestGroup reselection"
     );
+}
+
+#[tokio::test]
+async fn e6_url_test_group_delay_probes_its_own_test_url() {
+    // upstream: URLTest.URLTest passes `u.testUrl`, not the query's url. A
+    // request url that cannot be probed must not fail the group.
+    let a = TestAdapter::new(
+        "A",
+        DialBehavior::SleepThenOk(std::time::Duration::from_millis(5)),
+    )
+    .into_proxy();
+    let group: Arc<dyn Proxy> = Arc::new(
+        meow_proxy::UrlTestGroup::new("G", vec![Arc::clone(&a)], 150).with_runtime_options(
+            url_q().to_string(),
+            String::new(),
+            None,
+        ),
+    );
+    let state = state_with_proxies(vec![("A", a), ("G", group)]);
+    let app = create_router(state);
+    let resp = delay_req(app, "/group/G/delay?url=ftp://bad&timeout=1000".to_string()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = body_json(resp).await;
+    assert!(body["A"].as_u64().unwrap() > 0, "{body}");
 }
 
 // ── G: routing and mounting ──────────────────────────────────────────
@@ -6804,6 +7429,33 @@ async fn g3_get_proxy_delay_url_encoded_name() {
 // real socket. Upstream: `hub/route/proxies.go::getProxyDelay` + the
 // `httpHealthCheck` helper in `component/proxydialer/http.go`.
 
+/// mihomo `getProxyDelay`: a probe that measures 0 ms answers 503 even
+/// though the upstream replied (`err != nil || delay == 0`).
+#[tokio::test]
+async fn sub_millisecond_probe_answers_503_like_mihomo() {
+    let mut saw_503 = false;
+    for _ in 0..30 {
+        let adapter = TestAdapter::new("T", DialBehavior::SubMillisecond).into_proxy();
+        let state = state_with_proxies(vec![("T", adapter)]);
+        let app = create_router(state);
+        let resp = delay_req(
+            app,
+            format!("/proxies/T/delay?url={}&timeout=1000", url_q()),
+        )
+        .await;
+        if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                &bytes[..],
+                br#"{"message":"An error occurred in the delay test"}"#
+            );
+            saw_503 = true;
+            break;
+        }
+    }
+    assert!(saw_503, "a 0 ms probe must be answered 503");
+}
+
 #[tokio::test]
 async fn h_series_expected_status_table() {
     // Merge of h1..h4: identical setup (one `TestAdapter` whose canned HTTP
@@ -6821,8 +7473,6 @@ async fn h_series_expected_status_table() {
         want_body: Option<&'static [u8]>,
     }
 
-    const ERR_BODY: &[u8] = br#"{"message":"An error occurred in the delay test"}"#;
-
     let cases = [
         Case {
             // h1: no `expected` query param; response is 204 -> success.
@@ -6834,13 +7484,14 @@ async fn h_series_expected_status_table() {
             want_body: None,
         },
         Case {
-            // h2: 500 -> default expected (2xx) misses -> transport error -> 503.
-            label: "h2_default_expected_rejects_non_2xx",
+            // h2: 500 with no `expected`: mihomo's default is "any status",
+            // and an HTTP status never fails the call anyway.
+            label: "h2_default_expected_accepts_any_status",
             canned_status: 500,
             canned_reason: "Server Error",
             expected_param: None,
-            want_http: StatusCode::SERVICE_UNAVAILABLE,
-            want_body: Some(ERR_BODY),
+            want_http: StatusCode::OK,
+            want_body: None,
         },
         Case {
             // h3: 301 is outside 2xx but within the explicit range the caller
@@ -6853,12 +7504,13 @@ async fn h_series_expected_status_table() {
             want_body: None,
         },
         Case {
-            // h4: 204 is inside 2xx but the caller restricted to 200 exactly.
-            label: "h4_expected_range_rejects_out_of_range",
+            // h4: 204 outside the caller's `200`: mihomo still answers 200
+            // with the delay (only the per-URL alive flag changes).
+            label: "h4_expected_range_does_not_fail_the_call",
             canned_status: 204,
             canned_reason: "No Content",
             expected_param: Some("200"),
-            want_http: StatusCode::SERVICE_UNAVAILABLE,
+            want_http: StatusCode::OK,
             want_body: None,
         },
     ];
@@ -6909,11 +7561,11 @@ async fn h_series_expected_status_table() {
 
 #[tokio::test]
 async fn h5_group_member_bad_status_is_left_out() {
-    // A group member whose HTTP response is 500 is missing from the map,
-    // next to a successful member: a per-member failure is neither a
-    // top-level error nor a `0` entry, as in mihomo.
+    // A group member whose dial fails is missing from the map, next to a
+    // successful member: a per-member failure is neither a top-level error
+    // nor a `0` entry, as in mihomo. (An HTTP 500 is not a failure there.)
     let good = TestAdapter::new("good", DialBehavior::InstantOk).into_proxy();
-    let bad = TestAdapter::new("bad", DialBehavior::InstantStatus(500, "Oops")).into_proxy();
+    let bad = TestAdapter::new("bad", DialBehavior::ImmediateError).into_proxy();
     let group = fallback_group("G", vec![Arc::clone(&good), Arc::clone(&bad)]);
     let state = state_with_proxies(vec![("good", good), ("bad", bad), ("G", group)]);
     let app = create_router(state);
@@ -7253,8 +7905,11 @@ async fn get_connection_by_id_returns_notes_live_and_after_close() {
 
     let resp = get(format!("/connections/{}", uuid::Uuid::new_v4())).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // An id that cannot be a detail record answers as mihomo's
+    // `DELETE`-only `/connections/{id}` does.
     let resp = get("/connections/not-a-uuid".into()).await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(resp.headers()["allow"], "DELETE");
 }
 
 #[tokio::test]
@@ -7319,7 +7974,8 @@ async fn delete_connection_by_id_returns_204_and_removes_entry() {
         .await
         .unwrap();
     let json = body_json(resp).await;
-    assert!(json["connections"].as_array().unwrap().is_empty());
+    // mihomo marshals its nil slice: `null`, not `[]`.
+    assert!(json["connections"].is_null(), "{json}");
 }
 
 /// DELETE /connections (no path param) closes every active connection.
@@ -7372,7 +8028,8 @@ async fn delete_all_connections_clears_all() {
         .await
         .unwrap();
     let json = body_json(resp).await;
-    assert!(json["connections"].as_array().unwrap().is_empty());
+    // mihomo marshals its nil slice: `null`, not `[]`.
+    assert!(json["connections"].is_null(), "{json}");
 }
 
 // ── DNS query endpoint tests ─────────────────────────────────────
@@ -7428,75 +8085,55 @@ fn test_state_with_hosts_entry() -> Arc<AppState> {
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
+        inbound: Default::default(),
         cors: Default::default(),
     })
 }
 
-/// POST /dns/query resolves a hosts-trie entry and returns the IP in the
-/// `answer` field.
-#[tokio::test]
-async fn post_dns_query_returns_known_host() {
-    let state = test_state_with_hosts_entry();
-    let app = create_router(state);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/dns/query")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(r#"{"name":"test.local"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let json = body_json(resp).await;
-    assert_eq!(json["name"], "test.local");
-    assert_eq!(json["answer"], "192.0.2.1");
-}
-
-/// POST /dns/query for an unknown name returns `answer: null`.
-#[tokio::test]
-async fn post_dns_query_unknown_name_returns_null_answer() {
-    // Keep this no-answer case upstream-free: intercepted DNS can synthesize
-    // an address even for .invalid.
-    let state = test_state_with_hosts_entry();
-    let app = create_router(state);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/dns/query")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(r#"{"name":"no-such-host.invalid"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let json = body_json(resp).await;
-    assert_eq!(json["name"], "no-such-host.invalid");
-    assert!(json["answer"].is_null());
-}
-
-/// GET /dns/query?name=test.local resolves via the hosts trie.
-#[tokio::test]
-async fn get_dns_query_returns_known_host() {
-    let state = test_state_with_hosts_entry();
-    let app = create_router(state);
-    let resp = app
-        .oneshot(
-            Request::get("/dns/query?name=test.local")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let json = body_json(resp).await;
-    assert_eq!(json["Status"], 0);
-    assert_eq!(json["Question"][0]["Name"], "test.local.");
-    assert_eq!(json["Answer"][0]["data"], "192.0.2.1");
+fn dns_state_with_upstream(upstream_addr: std::net::SocketAddr) -> Arc<AppState> {
+    let resolver = Arc::new(Resolver::new(
+        vec![upstream_addr],
+        vec![],
+        DnsMode::Normal,
+        DomainTrie::new(),
+        true,
+        true,
+    ));
+    let tunnel = Tunnel::new(resolver);
+    let mut raw = test_raw_config();
+    raw.dns = Some(serde_saphyr::from_str("enable: true").unwrap());
+    let meow_config::RebuildResult {
+        proxies,
+        rules,
+        sub_rules,
+        ..
+    } = meow_config::rebuild_from_raw(&raw).unwrap();
+    tunnel.update_proxies(proxies, Default::default());
+    tunnel.update_rules_with_sub_rules(rules, sub_rules);
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.yaml").to_str().unwrap().to_string();
+    std::mem::forget(dir);
+    Arc::new(AppState {
+        tunnel,
+        secret: None,
+        config_path: Some(config_path),
+        raw_config: Arc::new(RwLock::new(raw)),
+        log_tx: test_log_tx(),
+        proxy_providers: Arc::new(DashMap::new()),
+        provider_dialer_registry: Default::default(),
+        ntp_reconcile: None,
+        rule_providers: Arc::new(RwLock::new(HashMap::new())),
+        rule_provider_refresh: Default::default(),
+        proxy_provider_refresh: Default::default(),
+        listeners: vec![],
+        external_ui: None,
+        traffic_feed: Default::default(),
+        dns_server: Default::default(),
+        ui_storage: Default::default(),
+        listener_gate: None,
+        inbound: Default::default(),
+        cors: Default::default(),
+    })
 }
 
 /// GET /dns/query with a non-address `type` relays the upstream `Message`
@@ -7558,48 +8195,7 @@ async fn get_dns_query_txt_relays_upstream_sections_and_flags() {
             .unwrap();
     });
 
-    let resolver = Arc::new(Resolver::new(
-        vec![upstream_addr],
-        vec![],
-        DnsMode::Normal,
-        DomainTrie::new(),
-        true,
-        true,
-    ));
-    let tunnel = Tunnel::new(resolver);
-    let mut raw = test_raw_config();
-    raw.dns = Some(serde_saphyr::from_str("enable: true").unwrap());
-    let meow_config::RebuildResult {
-        proxies,
-        rules,
-        sub_rules,
-        ..
-    } = meow_config::rebuild_from_raw(&raw).unwrap();
-    tunnel.update_proxies(proxies, Default::default());
-    tunnel.update_rules_with_sub_rules(rules, sub_rules);
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.yaml").to_str().unwrap().to_string();
-    std::mem::forget(dir);
-    let state = Arc::new(AppState {
-        tunnel,
-        secret: None,
-        config_path: Some(config_path),
-        raw_config: Arc::new(RwLock::new(raw)),
-        log_tx: test_log_tx(),
-        proxy_providers: Arc::new(DashMap::new()),
-        provider_dialer_registry: Default::default(),
-        ntp_reconcile: None,
-        rule_providers: Arc::new(RwLock::new(HashMap::new())),
-        rule_provider_refresh: Default::default(),
-        proxy_provider_refresh: Default::default(),
-        listeners: vec![],
-        external_ui: None,
-        traffic_feed: Default::default(),
-        dns_server: Default::default(),
-        ui_storage: Default::default(),
-        listener_gate: None,
-        cors: Default::default(),
-    });
+    let state = dns_state_with_upstream(upstream_addr);
 
     let resp = create_router(state)
         .oneshot(
@@ -7619,7 +8215,7 @@ async fn get_dns_query_txt_relays_upstream_sections_and_flags() {
     assert_eq!(json["AD"], true, "upstream AD relayed");
     assert_eq!(json["Question"][0]["Name"], "api.test.");
     assert_eq!(json["Question"][0]["Qtype"], 16);
-    assert_eq!(json["Answer"][0]["data"], "api-relay");
+    assert_eq!(json["Answer"][0]["data"], "\"api-relay\"");
     assert_eq!(json["Answer"][0]["TTL"], 60);
     assert_eq!(
         json["Authority"][0]["type"], 6,
@@ -7651,7 +8247,7 @@ async fn get_dns_query_txt_without_upstream_returns_500() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let json = body_json(resp).await;
-    assert_eq!(json["message"], "DNS query failed");
+    assert_eq!(json["message"], "all DNS requests failed");
 }
 
 // ── DNS cache flush ───────────────────────────────────────────────
@@ -7792,9 +8388,30 @@ async fn get_connections_entry_has_camel_case_shape() {
     // render `host:port` as the connection title instead of the rule type.
     let metadata = conn.get("metadata").expect("metadata is serialised");
     assert_eq!(metadata["host"], "example.com");
-    assert_eq!(metadata["destinationPort"], 80);
+    // Ports are strings in mihomo's `,string` tags.
+    assert_eq!(metadata["destinationPort"], "80");
+    assert_eq!(metadata["sourcePort"], "0");
+    assert_eq!(metadata["inboundPort"], "0");
+    assert_eq!(metadata["uid"], 0);
+    assert_eq!(metadata["dscp"], 0);
+    assert_eq!(metadata["sourceGeoIP"], serde_json::Value::Null);
+    assert_eq!(conn["providerChains"], serde_json::json!([""]));
+    for key in [
+        "sourceIPASN",
+        "destinationIPASN",
+        "inboundIP",
+        "inboundUser",
+        "rematchName",
+        "remoteDestination",
+        "specialProxy",
+        "specialRules",
+        "processPath",
+        "sniffHost",
+    ] {
+        assert_eq!(metadata[key], "", "{key}");
+    }
+    assert_eq!(metadata["type"], "HTTP");
     assert_eq!(metadata["network"], "tcp");
-    assert_eq!(metadata["type"], "Http");
     assert!(
         conn.get("rule_payload").is_none(),
         "snake_case key must not appear"
@@ -7935,7 +8552,8 @@ async fn rule_provider_format_uses_mihomo_names() {
                 payload: Some(vec!["+.example.com".into()]),
                 ..file(&yaml, None)
             },
-            "YamlRule",
+            // mihomo's inline provider has no format: `""`.
+            "",
         ),
     ];
     let raw: HashMap<String, RawRuleProvider> = cases
@@ -7951,6 +8569,7 @@ async fn rule_provider_format_uses_mihomo_names() {
     )
     .expect("every provider loads");
     let state = test_state_default();
+    state.raw_config.write().rule_providers = Some(raw);
     *state.rule_providers.write() = providers;
 
     let get = |uri: String| {
@@ -7963,9 +8582,19 @@ async fn rule_provider_format_uses_mihomo_names() {
             list["providers"][*name]["format"], *expected,
             "list: {name}"
         );
-        let one = body_json(get(format!("/providers/rules/{name}")).await.unwrap()).await;
-        assert_eq!(one["format"], *expected, "one: {name}");
+        // mihomo has no `GET /providers/rules/{name}`: 405, `Allow: PUT`.
+        let one = get(format!("/providers/rules/{name}")).await.unwrap();
+        assert_eq!(one.status(), StatusCode::METHOD_NOT_ALLOWED, "one: {name}");
+        assert_eq!(one.headers()["allow"], "PUT");
     }
+    // Inline providers echo their payload (mihomo `providerForApi.Payload`);
+    // the others carry no such key.
+    assert_eq!(
+        list["providers"]["inline"]["payload"],
+        serde_json::json!(["+.example.com"])
+    );
+    assert!(list["providers"]["yaml"].get("payload").is_none());
+    assert_eq!(list["providers"]["inline"]["vehicleType"], "Inline");
 }
 
 // Exercise actual sockets: an empty statistics map alone cannot prove closure.
@@ -8393,7 +9022,9 @@ async fn put_configs_requires_restart_to_change_the_controller_secret() {
             "mode: global\nsecret: new-yaml-value\n",
             StatusCode::BAD_REQUEST,
         ),
-        ("/configs", "mode: global\n", StatusCode::BAD_REQUEST),
+        // A document that omits `secret` keeps the running one (mihomo
+        // never reads it on reload) — the usual dashboard payload.
+        ("/configs", "mode: global\n", StatusCode::NO_CONTENT),
         (
             "/configs",
             "mode: direct\nsecret: original-yaml-value\n",
@@ -8421,6 +9052,9 @@ async fn put_configs_requires_restart_to_change_the_controller_secret() {
                 "changing the controller secret requires a restart"
             );
             assert_eq!(state.raw_config.read().mode.as_deref(), Some("rule"));
+        }
+        if uri == "/configs" && candidate == "mode: global\n" {
+            assert_eq!(state.raw_config.read().mode.as_deref(), Some("global"));
         }
         assert_eq!(
             state.raw_config.read().secret.as_deref(),
@@ -8487,6 +9121,7 @@ async fn put_configs_duplicate_group_names_rejected() {
     use base64::Engine as _;
     let state = test_state(test_raw_config());
     let yaml = concat!(
+        "strict: true\n",
         "mode: rule\n",
         "proxy-groups:\n",
         "  - name: dup\n",
@@ -8663,6 +9298,7 @@ async fn put_configs_group_cycle_rejected() {
     use base64::Engine as _;
     let state = test_state(test_raw_config());
     let yaml = concat!(
+        "strict: true\n",
         "mode: rule\n",
         "proxy-groups:\n",
         "  - name: A\n",
@@ -9274,6 +9910,7 @@ async fn put_configs_publishes_rule_provider_registry_changes() {
     // A failed PUT (a `dialer-proxy` referencing a missing name hard-fails
     // the rebuild) must leave the committed registry untouched.
     let bad = concat!(
+        "strict: true\n",
         "mode: rule\n",
         "proxies:\n",
         "  - name: p\n",
@@ -9924,14 +10561,14 @@ async fn put_configs_invalid_listeners_rejected_before_commit() {
     use base64::Engine as _;
     let state = test_state(test_raw_config());
 
-    // `udp: true` without `firewall: false` fails `build_named_listeners`.
+    // `transparent: true` with the managed firewall fails `build_named_listeners`.
     let yaml = concat!(
         "mode: rule\n",
         "listeners:\n",
         "  - name: tp\n",
         "    type: tproxy\n",
         "    port: 7895\n",
-        "    udp: true\n",
+        "    transparent: true\n",
         "rules:\n",
         "  - MATCH,DIRECT\n",
     );
@@ -10046,9 +10683,8 @@ async fn put_configs_lan_acl_rejected_before_commit() {
         );
     }
 
-    // PATCH is not an ACL surface (the ACL is a startup snapshot): the
-    // keys are simply not modeled by the patch schema, so this is a
-    // no-op that leaves the committed document alone.
+    // PATCH is an ACL surface, as in mihomo (`inbound.SetAllowedIPs`): the
+    // new list replaces the committed one.
     let resp = create_router(Arc::clone(&state))
         .oneshot(
             Request::builder()
@@ -10067,8 +10703,8 @@ async fn put_configs_lan_acl_rejected_before_commit() {
         let raw = state.raw_config.read();
         assert_eq!(
             raw.lan_allowed_ips.as_deref(),
-            Some(&["10.0.0.0/8".to_string(), "fd00::/8".to_string()][..]),
-            "PATCH must not touch the committed ACL"
+            Some(&["1.2.3.0/24".to_string()][..]),
+            "PATCH replaces the committed ACL"
         );
     }
 }
@@ -10404,10 +11040,10 @@ async fn put_configs_force_tcp_idle_timeout_normalizes_commit() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/rules")
+                .uri("/rules/append")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
-                    r#"{"rules":["DOMAIN-SUFFIX,example.com,DIRECT","MATCH,REJECT"]}"#,
+                    r#"{"rule":"DOMAIN-SUFFIX,example.com,DIRECT"}"#,
                 ))
                 .unwrap(),
         )
@@ -10900,6 +11536,19 @@ async fn get_configs_json(state: &Arc<AppState>) -> serde_json::Value {
     body_json(resp).await
 }
 
+/// The `keys` of a reported `tun` object: `GET /configs` fills mihomo's
+/// defaults (`stack`, `dns-hijack`, ...) into it, so tests of what the
+/// committed section changed look only at those keys.
+fn tun_view(tun: &serde_json::Value, keys: &[&str]) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    for key in keys {
+        if let Some(value) = tun.get(*key) {
+            out.insert((*key).to_string(), value.clone());
+        }
+    }
+    serde_json::Value::Object(out)
+}
+
 /// A GUI's TUN switch (Clash Party, zashboard, …) sends
 /// `PATCH /configs {"tun":{"enable":false}}` and never restarts the core:
 /// the patch must stop the running listener, land in the committed config
@@ -10918,10 +11567,11 @@ async fn patch_configs_tun_disable_stops_listener_and_round_trips() {
 
     let before = get_configs_json(&state).await;
     assert_eq!(
-        before["tun"],
+        tun_view(&before["tun"], &["enable", "mtu"]),
         serde_json::json!({"enable": true, "mtu": 1500})
     );
-    assert_eq!(before["tun-enable"], true);
+    assert_eq!(before["tun"]["enable"], true);
+    assert!(before.get("tun-enable").is_none());
 
     // Re-sending the current state is a no-op: the listener keeps running.
     let resp = patch_configs(&state, serde_json::json!({"tun": {"enable": true}})).await;
@@ -10942,10 +11592,10 @@ async fn patch_configs_tun_disable_stops_listener_and_round_trips() {
 
     let after = get_configs_json(&state).await;
     assert_eq!(
-        after["tun"],
+        tun_view(&after["tun"], &["enable", "mtu"]),
         serde_json::json!({"enable": false, "mtu": 1500})
     );
-    assert_eq!(after["tun-enable"], false);
+    assert_eq!(after["tun"]["enable"], false);
 }
 
 /// Without the `listener-tun` feature a `tun` patch turning TUN on fails
@@ -10957,11 +11607,13 @@ async fn patch_configs_tun_disable_stops_listener_and_round_trips() {
 async fn patch_configs_tun_enable_without_listener_tun_fails_and_rolls_back() {
     let _globals_lane = process_globals_lane().await;
     let state = test_state(test_raw_config());
+    let tun = get_configs_json(&state).await["tun"].clone();
     assert_eq!(
-        get_configs_json(&state).await["tun"],
+        tun_view(&tun, &["enable", "mtu"]),
         serde_json::json!({"enable": false}),
         "no tun: section still reports the switch"
     );
+    assert_eq!(tun["stack"], "gVisor", "mihomo's defaults fill the rest");
 
     // The socket policy starts at the default (enabled) posture.
     assert!(meow_common::outbound_tcp_keepalive().enabled);
@@ -11114,23 +11766,25 @@ async fn patch_configs_tun_merges_over_committed_section() {
     assert_eq!(tun.device.as_deref(), Some("utun9"));
     assert_eq!(tun.mtu, Some(1400));
     assert_eq!(tun.dns_hijack, Some(vec!["any:53".to_string()]));
+    // mihomo's `auto-route` is a bool: a mode string reports as enabled.
     assert_eq!(
-        get_configs_json(&state).await["tun"],
+        tun_view(
+            &get_configs_json(&state).await["tun"],
+            &["enable", "device", "mtu", "auto-route", "dns-hijack"]
+        ),
         serde_json::json!({
             "enable": false,
             "device": "utun9",
             "mtu": 1400,
-            "auto-route": "global",
+            "auto-route": true,
             "dns-hijack": ["any:53"],
         })
     );
 }
 
-/// `inet4-address` may be committed in mihomo's list form (#885), but
-/// `GET /configs` always reports the string form the field's contract
-/// declares — the first entry, the one `parse_tun_config` assigns the
-/// device. Echoing the committed array would break `string | null`
-/// clients; `[]` is unset and reports absent, not an empty array.
+/// `inet4-address` may be committed as a string or in mihomo's list form
+/// (#885); `GET /configs` reports mihomo's list shape (`[]netip.Prefix`)
+/// either way, and `[]`/unset reports mihomo's default address.
 #[tokio::test]
 async fn get_configs_tun_inet4_address_reports_the_string_form() {
     let mut raw = test_raw_config();
@@ -11140,22 +11794,23 @@ async fn get_configs_tun_inet4_address_reports_the_string_form() {
     let state = test_state(raw);
     assert_eq!(
         get_configs_json(&state).await["tun"]["inet4-address"],
-        serde_json::json!("10.9.0.1/30"),
-        "the list form must report its first entry as a string"
+        serde_json::json!(["10.9.0.1/30", "10.8.0.1/30"]),
+        "the list form is reported as a list"
     );
 
     let mut raw = test_raw_config();
     raw.tun = Some(serde_saphyr::from_str("enable: false\ninet4-address: []").unwrap());
     let state = test_state(raw);
     let tun = get_configs_json(&state).await["tun"].clone();
-    assert!(
-        tun.get("inet4-address").is_none(),
-        "[] is unset: the key must be absent, got {tun}"
+    assert_eq!(
+        tun["inet4-address"],
+        serde_json::json!(["198.18.0.1/30"]),
+        "[] is unset: mihomo's default address, got {tun}"
     );
 }
 
 /// PATCH accepts the list form too: the committed section keeps the
-/// spelling the client sent while `GET /configs` still reports a string.
+/// spelling the client sent while `GET /configs` reports a list.
 #[tokio::test]
 async fn patch_configs_tun_inet4_address_accepts_string_and_list_forms() {
     let _globals_lane = process_globals_lane().await;
@@ -11176,7 +11831,7 @@ async fn patch_configs_tun_inet4_address_accepts_string_and_list_forms() {
     );
     assert_eq!(
         get_configs_json(&state).await["tun"]["inet4-address"],
-        serde_json::json!("10.9.0.1/30"),
+        serde_json::json!(["10.9.0.1/30", "10.8.0.1/30"]),
     );
 
     let resp = patch_configs(
@@ -11187,7 +11842,7 @@ async fn patch_configs_tun_inet4_address_accepts_string_and_list_forms() {
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     assert_eq!(
         get_configs_json(&state).await["tun"]["inet4-address"],
-        serde_json::json!("10.7.0.1/30"),
+        serde_json::json!(["10.7.0.1/30"]),
     );
 }
 
@@ -11223,7 +11878,7 @@ async fn put_configs_tun_inet4_address_list_form_reports_the_string_form() {
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     assert_eq!(
         get_configs_json(&state).await["tun"]["inet4-address"],
-        serde_json::json!("10.9.0.1/30"),
+        serde_json::json!(["10.9.0.1/30"]),
     );
 }
 
@@ -11245,9 +11900,8 @@ async fn put_configs_force_garbage_inet4_address_never_reports_non_string() {
     for (payload, want) in [
         (put("[7]"), serde_json::Value::Null),
         (put("{a: 1}"), serde_json::Value::Null),
-        // A committed string reports verbatim — the contract is
-        // `string | absent`, not `valid CIDR | absent`.
-        (put("not-a-cidr"), serde_json::json!("not-a-cidr")),
+        // A committed string reports verbatim, as a one-entry list.
+        (put("not-a-cidr"), serde_json::json!(["not-a-cidr"])),
     ] {
         let resp = create_router(Arc::clone(&state))
             .oneshot(
@@ -11265,9 +11919,10 @@ async fn put_configs_force_garbage_inet4_address_never_reports_non_string() {
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         let tun = get_configs_json(&state).await["tun"].clone();
         if want.is_null() {
-            assert!(
-                tun.get("inet4-address").is_none(),
-                "an unreportable committed value must be absent, got {tun}"
+            assert_eq!(
+                tun["inet4-address"],
+                serde_json::json!(["198.18.0.1/30"]),
+                "an unreportable committed value falls back to the default, got {tun}"
             );
         } else {
             assert_eq!(tun["inet4-address"], want);
@@ -11338,8 +11993,8 @@ async fn patch_configs_tun_stack_commits_and_echoes() {
     );
     assert_eq!(
         get_configs_json(&state).await["tun"]["stack"],
-        "gvisor",
-        "GET /configs echoes the committed value"
+        "gVisor",
+        "GET /configs reports mihomo's canonical stack name"
     );
 
     // Turning TUN off while switching `stack` commits both keys and
@@ -11356,8 +12011,11 @@ async fn patch_configs_tun_stack_commits_and_echoes() {
     assert!(!tun.enable);
     assert_eq!(tun.stack, Some(serde_json::json!("system")));
     assert_eq!(
-        get_configs_json(&state).await["tun"],
-        serde_json::json!({"enable": false, "mtu": 1500, "stack": "system"}),
+        tun_view(
+            &get_configs_json(&state).await["tun"],
+            &["enable", "mtu", "stack"]
+        ),
+        serde_json::json!({"enable": false, "mtu": 1500, "stack": "System"}),
     );
 }
 
@@ -12280,7 +12938,8 @@ async fn rule_provider_refresh_failure_is_readable_and_preserves_last_good() {
         true,
     )
     .unwrap();
-    let before = body_json(api_call(&state, "GET", "/providers/rules/fixture").await).await;
+    let one = |body: serde_json::Value| body["providers"]["fixture"].clone();
+    let before = one(body_json(api_call(&state, "GET", "/providers/rules").await).await);
     for malformed in [false, true] {
         if malformed {
             std::fs::write(&path, "payload: [private-payload-secret").unwrap();
@@ -12295,7 +12954,7 @@ async fn rule_provider_refresh_failure_is_readable_and_preserves_last_good() {
             "Rule provider refresh failed; the last valid rules are unchanged"
         );
         assert!(!message.to_string().contains("private-"));
-        let after = body_json(api_call(&state, "GET", "/providers/rules/fixture").await).await;
+        let after = one(body_json(api_call(&state, "GET", "/providers/rules").await).await);
         assert_eq!(
             before, after,
             "failed refresh must retain last-good metadata"
@@ -12736,6 +13395,31 @@ fn put_configs_warns_on_unknown_keys() {
 
 // ─── Named `type: tun` listeners (spec §3) ─────────────────────────────
 
+/// Owner decision (CF-05..08): a repairable candidate is accepted with the
+/// same `204` Go-shaped answer a clean one gets; the repairs apply to the
+/// in-memory document only (`config repaired:` warnings go to the log, no
+/// extra header or body).
+#[tokio::test]
+async fn put_configs_accepts_a_repairable_candidate_with_the_usual_status() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let resp = put_configs_payload(
+        &state,
+        "mode: rule\nproxies:\n  - {name: ok, type: direct}\n  - {name: bad, type: nosuch}\n\
+         proxy-groups:\n  - {name: g, type: Select, proxies: [ok, bad, ghost]}\n\
+         rules:\n  - DOMAIN,a.test,nonexist\n  - FOO,bar,DIRECT\n  - MATCH,g\n",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(resp.headers().get("x-config-warnings").is_none());
+    let raw = state.raw_config.read();
+    let g = &raw.proxy_groups.as_deref().unwrap()[0];
+    assert_eq!(g.group_type, "select");
+    assert_eq!(g.proxies.as_deref().unwrap(), ["ok"]);
+    assert_eq!(raw.proxies.as_deref().unwrap().len(), 1);
+}
+
 /// PUT a base64 YAML payload into `/configs`; `query` carries `?force`
 /// & friends.
 async fn put_configs_payload(
@@ -12918,15 +13602,26 @@ async fn put_configs_tun_disable_plus_named_tun_staged_ok() {
     );
 }
 
-/// `GET /configs` `tun-enable` reports the top-level section's device
+/// `GET /configs` `tun.enable` reports the top-level section's device
 /// only — a live named device does not read as `tun.enable`.
 #[tokio::test]
 async fn get_configs_tun_enable_ignores_named_tun() {
     let state = test_state(test_raw_config());
     install_named_tun(&state, "edge-tun").await;
     let json = get_configs_json(&state).await;
-    assert_eq!(json["tun-enable"], serde_json::json!(false));
     assert_eq!(json["tun"]["enable"], serde_json::json!(false));
+    let crust = body_json(
+        create_router(Arc::clone(&state))
+            .oneshot(
+                Request::get("/crust/configs")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(crust["tun-enable"], serde_json::json!(false));
 }
 
 /// A resolver rebuild that would move the fake-IP pool while a named
@@ -13014,6 +13709,7 @@ async fn get_listeners_named_tun_reports_no_socket() {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            users: None,
         });
     let resp = create_router(Arc::clone(&state))
         .oneshot(
@@ -13067,6 +13763,7 @@ async fn put_configs_refuses_dropping_running_listener_dependency() {
         max_connections: 256,
         route_override: meow_common::InboundRouteOverride::new(Some("sel"), None),
         routing_mark: None,
+        users: None,
     }];
 
     // The candidate removes the listener AND its forced group — the
@@ -13119,7 +13816,7 @@ async fn put_configs_refuses_undeclared_listener_proxy_under_force() {
         let raw: RawConfig = meow_config::parse_raw_yaml("rules:\n  - MATCH,DIRECT\n").unwrap();
         let state = test_state(raw);
         let yaml = format!(
-            "proxy-providers:\n  feed:\n    type: file\n    path: p.yaml\nlisteners:\n  - name: edge\n    type: mixed\n    port: 0\n    proxy: {decl}\nrules:\n  - MATCH,DIRECT\n"
+            "strict: true\nproxy-providers:\n  feed:\n    type: file\n    path: p.yaml\nlisteners:\n  - name: edge\n    type: mixed\n    port: 0\n    proxy: {decl}\nrules:\n  - MATCH,DIRECT\n"
         );
         let payload = base64::engine::general_purpose::STANDARD.encode(yaml);
         for uri in ["/configs", "/configs?force=true"] {
@@ -13242,7 +13939,8 @@ async fn put_configs_force_gates_malformed_rematch() {
     let state = test_state(test_raw_config());
     // Duplicate group names fail strict AND lenient — the verbatim
     // fallback is the only path the candidates below can reach.
-    const UNBUILDABLE: &str = "proxy-groups:\n\
+    const UNBUILDABLE: &str = "strict: true\n\
+         proxy-groups:\n\
          \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
          \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
 
@@ -13541,7 +14239,8 @@ async fn put_configs_force_gates_malformed_dns_nodes() {
     let state = test_state(test_raw_config());
     // Duplicate group names fail strict AND lenient — the verbatim
     // fallback is the only path the candidates below can reach.
-    const UNBUILDABLE: &str = "proxy-groups:\n\
+    const UNBUILDABLE: &str = "strict: true\n\
+         proxy-groups:\n\
          \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
          \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
 
@@ -13852,4 +14551,744 @@ async fn connections_expose_client_fingerprint_and_mlkem_diagnostics() {
         .expect("plain conn present");
     assert!(plain_conn.get("clientFingerprint").is_none());
     assert!(plain_conn.get("fingerprintMlKem").is_none());
+}
+
+/// `GET /dns/query` answers an A query from the upstream's own message
+/// (Go's `queryDNS` never consults the hosts table), lists the SOA in
+/// `Authority` on NXDOMAIN, and rejects a lowercase type and a bad name
+/// with Go's status codes and texts.
+#[tokio::test]
+async fn get_dns_query_a_nxdomain_and_errors_match_go() {
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::{Name, RData, Record};
+    use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let Ok((len, peer)) = upstream.recv_from(&mut buf).await else {
+                return;
+            };
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            let qname = request.queries[0].name.clone();
+            let mut response =
+                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+            response.add_queries(request.queries.iter().cloned());
+            response.metadata.recursion_available = true;
+            response.metadata.recursion_desired = true;
+            if qname.to_utf8().starts_with("nx.") {
+                response.metadata.response_code = ResponseCode::NXDomain;
+                response.add_authority(Record::from_rdata(
+                    Name::from_ascii("up.test.").unwrap(),
+                    60,
+                    RData::SOA(hickory_proto::rr::rdata::SOA::new(
+                        Name::from_ascii("ns.up.test.").unwrap(),
+                        Name::from_ascii("h.up.test.").unwrap(),
+                        1,
+                        2,
+                        3,
+                        4,
+                        5,
+                    )),
+                ));
+            } else {
+                response.add_answer(Record::from_rdata(
+                    qname,
+                    120,
+                    RData::A(hickory_proto::rr::rdata::A::new(1, 2, 3, 4)),
+                ));
+            }
+            let _ = upstream.send_to(&response.to_bytes().unwrap(), peer).await;
+        }
+    });
+    let state = dns_state_with_upstream(upstream_addr);
+    let get = |uri: &'static str| {
+        let app = create_router(Arc::clone(&state));
+        async move {
+            let resp = app
+                .oneshot(Request::get(uri).body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            (resp.status(), body_json(resp).await)
+        }
+    };
+
+    let (status, json) = get("/dns/query?name=host-a.test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["Status"], 0);
+    assert_eq!(json["Answer"][0]["data"], "1.2.3.4");
+    assert_eq!(json["Answer"][0]["name"], "host-a.test.");
+    assert_eq!(json["Answer"][0]["type"], 1);
+    assert_eq!(json["Answer"][0]["TTL"], 120);
+    assert_eq!(json["Question"][0]["Qclass"], 1);
+    assert_eq!(json["RD"], true);
+    assert_eq!(json["RA"], true);
+
+    // Empty name: the root, still a 200.
+    let (status, json) = get("/dns/query").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["Question"][0]["Name"], ".");
+
+    // NXDOMAIN keeps the rcode and the SOA.
+    let (_, json) = get("/dns/query?name=nx.up.test").await;
+    assert_eq!(json["Status"], 3);
+    assert!(json.get("Answer").is_none());
+    assert_eq!(json["Authority"][0]["type"], 6);
+    assert_eq!(
+        json["Authority"][0]["data"],
+        "ns.up.test. h.up.test. 1 2 3 4 5"
+    );
+
+    // Names print in miekg's escaped form.
+    let (_, json) = get("/dns/query?name=a%20b.test").await;
+    assert_eq!(json["Question"][0]["Name"], "a\\ b.test.");
+
+    // Type names are case-sensitive; unknown ones are a 400.
+    let (status, json) = get("/dns/query?name=host-a.test&type=a").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json["message"], "invalid query type");
+
+    // An unpackable name is Go's 500 "bad rdata".
+    let (status, json) = get("/dns/query?name=a..b").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        json["message"],
+        "all DNS requests failed, first error: dns: bad rdata"
+    );
+
+    // POST is not a registered method: 405 with `Allow: GET`.
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::post("/dns/query?name=a.test")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(resp.headers()["allow"], "GET");
+}
+
+/// mihomo's `wsUpgrade` vets the handshake itself: a bad key, version or
+/// `Connection` header is a text/plain 400 (426 plus
+/// `Sec-WebSocket-Version: 13` for a wrong version), and only an `Upgrade`
+/// header of exactly `websocket` counts as an attempt at all — any other
+/// spelling is a plain GET answered with the streaming body.
+#[tokio::test]
+async fn websocket_handshake_errors_match_go() {
+    let state = test_state_default();
+    let send = |upgrade: &'static str, extra: Vec<(&'static str, &'static str)>| {
+        let app = create_router(Arc::clone(&state));
+        async move {
+            let mut req = Request::get("/traffic")
+                .header("host", "localhost")
+                .header("upgrade", upgrade);
+            for (k, v) in extra {
+                req = req.header(k, v);
+            }
+            app.oneshot(req.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    let good: Vec<(&str, &str)> = vec![
+        ("connection", "Upgrade"),
+        ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("sec-websocket-version", "13"),
+    ];
+    let without = |name: &str| -> Vec<(&'static str, &'static str)> {
+        good.iter().copied().filter(|(k, _)| *k != name).collect()
+    };
+    let with = |name: &str, value: &'static str| -> Vec<(&'static str, &'static str)> {
+        let mut v = without(name);
+        v.push((Box::leak(name.to_string().into_boxed_str()), value));
+        v
+    };
+
+    let resp = send("websocket", with("sec-websocket-version", "12")).await;
+    assert_eq!(resp.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(resp.headers()["sec-websocket-version"], "13");
+    assert_eq!(resp.headers()["content-type"], "text/plain; charset=utf-8");
+
+    let resp = send("websocket", without("sec-websocket-version")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let resp = send("websocket", with("sec-websocket-key", "short")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.headers()["content-type"], "text/plain; charset=utf-8");
+
+    let resp = send("websocket", with("connection", "keep-alive")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // `Connection: keep-alive, Upgrade` passes the Connection check.
+    let resp = send("websocket", with("connection", "keep-alive, Upgrade")).await;
+    assert_ne!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // `Upgrade: WebSocket` is not an attempt for Go's handler: a plain
+    // streaming 200, never a 400/426.
+    let resp = send("WebSocket", with("sec-websocket-version", "12")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// chi's route table: a wrong method on a registered path is a 405 with
+/// one `Allow` line per registered method, an unknown path under a mounted
+/// prefix is a 404 only after auth, `/rules/{n}` has no GET, HEAD and
+/// OPTIONS are never served, and a malformed `%` escape is a bare 400.
+#[tokio::test]
+async fn go_route_table_405_404_and_auth_order() {
+    let state = test_state_with_secret("s3cret");
+    let call = |method: &'static str, uri: &'static str, auth: bool| {
+        let app = create_router(Arc::clone(&state));
+        async move {
+            let mut req = Request::builder().method(method).uri(uri);
+            if auth {
+                req = req.header("authorization", "Bearer s3cret");
+            }
+            let resp = app
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let allow: Vec<String> = resp
+                .headers()
+                .get_all("allow")
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect();
+            (resp.status(), allow)
+        }
+    };
+    // Directly registered routes answer 405 before auth.
+    assert_eq!(
+        call("HEAD", "/", false).await,
+        (StatusCode::METHOD_NOT_ALLOWED, vec!["GET".to_string()])
+    );
+    assert_eq!(
+        call("OPTIONS", "/version", false).await,
+        (StatusCode::METHOD_NOT_ALLOWED, vec!["GET".to_string()])
+    );
+    // Mounted sub-routers authenticate first.
+    assert_eq!(
+        call("POST", "/proxies/x", false).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call("POST", "/proxies/x", true).await,
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            vec!["GET".to_string(), "PUT".to_string(), "DELETE".to_string()]
+        )
+    );
+    assert_eq!(
+        call("GET", "/restart", true).await,
+        (StatusCode::METHOD_NOT_ALLOWED, vec!["POST".to_string()])
+    );
+    // `/rules/{n}` is not a mihomo route at all: a plain 404 for GET.
+    assert_eq!(
+        call("GET", "/rules/0", true).await,
+        (StatusCode::NOT_FOUND, vec![])
+    );
+    // (An unknown rule provider is a 404 before the method check; see
+    // `unknown_rule_provider_is_json_404_for_any_method`.)
+    assert_eq!(call("GET", "/nope", false).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        call("GET", "/proxies/%ZZ", true).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+/// `GET /configs` carries mihomo's key set exactly: the keys crust adds
+/// (`external-controller`, `store-*`, `tun-enable`, `ntp`,
+/// `global-client-fingerprint`) are served from `GET /crust/configs`, and
+/// an unset keep-alive reads `0` like mihomo's.
+#[tokio::test]
+async fn get_configs_has_only_mihomo_keys() {
+    let state = test_state_default();
+    let json = get_configs_json(&state).await;
+    let keys: std::collections::BTreeSet<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for extra in [
+        "external-controller",
+        "global-client-fingerprint",
+        "store-selected",
+        "store-fake-ip",
+        "tun-enable",
+        "ntp",
+    ] {
+        assert!(!keys.contains(extra), "{extra} must not be on /configs");
+    }
+    assert_eq!(json["keep-alive-idle"], 0);
+    assert_eq!(json["keep-alive-interval"], 0);
+    let crust = body_json(
+        create_router(Arc::clone(&state))
+            .oneshot(
+                Request::get("/crust/configs")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    for key in ["store-selected", "store-fake-ip", "tun-enable", "ntp"] {
+        assert!(crust.get(key).is_some(), "{key} missing on /crust/configs");
+    }
+}
+
+/// `GET /rules` reports `size` only for GEOIP/GEOSITE rules; the rest read
+/// `-1`.
+#[tokio::test]
+async fn get_rules_size_is_minus_one_outside_geo_rules() {
+    let state = test_state_default();
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::get("/rules")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let json = body_json(resp).await;
+    for rule in json["rules"].as_array().unwrap() {
+        if !matches!(rule["type"].as_str(), Some("GeoIP" | "GeoSite")) {
+            assert_eq!(rule["size"], -1, "{rule}");
+        }
+    }
+}
+
+/// An unknown rule provider is the JSON 404 for any method (chi's
+/// `findRuleProviderByName` runs before the method check).
+#[tokio::test]
+async fn unknown_rule_provider_is_json_404_for_any_method() {
+    let state = test_state_default();
+    for method in ["GET", "PUT", "POST"] {
+        let resp = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/providers/rules/nope")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method}");
+        assert_eq!(body_json(resp).await["message"], "Resource not found");
+    }
+}
+
+/// `PATCH /configs` on the top-level inbound keys must show in the next
+/// `GET /configs` (mihomo reads them back from its listener/ACL globals);
+/// with no embedder-installed inbounds the committed document is the state.
+#[tokio::test]
+async fn patch_configs_inbound_keys_read_back_from_document() {
+    let state = test_state(test_raw_config());
+    let body = serde_json::json!({
+        "ipv6": true,
+        "allow-lan": true,
+        "bind-address": "127.0.0.1",
+        "lan-allowed-ips": ["10.0.0.0/8"],
+        "lan-disallowed-ips": ["10.1.0.0/16"],
+        "skip-auth-prefixes": ["127.0.0.1/8"],
+        "port": 7001,
+        "socks-port": 7002,
+        "mixed-port": 7003,
+        "redir-port": 7004,
+        "tproxy-port": 7005,
+        "log-level": "warning",
+    });
+    assert_eq!(
+        patch_configs(&state, body).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["ipv6"], true);
+    assert_eq!(json["allow-lan"], true);
+    assert_eq!(json["bind-address"], "127.0.0.1");
+    assert_eq!(json["lan-allowed-ips"], serde_json::json!(["10.0.0.0/8"]));
+    assert_eq!(
+        json["lan-disallowed-ips"],
+        serde_json::json!(["10.1.0.0/16"])
+    );
+    assert_eq!(
+        json["skip-auth-prefixes"],
+        serde_json::json!(["127.0.0.1/8"])
+    );
+    for (key, port) in [
+        ("port", 7001),
+        ("socks-port", 7002),
+        ("mixed-port", 7003),
+        ("redir-port", 7004),
+        ("tproxy-port", 7005),
+    ] {
+        assert_eq!(json[key], port, "{key}");
+    }
+    assert_eq!(json["log-level"], "warning");
+
+    // Go's `*int` takes a negative port; the listener just does not bind.
+    let resp = patch_configs(&state, serde_json::json!({"port": -1})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(get_configs_json(&state).await["port"], 0);
+    // An untouched key keeps its value; ipv6 flips back.
+    let resp = patch_configs(&state, serde_json::json!({"ipv6": false})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["ipv6"], false);
+    assert_eq!(json["mixed-port"], 7003);
+}
+
+/// `log-level` echoes mihomo's canonical lower-case spelling.
+#[tokio::test]
+async fn patch_configs_log_level_reads_back_lowercase() {
+    let state = test_state(test_raw_config());
+    let resp = patch_configs(&state, serde_json::json!({"log-level": "WARNING"})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(get_configs_json(&state).await["log-level"], "warning");
+    let resp = patch_configs(&state, serde_json::json!({"log-level": "info"})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+/// With an embedder-installed inbound surface, `PATCH /configs` swaps the
+/// LAN ACL / skip-auth lists in place, asks the rebind hook for the merged
+/// want (unmentioned keys keep their running value) and `GET /configs`
+/// reports what the hook says is bound.
+#[tokio::test]
+async fn patch_configs_drives_installed_inbounds() {
+    use meow_api::inbound::{InboundLive, InboundPorts, InboundWant, Rebind};
+    use meow_common::{AuthConfig, Credentials, LanAcl};
+
+    let state = test_state(test_raw_config());
+    let acl = Arc::new(LanAcl::new(vec!["0.0.0.0/0".parse().unwrap()], Vec::new()));
+    let auth = Arc::new(AuthConfig::new(
+        Arc::new(Credentials::new(HashMap::new())),
+        Vec::new(),
+    ));
+    let seen: Arc<std::sync::Mutex<Vec<InboundWant>>> = Default::default();
+    let rebind: Rebind = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |want| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                // The "OS" binds what was asked for, except an invalid port.
+                let port = |p: i64| u16::try_from(p).unwrap_or(0);
+                let ports = InboundPorts {
+                    http: port(want.http),
+                    socks: port(want.socks),
+                    redir: port(want.redir),
+                    tproxy: port(want.tproxy),
+                    mixed: port(want.mixed),
+                };
+                seen.lock().unwrap().push(want);
+                ports
+            })
+        })
+    };
+    state.inbound.install(
+        InboundLive {
+            ports: InboundPorts {
+                http: 0,
+                socks: 7002,
+                redir: 0,
+                tproxy: 0,
+                mixed: 7003,
+            },
+            allow_lan: false,
+            bind_address: "*".into(),
+            lan_allowed: vec!["0.0.0.0/0".into(), "::/0".into()],
+            lan_disallowed: None,
+            skip_auth: None,
+        },
+        Some(rebind),
+        Arc::clone(&acl),
+        Arc::clone(&auth),
+    );
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["socks-port"], 7002);
+    assert_eq!(json["mixed-port"], 7003);
+
+    let resp = patch_configs(
+        &state,
+        serde_json::json!({
+            "port": 7001,
+            "allow-lan": true,
+            "bind-address": "127.0.0.2",
+            "lan-allowed-ips": ["10.0.0.0/8"],
+            "lan-disallowed-ips": ["10.1.0.0/16"],
+            "skip-auth-prefixes": ["192.168.0.0/16"],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let want = &seen[0];
+        assert!(want.allow_lan);
+        assert_eq!(want.bind_address, "127.0.0.2");
+        // `port` asked for; the others keep their running value.
+        assert_eq!((want.http, want.socks, want.mixed), (7001, 7002, 7003));
+    }
+    // The ACL and skip-auth lists changed in place.
+    assert!(acl.allows("10.2.0.1".parse().unwrap()));
+    assert!(!acl.allows("10.1.0.1".parse().unwrap()));
+    assert!(!acl.allows("192.0.2.1".parse().unwrap()));
+    assert!(auth.should_skip(&"192.168.1.1".parse().unwrap()));
+    assert!(!auth.should_skip(&"10.0.0.1".parse().unwrap()));
+
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["port"], 7001);
+    assert_eq!(json["socks-port"], 7002);
+    assert_eq!(json["allow-lan"], true);
+    assert_eq!(json["bind-address"], "127.0.0.2");
+    assert_eq!(json["lan-allowed-ips"], serde_json::json!(["10.0.0.0/8"]));
+    assert_eq!(
+        json["skip-auth-prefixes"],
+        serde_json::json!(["192.168.0.0/16"])
+    );
+
+    // A patch without inbound keys does not rebind.
+    let resp = patch_configs(&state, serde_json::json!({"mode": "global"})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // A failed bind (port 0 reported back) is what GET reports.
+    let resp = patch_configs(&state, serde_json::json!({"mixed-port": 99999})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(get_configs_json(&state).await["mixed-port"], 0);
+}
+
+/// A `PUT /configs` document that does not mention `ipv6` /
+/// `tcp-concurrent` keeps the running values (a dashboard's reload payload
+/// is usually a bare profile); an explicit key still wins.
+#[tokio::test]
+async fn put_configs_keeps_running_ipv6_and_tcp_concurrent() {
+    let _globals_lane = process_globals_lane().await;
+    use base64::Engine as _;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            meow_common::dial::set_tcp_concurrent(true);
+        }
+    }
+    let _reset = Reset;
+    let state = test_state(RawConfig {
+        ipv6: Some(true),
+        tcp_concurrent: Some(false),
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    });
+    let put = |yaml: &str| {
+        let payload = base64::engine::general_purpose::STANDARD.encode(yaml);
+        create_router(Arc::clone(&state)).oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/configs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"payload": payload}).to_string(),
+                ))
+                .unwrap(),
+        )
+    };
+    let resp = put("mode: global\nrules:\n  - MATCH,DIRECT\n")
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["mode"], "global");
+    assert_eq!(json["ipv6"], true);
+    assert_eq!(json["tcp-concurrent"], false);
+    assert!(!meow_common::dial::tcp_concurrent());
+
+    let resp = put("ipv6: false\ntcp-concurrent: true\nrules:\n  - MATCH,DIRECT\n")
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["ipv6"], false);
+    assert_eq!(json["tcp-concurrent"], true);
+}
+
+/// Go's `PUT /proxies/{name}` decodes the first JSON value of a chunked
+/// body and answers 204; the buffering extractor used to 400 when the
+/// chunked framing broke after the value (the harness sends the body
+/// without a final chunk terminator the server waits for).
+#[tokio::test]
+async fn chunked_put_body_decodes_first_json_value() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let state = test_state(RawConfig {
+        proxy_groups: Some(vec![RawProxyGroup {
+            name: "sel".into(),
+            group_type: "select".into(),
+            proxies: Some(vec!["DIRECT".into()]),
+            ..Default::default()
+        }]),
+        rules: Some(vec!["MATCH,sel".into()]),
+        ..Default::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = create_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    c.write_all(
+        format!("PUT /proxies/sel HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n12\r\n{{\"name\":\"DIRECT\"}}\r\n0\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), c.read_to_end(&mut out)).await;
+    let head = String::from_utf8_lossy(&out);
+    assert!(head.starts_with("HTTP/1.1 204"), "got: {head}");
+}
+
+/// A plain (non-WebSocket) `GET /logs` stays silent until a log event
+/// passes the level filter, as mihomo's handler writes the response head
+/// with its first streamed line: an idle stream sees no bytes.
+#[tokio::test]
+async fn plain_logs_stream_holds_head_until_first_event() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let state = test_state(test_raw_config());
+    let tx = state.log_tx.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = create_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    c.write_all(format!("GET /logs?level=info HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut buf = [0u8; 512];
+    let idle = tokio::time::timeout(std::time::Duration::from_millis(400), c.read(&mut buf)).await;
+    assert!(idle.is_err(), "no head before the first event");
+    // A below-level event does not release it either.
+    let msg = |level, text: &str| meow_api::log_stream::LogMessage {
+        level,
+        payload: text.to_string(),
+        time: time::OffsetDateTime::now_utc(),
+    };
+    tx.send(msg(meow_api::log_stream::LogLevel::Debug, "quiet"))
+        .unwrap();
+    let idle = tokio::time::timeout(std::time::Duration::from_millis(300), c.read(&mut buf)).await;
+    assert!(idle.is_err(), "below-level event must not release the head");
+    tx.send(msg(meow_api::log_stream::LogLevel::Info, "hello"))
+        .unwrap();
+    let n = tokio::time::timeout(std::time::Duration::from_secs(3), c.read(&mut buf))
+        .await
+        .expect("head after the first matching event")
+        .unwrap();
+    let text = String::from_utf8_lossy(&buf[..n]);
+    assert!(text.starts_with("HTTP/1.1 200"), "got: {text}");
+}
+
+/// `PUT /configs?force=true` re-applies the document's inbound surface
+/// (mihomo `updateListeners` under `force`): ports, allow-lan,
+/// bind-address and the LAN lists come from the document, `null` where it
+/// carries none. A plain PUT leaves the running ones alone.
+#[tokio::test]
+async fn put_configs_force_reapplies_document_inbounds() {
+    let _globals_lane = process_globals_lane().await;
+    use base64::Engine as _;
+    use meow_api::inbound::{InboundLive, InboundPorts, InboundWant, Rebind};
+    use meow_common::{AuthConfig, Credentials, LanAcl};
+
+    let state = test_state(RawConfig {
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    });
+    let acl = Arc::new(LanAcl::new(vec!["10.0.0.0/8".parse().unwrap()], Vec::new()));
+    let auth = Arc::new(AuthConfig::new(
+        Arc::new(Credentials::new(HashMap::new())),
+        vec!["127.0.0.1/8".parse().unwrap()],
+    ));
+    let seen: Arc<std::sync::Mutex<Vec<InboundWant>>> = Default::default();
+    let rebind: Rebind = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |want| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                let port = |p: i64| u16::try_from(p).unwrap_or(0);
+                let ports = InboundPorts {
+                    http: port(want.http),
+                    socks: port(want.socks),
+                    redir: port(want.redir),
+                    tproxy: port(want.tproxy),
+                    mixed: port(want.mixed),
+                };
+                seen.lock().unwrap().push(want);
+                ports
+            })
+        })
+    };
+    state.inbound.install(
+        InboundLive {
+            ports: InboundPorts {
+                http: 7001,
+                socks: 7002,
+                redir: 0,
+                tproxy: 0,
+                mixed: 7003,
+            },
+            allow_lan: false,
+            bind_address: "*".into(),
+            lan_allowed: vec!["10.0.0.0/8".into()],
+            lan_disallowed: None,
+            skip_auth: Some(vec!["127.0.0.1/8".into()]),
+        },
+        Some(rebind),
+        Arc::clone(&acl),
+        Arc::clone(&auth),
+    );
+    let put = |yaml: &str, query: &str| {
+        let payload = base64::engine::general_purpose::STANDARD.encode(yaml);
+        create_router(Arc::clone(&state)).oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/configs{query}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"payload": payload}).to_string(),
+                ))
+                .unwrap(),
+        )
+    };
+    let doc = "mixed-port: 8003\nrules:\n  - MATCH,DIRECT\n";
+    // Plain PUT: running inbounds untouched.
+    let resp = put(doc, "").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(seen.lock().unwrap().is_empty());
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["mixed-port"], 7003);
+    assert_eq!(json["port"], 7001);
+
+    // force: the document is applied, keys it omits go back to defaults.
+    let resp = put(doc, "?force=true").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let json = get_configs_json(&state).await;
+    assert_eq!(json["mixed-port"], 8003);
+    assert_eq!(json["port"], 0);
+    assert_eq!(json["allow-lan"], false);
+    assert_eq!(json["bind-address"], "*");
+    assert_eq!(
+        json["lan-allowed-ips"],
+        serde_json::json!(["0.0.0.0/0", "::/0"])
+    );
+    assert!(json["lan-disallowed-ips"].is_null());
+    assert!(json["skip-auth-prefixes"].is_null());
+    assert!(
+        acl.allows("192.0.2.1".parse().unwrap()),
+        "default ACL admits all"
+    );
+    assert!(!auth.should_skip(&"127.0.0.1".parse().unwrap()));
 }

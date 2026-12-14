@@ -8,6 +8,16 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Changed
+
+- Config repair instead of refusal (CF-05..CF-08): typo-level defects and configs Go
+  accepts now start. The document is repaired in memory (never written back) and every
+  repair is logged as `config repaired: ...`; `-t` lists them and exits 0; `PUT /configs`
+  answers as before. Unknown rule target -> `REJECT`, unparseable rule -> never-matching
+  placeholder, group without members -> `REJECT`, unknown group `type` -> `select`,
+  unknown/unusable proxy -> kept out of the proxy set, unknown `dialer-proxy` ->
+  dropped. `strict: true` keeps the original refusals.
+
 ## [0.31.0] - 2026-12-07 (CRUST)
 
 #### Что нового

@@ -280,6 +280,11 @@ pub trait TargetProbe {
     fn rule_enabled(&self, _rule_index: usize) -> bool {
         true
     }
+    /// An enabled rule matched but the loop moved past it (PASS target,
+    /// absent from the registry, no UDP): upstream's wrapper had already
+    /// counted the hit, so `/rules` needs to know it was not a miss.
+    /// Called once per such rule per scan pass.
+    fn skipped_match(&self, _rule_index: usize) {}
 }
 
 /// Convenience adapter for tests and the legacy call sites: a plain

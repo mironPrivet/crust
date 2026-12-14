@@ -875,11 +875,111 @@ pub struct RawGeoXUrl {
     pub extra: BTreeMap<String, UnknownYamlValue>,
 }
 
+/// Top-level inbound ports (`port`, `socks-port`, `mixed-port`, `redir-port`,
+/// `tproxy-port`) the way Go reads them: a YAML `int` that is later formatted
+/// into `host:port`. A float is truncated (`7890.5` -> `7890`), and a value
+/// outside `0..=65535` (`-1`, `65536`) loads fine — Go only logs `Start HTTP
+/// server error` when it tries to bind. crust does the same: warn, leave the
+/// inbound off (`None`), keep starting. Booleans, lists and non-numeric text
+/// stay hard errors, as in Go. Quoted integers keep loading (crust has always
+/// coerced them; Go rejects them, a pending-decision divergence CF-08).
+fn deserialize_lenient_port<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{self, Visitor};
+    use std::fmt;
+
+    struct LenientPort;
+
+    fn narrow(v: i128) -> Option<u16> {
+        match u16::try_from(v) {
+            Ok(p) => Some(p),
+            Err(_) => {
+                tracing::warn!(
+                    "inbound port {v} is outside 0-65535 — like mihomo the config loads, \
+                     but that inbound will not start"
+                );
+                None
+            }
+        }
+    }
+
+    impl<'de> Visitor<'de> for LenientPort {
+        type Value = Option<u16>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a port number")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(narrow(i128::from(v)))
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(narrow(i128::from(v)))
+        }
+
+        fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+            Ok(narrow(v))
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            if !v.is_finite() {
+                return Err(E::custom("invalid u16"));
+            }
+            Ok(narrow(v.trunc() as i128))
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let t = v.trim();
+            let (neg, rest) = match t.strip_prefix('-') {
+                Some(r) => (true, r),
+                None => (false, t.strip_prefix('+').unwrap_or(t)),
+            };
+            let lower = rest.to_ascii_lowercase();
+            let (radix, digits) = if let Some(d) = lower.strip_prefix("0x") {
+                (16, d.to_string())
+            } else if let Some(d) = lower.strip_prefix("0o") {
+                (8, d.to_string())
+            } else if let Some(d) = lower.strip_prefix("0b") {
+                (2, d.to_string())
+            } else {
+                (10, lower.clone())
+            };
+            if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') {
+                return Err(E::custom("invalid u16"));
+            }
+            match i128::from_str_radix(&digits.replace('_', ""), radix) {
+                Ok(n) => Ok(narrow(if neg { -n } else { n })),
+                Err(_) => Err(E::custom("invalid u16")),
+            }
+        }
+    }
+
+    deserializer.deserialize_any(LenientPort)
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawConfig {
+    #[serde(default, deserialize_with = "deserialize_lenient_port")]
     pub port: Option<u16>,
+    #[serde(default, deserialize_with = "deserialize_lenient_port")]
     pub socks_port: Option<u16>,
+    #[serde(default, deserialize_with = "deserialize_lenient_port")]
     pub mixed_port: Option<u16>,
     pub allow_lan: Option<bool>,
     pub bind_address: Option<String>,
@@ -955,8 +1055,10 @@ pub struct RawConfig {
     /// listener (TCP, host `output` chain, meow-owned rules) for backward
     /// compatibility — mihomo's real-TPROXY semantic is a `listeners:`
     /// `type: tproxy` entry with `transparent: true`.
+    #[serde(default, deserialize_with = "deserialize_lenient_port")]
     pub tproxy_port: Option<u16>,
     /// mihomo's REDIRECT inbound (TCP), rules owned by the deployer.
+    #[serde(default, deserialize_with = "deserialize_lenient_port")]
     pub redir_port: Option<u16>,
     pub tproxy_sni: Option<bool>,
     pub routing_mark: Option<u32>,
@@ -1393,6 +1495,137 @@ pub enum RawAutoRoute {
     Mode(String),
 }
 
+/// `listeners[].port` the way mihomo reads it (`utils.NewUnsignedRanges`):
+/// a number or a string of ranges — `7890`, `10000-10010`, `7890,7891`,
+/// `7890/7891-7893`; empty or `*` means no explicit port. Go listens on
+/// every port in the list; the expanded list is kept in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawListenerPort {
+    text: String,
+    ports: Vec<u16>,
+}
+
+/// Go has no cap besides "at most 28 ranges"; a range such as `1-65535`
+/// would open tens of thousands of sockets, so crust refuses past this.
+pub const MAX_LISTENER_PORTS: usize = 4096;
+
+impl RawListenerPort {
+    /// Parse Go's range-list syntax.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed == "*" {
+            return Ok(Self {
+                text: text.to_string(),
+                ports: Vec::new(),
+            });
+        }
+        let unified = trimmed.replace(',', "/");
+        let items: Vec<&str> = unified.split('/').collect();
+        if items.len() > 28 {
+            return Err("too many ranges to use, maximum support 28 ranges".to_string());
+        }
+        let one = |s: &str| -> Result<u16, String> {
+            let s = s.trim_matches(|c| c == '[' || c == ']' || c == ' ');
+            let v: u64 = s.parse().map_err(|_| format!("invalid range: {trimmed}"))?;
+            u16::try_from(v).map_err(|_| format!("port {v} exceeds 65535"))
+        };
+        let mut ports = Vec::new();
+        for item in items {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = item.split('-').collect();
+            let (lo, hi) = match parts.as_slice() {
+                [a] => {
+                    let a = one(a)?;
+                    (a, a)
+                }
+                [a, b] => {
+                    let (a, b) = (one(a)?, one(b)?);
+                    (a.min(b), a.max(b))
+                }
+                _ => return Err(format!("invalid range: {item}")),
+            };
+            for p in lo..=hi {
+                if ports.len() >= MAX_LISTENER_PORTS {
+                    return Err(format!(
+                        "port list expands beyond {MAX_LISTENER_PORTS} ports"
+                    ));
+                }
+                ports.push(p);
+            }
+        }
+        Ok(Self {
+            text: text.to_string(),
+            ports,
+        })
+    }
+
+    /// Every port in written order; empty when the key said `""`/`*`.
+    pub fn ports(&self) -> &[u16] {
+        &self.ports
+    }
+
+    /// The first port, the one a single-socket listener binds.
+    pub fn first(&self) -> Option<u16> {
+        self.ports.first().copied()
+    }
+}
+
+impl RawListener {
+    /// The single port a one-socket listener binds: the first port of
+    /// `port:`, `None` when the key is absent or `""`/`*`.
+    pub fn single_port(&self) -> Option<u16> {
+        self.port.as_ref().and_then(RawListenerPort::first)
+    }
+}
+
+impl From<u16> for RawListenerPort {
+    fn from(p: u16) -> Self {
+        Self {
+            text: p.to_string(),
+            ports: vec![p],
+        }
+    }
+}
+
+impl Serialize for RawListenerPort {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match (self.ports.as_slice(), self.text.trim().parse::<u16>()) {
+            ([_], Ok(n)) => s.serialize_u16(n),
+            _ => s.serialize_str(&self.text),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RawListenerPort {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{self, Visitor};
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = RawListenerPort;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a port number or a port range list such as \"10000-10010,10020\"")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                u16::try_from(v)
+                    .map(RawListenerPort::from)
+                    .map_err(|_| E::custom(format!("port {v} exceeds 65535")))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u16::try_from(v)
+                    .map(RawListenerPort::from)
+                    .map_err(|_| E::custom(format!("invalid port {v}")))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                RawListenerPort::parse(v).map_err(E::custom)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 /// One entry in the `listeners:` array.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -1403,7 +1636,7 @@ pub struct RawListener {
     /// Optional when `listen` is a `host:port` socket address. `0` (or omitted
     /// with no port in `listen`) means the OS assigns an ephemeral port at bind.
     #[serde(default)]
-    pub port: Option<u16>,
+    pub port: Option<RawListenerPort>,
     pub listen: Option<String>,
     pub tproxy_sni: Option<bool>,
     /// `tproxy` listeners only: whether meow installs and owns the platform
@@ -1649,6 +1882,9 @@ pub struct RawDns {
     pub fake_ip_range: Option<String>,
     /// Optional additional IPv6 fake-IP pool (mihomo `fake-ip-range6`).
     pub fake_ip_range6: Option<String>,
+    /// TTL (seconds) of synthesised fake-IP answers (mihomo `fake-ip-ttl`,
+    /// default 1, values below 1 are raised to 1).
+    pub fake_ip_ttl: Option<i64>,
     /// Fake-IP filter mode: `blacklist` (default) or `whitelist`. Controls
     /// how `fake_ip_filter` patterns are interpreted.
     pub fake_ip_filter_mode: Option<String>,
@@ -1726,6 +1962,9 @@ pub struct RawDns {
     pub nameserver_policy_exclusive: Option<bool>,
     /// Controls when the `fallback:` nameservers replace the primary result.
     pub fallback_filter: Option<RawFallbackFilter>,
+    /// mihomo `fallback-lazy-query`: ask `fallback:` only after the main
+    /// answer was rejected, instead of racing it from the start.
+    pub fallback_lazy_query: Option<bool>,
     /// mihomo `prefer-h3`: every `https://` nameserver prefers HTTP/3 and
     /// falls back to HTTP/1.1 when the QUIC exchange fails. A per-entry
     /// `?h3=true` overrides it (HTTP/3 only), `?h3=false` turns it off, and
@@ -1811,6 +2050,9 @@ pub struct RawFallbackFilter {
     pub geoip_code: Option<String>,
     pub ipcidr: Option<Vec<String>>,
     pub domain: Option<Vec<String>>,
+    /// `geosite:` categories whose domains skip the primary servers
+    /// (mihomo `fallback-filter.geosite`, deprecated there).
+    pub geosite: Option<Vec<String>>,
     /// Unmodelled keys — warned on by `validation` (issue #974).
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,
@@ -1864,6 +2106,10 @@ pub struct RawProxyGroup {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// mihomo `disable-udp:` — the group reports no UDP support whatever
+    /// its members do (`select` / `url-test` / `fallback` / `load-balance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_udp: Option<bool>,
     /// Keys no field above models land here — `validation` warns on them
     /// (e.g. `test-timeout`, which mihomo spells `timeout`; issue #974).
     #[serde(flatten)]

@@ -43,8 +43,48 @@ pub fn parse_rules_full(
     sub_rules: &SubRuleBlocks,
     strict: bool,
 ) -> Result<Vec<Box<dyn Rule>>, anyhow::Error> {
-    let mut rules: Vec<Box<dyn Rule>> = Vec::new();
-    for line in raw_rules {
+    parse_rules_full_with_targets(raw_rules, providers, ctx, sub_rules, strict, None)
+}
+
+/// [`parse_rules_full`] that also repairs rules against the built
+/// proxy/group map `targets` (CF-06). Outside `strict`, a typo-level
+/// defect is repaired in memory, an unknown target becomes `REJECT`, and
+/// an unrepairable rule keeps its slot as a never-matching placeholder —
+/// each with one `config repaired:` warning. `strict` keeps the refusal.
+pub(crate) fn parse_rules_full_with_targets(
+    raw_rules: &[String],
+    providers: &HashMap<String, Arc<dyn RuleSet>>,
+    ctx: &ParserContext,
+    sub_rules: &SubRuleBlocks,
+    strict: bool,
+    targets: Option<&crate::rule_repair::TargetMap>,
+) -> Result<Vec<Box<dyn Rule>>, anyhow::Error> {
+    let mut rules: Vec<Box<dyn Rule>> = Vec::with_capacity(raw_rules.len());
+    for (index, line) in raw_rules.iter().enumerate() {
+        if !strict {
+            let parse = |l: &str| parse_one_rule_or_subrule(l, providers, ctx, sub_rules);
+            let mentions = meow_rules::line_mentions_rematch_name(line);
+            match crate::rule_repair::repair_and_parse(
+                line, index, "rules", targets, &parse, mentions,
+            ) {
+                Ok(Some(rule)) => {
+                    if let Some(reason) =
+                        domain_payload_defect(rule.as_ref()).filter(|_| !rule.never_matches())
+                    {
+                        warn!("rules: '{}' has {reason}", line.trim());
+                    }
+                    rules.push(rule);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(anyhow::anyhow!(
+                        "rules: malformed REMATCH-NAME predicate in '{}': {e}",
+                        line.trim()
+                    ));
+                }
+            }
+            continue;
+        }
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -293,7 +333,13 @@ mod tests {
             let ok =
                 parse_one_rule_or_subrule(line, &providers, &ParserContext::default(), &sub_rules);
             let rule = ok.unwrap_or_else(|e| panic!("{line}: must parse, got {e}"));
-            assert_eq!(rule.payload(), &line[9..], "{line}: /rules payload");
+            // mihomo's SUB-RULE payload is the cond text alone (the block
+            // name is the rule's target); a plain reference shows the name.
+            let expected = match line[9..].rfind(')') {
+                Some(close) if line[9..].starts_with('(') => &line[9..][..=close],
+                _ => &line[9..],
+            };
+            assert_eq!(rule.payload(), expected, "{line}: /rules payload");
         }
 
         for (line, needle) in [
@@ -338,9 +384,10 @@ mod tests {
             "MATCH,DIRECT".to_string(),
         ];
 
-        let rules =
-            parse_rules(&raw, &ctx, false).expect("lenient mode warn-skips the unparseable line");
-        assert_eq!(rules.len(), 1, "only MATCH survives the skipped line");
+        let rules = parse_rules(&raw, &ctx, false)
+            .expect("lenient mode keeps the unparseable line as a placeholder");
+        assert_eq!(rules.len(), 2, "the bad line keeps its slot (CF-06)");
+        assert!(rules[0].never_matches());
 
         let err = parse_rules(&raw, &ctx, true).err().unwrap();
         assert!(
@@ -430,7 +477,8 @@ mod tests {
             let warns = cap.take();
             assert_eq!(rules.len(), 1, "{line}: lenient mode must keep the rule");
             assert!(
-                warns.contains("dead domain payload") && warns.contains(line),
+                (warns.contains("dead domain payload") || warns.contains("missing payload"))
+                    && warns.contains(line),
                 "{line}: the dead payload must be surfaced, got: {warns}"
             );
             let err = parse_rules(&raw, &ctx, true)
@@ -463,13 +511,22 @@ mod tests {
         ] {
             let raw = vec![line.to_string()];
             let cap = WarnCapture::start();
-            let rules = parse_rules(&raw, &ctx, false).expect("lenient mode keeps the rule");
+            let rules = parse_rules(&raw, &ctx, false).expect("lenient mode keeps the slot");
             let warns = cap.take();
-            assert_eq!(rules.len(), 1, "{line}: lenient mode must keep the rule");
+            assert_eq!(rules.len(), 1, "{line}: lenient mode must keep the slot");
+            // CF-06: the match-all is NOT kept live — it becomes a
+            // never-matching placeholder with a loud repair warning.
             assert!(
-                warns.contains(needle) && warns.contains(line),
-                "{line}: the match-all defect must be surfaced, got: {warns}"
+                rules[0].never_matches(),
+                "{line}: must not stay a match-all"
             );
+            assert!(
+                warns.contains("config repaired:")
+                    && warns.contains("missing payload")
+                    && warns.contains(line),
+                "{line}: the defect must be surfaced, got: {warns}"
+            );
+            let _ = needle;
             assert!(
                 parse_rules(&raw, &ctx, true).is_err(),
                 "{line}: strict mode must reject the empty payload"
@@ -488,11 +545,17 @@ mod tests {
         let ctx = ParserContext::default();
         let raw = vec!["DOMAIN-KEYWORD,,REJECT".to_string()];
         let cap = WarnCapture::start();
-        let rules = parse_rules(&raw, &ctx, false).expect("lenient mode keeps the rule");
+        let rules = parse_rules(&raw, &ctx, false).expect("lenient mode keeps the slot");
         let warns = cap.take();
-        assert_eq!(rules.len(), 1, "lenient mode must keep the rule");
+        assert_eq!(rules.len(), 1, "lenient mode must keep the slot");
         assert!(
-            warns.contains("matches every flow") && warns.contains("DOMAIN-KEYWORD,,REJECT"),
+            rules[0].never_matches(),
+            "an empty needle must not match all"
+        );
+        assert!(
+            warns.contains("config repaired:")
+                && warns.contains("missing payload")
+                && warns.contains("DOMAIN-KEYWORD,,REJECT"),
             "the silent match-all must be surfaced, got: {warns}"
         );
         let err = parse_rules(&raw, &ctx, true)
@@ -535,6 +598,28 @@ mod tests {
                 "{line}: strict mode must reject the nested defect"
             );
         }
+    }
+
+    /// mihomo compiles `DOMAIN-REGEX` with regexp2, so look-ahead /
+    /// look-behind patterns load; the rule must stay in the list (the
+    /// `regex` crate alone refused it and the rule was repaired away).
+    #[test]
+    fn lookahead_domain_regex_is_kept_not_dropped() {
+        let ctx = ParserContext::default();
+        let raw = vec![
+            "DOMAIN-REGEX,^(?!a),NOT-A".to_string(),
+            "MATCH,DIRECT".to_string(),
+        ];
+        let rules = parse_rules(&raw, &ctx, true).expect("look-ahead regex must load in strict");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].adapter(), "NOT-A");
+        let host = |h: &str| meow_common::Metadata {
+            host: h.into(),
+            ..Default::default()
+        };
+        let helper = meow_common::RuleMatchHelper;
+        assert!(rules[0].match_metadata(&host("bcd.example"), &helper));
+        assert!(!rules[0].match_metadata(&host("abc.example"), &helper));
     }
 
     /// The payload check must not false-positive: legal payloads on every

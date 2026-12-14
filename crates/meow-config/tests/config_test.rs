@@ -134,7 +134,7 @@ proxy-groups:
       - node-a
 "#;
 
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a group named after a leaf proxy must be rejected");
@@ -177,7 +177,7 @@ proxy-groups:
       - node-b
 "#;
 
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("duplicate group names must be rejected");
@@ -201,7 +201,7 @@ proxy-groups:
     type: not-a-real-type
 "#;
 
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a duplicate that cannot build must still be rejected");
@@ -225,7 +225,7 @@ proxy-groups:
     proxies: [DIRECT]
 "#;
 
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a duplicate whose first block cannot build is still a duplicate");
@@ -290,7 +290,7 @@ proxy-groups:
 "#
         );
 
-        let err = load_config_from_str(&yaml)
+        let err = load_config_from_str(&format!("strict: true\n{yaml}"))
             .await
             .err()
             .unwrap_or_else(|| panic!("a group named {name} must be rejected"));
@@ -308,7 +308,7 @@ proxy-groups:
     type: select
     proxies: [DIRECT]
 "#;
-    load_config_from_str(yaml)
+    load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .expect("names are matched byte-exactly — 'direct' is not 'DIRECT'");
 }
@@ -330,7 +330,7 @@ async fn test_group_cycle_is_rejected_both_declaration_orders() {
         ),
     ] {
         let yaml = format!("proxy-groups:\n{groups}\n");
-        let err = load_config_from_str(&yaml)
+        let err = load_config_from_str(&format!("strict: true\n{yaml}"))
             .await
             .err()
             .unwrap_or_else(|| panic!("a declared group cycle must be rejected: {groups}"));
@@ -349,7 +349,7 @@ async fn test_group_self_reference_is_rejected() {
 proxy-groups:
   - {name: A, type: select, proxies: [A, DIRECT]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a self-referencing group must be rejected");
@@ -369,7 +369,7 @@ proxy-groups:
   - {name: A, type: select, proxies: [B]}
   - {name: B, type: select, proxies: [A]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a leafless group cycle must be rejected");
@@ -394,7 +394,7 @@ proxy-groups:
   - {name: C, type: select, proxies: [D]}
   - {name: D, type: select, proxies: [node-a]}
 "#;
-    load_config_from_str(yaml)
+    load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .expect("a diamond is acyclic and must build");
 
@@ -404,7 +404,7 @@ proxy-groups:
   - {name: A, type: select, proxies: [B, DIRECT]}
   - {name: B, type: select, proxies: [A]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a tail feeding a cycle must be rejected");
@@ -449,7 +449,7 @@ proxy-groups:
   - {name: B, type: select, proxies: [C]}
   - {name: C, type: select, proxies: [A]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a three-node group cycle must be rejected");
@@ -468,7 +468,7 @@ async fn test_global_group_self_reference_is_rejected() {
 proxy-groups:
   - {name: GLOBAL, type: select, proxies: [GLOBAL, DIRECT]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a self-referencing GLOBAL group must be rejected");
@@ -479,22 +479,28 @@ proxy-groups:
     );
 }
 
-/// `strict: true` must not false-positive on legal `hosts:` keys: a
-/// trailing-dot spelling (`x.com.`, `x.com..`, `+.z.com.`) normalizes
-/// onto the same live trie slot as `x.com` — only genuinely dead keys
-/// (empty labels, refused bodies) are flagged.
+/// A trailing-dot `hosts:` key is not a valid domain pattern in mihomo
+/// (`ValidAndSplitDomain` rejects it, so Go refuses the config), and the
+/// trie has refused such keys since `7653e1ff`. `strict: true` therefore
+/// hard-errors on it; lenient mode warns and skips the key. (This test used
+/// to assert the pre-rework #822 behaviour, where the trie stripped the dot.)
 #[tokio::test]
-async fn test_strict_hosts_accepts_trailing_dot_keys() {
-    let yaml = r#"
-strict: true
-hosts:
-  "x.com.": "1.2.3.4"
-  "y.com..": "1.2.3.5"
-  "+.z.com.": "1.2.3.6"
-"#;
-    load_config_from_str(yaml)
+async fn test_strict_hosts_rejects_trailing_dot_keys() {
+    for key in ["x.com.", "y.com..", "+.z.com."] {
+        let yaml = format!("strict: true\nhosts:\n  \"{key}\": \"1.2.3.4\"\n");
+        let err = load_config_from_str(&yaml)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("strict must reject the trailing-dot key {key:?}"));
+        assert!(
+            err.to_string().contains("not a valid domain pattern"),
+            "{key:?}: unexpected error: {err}"
+        );
+    }
+    // The same keys without `strict` load (warn + skip) and a plain key stays live.
+    load_config_from_str("hosts:\n  \"x.com.\": \"1.2.3.4\"\n  \"ok.com\": \"1.2.3.5\"\n")
         .await
-        .expect("trailing-dot hosts keys are live keys — strict must not flag them");
+        .expect("lenient mode warns about the key instead of failing");
 }
 
 /// The same strict run must still catch a key that is actually dead: an
@@ -545,7 +551,7 @@ proxy-groups:
   - {name: A, type: relay, proxies: [B, DIRECT]}
   - {name: B, type: relay, proxies: [A]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a relay group cycle must be rejected");
@@ -583,7 +589,7 @@ async fn test_group_self_reference_with_exclude_filter_is_rejected() {
 proxy-groups:
   - {name: A, type: select, proxies: [A, DIRECT], exclude-filter: "^A$"}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a filtered-out self-reference is still a declared cycle");
@@ -604,7 +610,7 @@ proxy-groups:
   - {name: A, type: select, proxies: [B, ghost]}
   - {name: B, type: select, proxies: [A]}
 "#;
-    let err = load_config_from_str(yaml)
+    let err = load_config_from_str(&format!("strict: true\n{yaml}"))
         .await
         .err()
         .expect("a cycle with a missing member is still a declared cycle");
@@ -761,6 +767,28 @@ external-ui-name: metacubexd
         config.api.external_ui,
         Some(std::path::PathBuf::from("/usr/share/openclash/ui"))
     );
+}
+
+/// mihomo's `disable-udp: true` makes a group report no UDP support even
+/// over a UDP-capable member; the key is parsed for every selectable type.
+#[tokio::test]
+async fn test_proxy_group_disable_udp() {
+    let yaml = r#"
+proxies:
+  - name: node-a
+    type: direct
+proxy-groups:
+  - {name: off-sel, type: select, proxies: [node-a], disable-udp: true}
+  - {name: off-ut, type: url-test, proxies: [node-a], disable-udp: true}
+  - {name: off-fb, type: fallback, proxies: [node-a], disable-udp: true}
+  - {name: off-lb, type: load-balance, proxies: [node-a], disable-udp: true}
+  - {name: on-sel, type: select, proxies: [node-a]}
+"#;
+    let config = load_config_from_str(yaml).await.unwrap();
+    for name in ["off-sel", "off-ut", "off-fb", "off-lb"] {
+        assert!(!config.proxies[name].support_udp(), "{name}");
+    }
+    assert!(config.proxies["on-sel"].support_udp());
 }
 
 /// mihomo's `hidden:` / `icon:` group keys reach every group type the
@@ -1376,7 +1404,10 @@ dns:
   nameserver:
     - quic://dns.adguard.com
 "#;
-    match load_config_from_str(yaml).await {
+    // Default mode: the entry is dropped with a `config repaired:` warning
+    // on a build without the feature (CF-05); `strict` keeps the refusal
+    // that names the feature.
+    match load_config_from_str(&format!("strict: true\n{yaml}")).await {
         Ok(_) if cfg!(feature = "dns-quic") => {}
         Ok(_) => panic!("this entry must be refused without the dns-quic feature"),
         Err(err) if cfg!(feature = "dns-quic") => panic!("{err}"),
@@ -1938,9 +1969,11 @@ rules:
   - MATCH,DIRECT
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    // Only the MATCH rule survives.
-    assert_eq!(config.rules.len(), 1);
-    assert_eq!(config.rules[0].rule_type().to_string(), "MATCH");
+    // CF-06: the bad rule keeps its slot as a never-matching placeholder
+    // (rule numbering and hit counts stay stable), then MATCH.
+    assert_eq!(config.rules.len(), 2);
+    assert!(config.rules[0].never_matches());
+    assert_eq!(config.rules[1].rule_type().to_string(), "MATCH");
 }
 
 // ─── SUB-RULE (M1.D-7) ─────────────────────────────────────────────
@@ -1955,7 +1988,10 @@ rules:
   - SUB-RULE,MISSING
   - MATCH,DIRECT
 "#;
-    let Err(err) = load_config_from_str(yaml).await else {
+    // Default mode repairs it (never-matching placeholder + warning);
+    // `strict: true` keeps the hard error.
+    assert!(load_config_from_str(yaml).await.is_ok());
+    let Err(err) = load_config_from_str(&format!("strict: true\n{yaml}")).await else {
         panic!("expected error");
     };
     let msg = format!("{err:#}");
@@ -2033,6 +2069,8 @@ async fn sub_rule_block_match_returns_inner_target() {
     use meow_common::{Metadata, RuleMatchHelper};
     let yaml = r#"
 mixed-port: 7890
+proxies:
+  - {name: Stream, type: direct}
 sub-rules:
   STREAMING:
     - DOMAIN-SUFFIX,netflix.com,Stream
@@ -2496,7 +2534,7 @@ tproxy-port: 7893
         .listeners
         .named
         .iter()
-        .find(|nl| nl.name == "tproxy")
+        .find(|nl| nl.name == "DEFAULT-TPROXY")
         .expect("tproxy shorthand listener must exist");
     match &tproxy.spec {
         ListenerSpec::TProxy { firewall, .. } => {
@@ -2630,12 +2668,11 @@ listeners:
     assert_eq!(udp_timeout, 120);
 }
 
-/// `udp: true` without `firewall: false` is a hard error — the managed
-/// firewall only installs host TCP REDIRECT rules and cannot express UDP
-/// TPROXY policy routing, so silently degrading to TCP-only is not an
-/// option.
+/// CF-03: mihomo's tproxy loads with `udp: true` whatever the firewall mode.
+/// The managed firewall cannot install UDP TPROXY rules, so crust keeps the
+/// config loadable, warns, and serves TCP only (never a silent UDP promise).
 #[tokio::test]
-async fn test_tproxy_udp_requires_external_firewall() {
+async fn test_tproxy_udp_with_managed_firewall_degrades_to_tcp() {
     for firewall_line in ["", "    firewall: true\n"] {
         let yaml = format!(
             r#"
@@ -2646,13 +2683,21 @@ listeners:
 {firewall_line}    udp: true
 "#
         );
-        let err = load_config_from_str(&yaml)
+        let config = load_config_from_str(&yaml)
             .await
-            .err()
-            .expect("udp: true with managed firewall must fail");
+            .expect("udp: true with managed firewall must load");
+        let l = &config.listeners.named[0];
         assert!(
-            err.to_string().contains("firewall: false"),
-            "error must name the required setting, got: {err}"
+            matches!(
+                l.spec,
+                meow_config::ListenerSpec::TProxy {
+                    udp: false,
+                    firewall: true,
+                    ..
+                }
+            ),
+            "{:?}",
+            l.spec
         );
     }
 }
@@ -3680,7 +3725,7 @@ async fn test_redir_port_is_mihomo_redirect() {
         .listeners
         .named
         .iter()
-        .find(|nl| nl.name == "redir")
+        .find(|nl| nl.name == "DEFAULT-REDIR")
         .expect("redir shorthand listener must exist");
     assert_eq!(
         redir.spec,
@@ -4789,8 +4834,10 @@ mod ntp_resolution {
     /// (Codex review: same-name unbuildable node bypass).
     #[test]
     fn declared_dialer_target_requires_a_buildable_type() {
+        // Parsed without the in-memory repair pass: this pins the
+        // verbatim-commit mirror's contract on documents as written.
         let check = |yaml: &str| {
-            let raw = meow_config::parse_raw_yaml(yaml).unwrap();
+            let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
             let ntp = meow_config::resolve_ntp(&raw).unwrap();
             meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
         };
@@ -4824,7 +4871,8 @@ mod ntp_resolution {
             "ntp:\n  enable: true\n  dialer-proxy: front\nproxies:\n  - name: front\n    type: socks5\n"
         )
         .is_err());
-        // Same hole on the group lane: an unknown group `type:` fails.
+        // Same hole on the group lane: an unknown group `type:` fails
+        // (under `strict`; the default mode repairs it to `select`).
         assert!(check(
             "ntp:\n  enable: true\n  dialer-proxy: g\nproxy-groups:\n  - name: g\n    type: not-a-group\n    proxies: [DIRECT]\n"
         )
@@ -4909,7 +4957,9 @@ mod ntp_resolution {
             "unexpected error: {e}"
         );
         // The built map agrees: `b` lands, `a` and `c` do not.
-        let raw = meow_config::parse_raw_yaml(
+        // (Unrepaired document: the default mode would turn `c` into a
+        // `select` group and land all three.)
+        let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(
             "proxy-groups:\n  - name: a\n    type: select\n    proxies: [b]\n  - name: b\n    type: select\n    proxies: [DIRECT, c]\n  - name: c\n    type: not-a-group\n    proxies: [DIRECT]\n",
         )
         .unwrap();
@@ -4935,7 +4985,8 @@ mod ntp_resolution {
     #[test]
     fn ntp_declared_global_static_leaf_binding_decides() {
         let check = |yaml: &str| {
-            let raw = meow_config::parse_raw_yaml(yaml).unwrap();
+            // Unrepaired document: pins the mirror's verdict on the raw text.
+            let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
             let ntp = meow_config::resolve_ntp(&raw).unwrap();
             meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
         };
@@ -5448,20 +5499,28 @@ proxies:
     connect-timeout: fast
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    // An unsupported or missing type is hidden; a supported type with bad
-    // fields still binds as a dead placeholder.
+    // An unsupported or missing type is kept out of the proxy set (CF-08:
+    // rules naming it become REJECT, groups lose the member); a supported
+    // type with bad fields still binds as a dead placeholder.
     assert!(!config.proxies.contains_key("unknown-type"));
-    assert_dead_placeholder(
-        &config,
-        "missing-type",
-        meow_common::AdapterType::Unavailable,
-    );
+    assert!(!config.proxies.contains_key("missing-type"));
     assert_dead_placeholder(&config, "bad-direct", meow_common::AdapterType::Unavailable);
+}
+
+/// Go's weak decoder renders a numeric `name: 7` as the string "7"
+/// (`structure.decodeString`), so it is a valid node name, not an unusable one.
+#[tokio::test]
+async fn numeric_static_leaf_name_is_weak_decoded_like_go() {
+    let yaml = "proxies:\n  - type: socks5\n    name: 7\n    server: 127.0.0.1\n    port: 1080\n";
+    let config = load_config_from_str(&format!("strict: true\n{yaml}"))
+        .await
+        .expect("numeric name loads");
+    assert!(config.proxies.contains_key("7"));
 }
 
 #[tokio::test]
 async fn invalid_static_leaf_names_skip_leniently_and_fail_strictly() {
-    for name_line in ["    name: \"\"\n", "    name: \"   \"\n", "    name: 7\n"] {
+    for name_line in ["    name: \"\"\n", "    name: \"   \"\n"] {
         let yaml = format!(
             "proxies:\n  - type: socks5\n{name_line}    server: 127.0.0.1\n    port: 1080\n"
         );
@@ -5527,7 +5586,10 @@ rules:
 #[test]
 fn ntp_declared_check_ignores_unbindable_leaf_names() {
     let yaml = "ntp:\n  enable: true\n  dialer-proxy: G\nproxies:\n  - name: \"  \"\n    type: direct\nproxy-groups:\n  - name: G\n    type: select\n    include-all-proxies: true\n";
-    let raw = meow_config::parse_raw_yaml(yaml).unwrap();
+    // Parsed WITHOUT the in-memory repair pass (which would rename the
+    // blank leaf to `proxy-0`): this pins the unrepaired mirror contract
+    // `strict: true` documents keep.
+    let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
     let ntp = meow_config::resolve_ntp(&raw).unwrap();
     meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
         .expect_err("the mirror must not count a leaf the build never binds");
@@ -6466,4 +6528,120 @@ rules:
         );
         assert_invalid(&yaml, &["trojan-ws", "ws-opts.path"]).await;
     }
+}
+
+/// `users:` on mixed/http/socks is the listener's OWN credential store
+/// (upstream `AuthUsers.GetAuthStore`) — never ignored (LS-04: ignoring it
+/// left the operator's protected listener open).
+#[tokio::test]
+async fn proxy_listener_users_build_own_credential_store() {
+    let yaml = r#"
+listeners:
+  - {name: a, type: mixed, port: 0, listen: 127.0.0.1, users: [{username: u1, password: p1}, {username: u2, password: p2}]}
+  - {name: b, type: http, port: 0, listen: 127.0.0.1, users: []}
+  - {name: c, type: socks, port: 0, listen: 127.0.0.1}
+"#;
+    let config = load_config_from_str(yaml).await.unwrap();
+    let get = |n: &str| {
+        config
+            .listeners
+            .named
+            .iter()
+            .find(|nl| nl.name == n)
+            .unwrap()
+            .users
+            .clone()
+    };
+    let a = get("a").expect("users: [..] builds a store");
+    assert!(a.verify("u1", "p1") && a.verify("u2", "p2"));
+    assert!(!a.verify("u1", "p2") && !a.verify("nobody", "p1"));
+    let b = get("b").expect("`users: []` is an explicit empty store");
+    assert!(b.is_empty());
+    assert!(get("c").is_none(), "absent key keeps the global store");
+}
+
+#[tokio::test]
+async fn proxy_listener_users_wrong_shape_is_an_error_not_an_open_listener() {
+    let yaml = r#"
+listeners:
+  - {name: a, type: mixed, port: 0, listen: 127.0.0.1, users: {u1: p1}}
+"#;
+    let Err(err) = load_config_from_str(yaml).await else {
+        panic!("a mapping-shaped `users:` on a mixed listener must not load");
+    };
+    assert!(err.to_string().contains("users"), "{err}");
+}
+
+/// CF-01: Go weak-decodes quoted numbers in `proxies:` (`port: '8388'`,
+/// converters emit it). Out-of-range values are still rejected by crust (CF-05).
+#[tokio::test]
+async fn quoted_numeric_proxy_fields_load_like_go() {
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.1.1.1, port: '8388', cipher: aes-128-gcm, password: 123456, udp: 1}\nrules:\n  - MATCH,a\n";
+    let config = load_config_from_str(yaml).await.expect("quoted port loads");
+    assert!(config.proxies.contains_key("a"));
+}
+
+// ── CF-03: listener port ranges and Go listener types ───────────────────
+
+/// `port: 10000-10002` and comma lists are mihomo `NewUnsignedRanges`
+/// syntax: one inbound per port under the listener's name.
+#[tokio::test]
+async fn listener_port_ranges_expand_like_go() {
+    let yaml = "listeners:\n  - {name: r, type: mixed, listen: 127.0.0.1, port: '30000-30002'}\n  - {name: c, type: http, listen: 127.0.0.1, port: '30010,30012'}\n  - {name: n, type: socks, listen: 127.0.0.1, port: 30020}\n";
+    let config = load_config_from_str(yaml).await.expect("ranges load");
+    let ports = |name: &str| -> Vec<u16> {
+        config
+            .listeners
+            .named
+            .iter()
+            .filter(|l| l.name == name)
+            .map(|l| l.port)
+            .collect()
+    };
+    assert_eq!(ports("r"), [30000, 30001, 30002]);
+    assert_eq!(ports("c"), [30010, 30012]);
+    assert_eq!(ports("n"), [30020]);
+    // A range colliding with another listener's port is still a duplicate.
+    let dup = "listeners:\n  - {name: r, type: mixed, listen: 127.0.0.1, port: '30000-30002'}\n  - {name: n, type: socks, listen: 127.0.0.1, port: 30001}\n";
+    assert!(load_config_from_str(dup).await.is_err());
+    // Garbage is a config error, as in Go ("invalid range").
+    let bad = "listeners:\n  - {name: r, type: mixed, port: 'abc'}\n";
+    assert!(load_config_from_str(bad).await.is_err());
+}
+
+/// `type: tunnel` is served through the `tunnels:` machinery; `network` and
+/// `target` are required exactly like `TunnelOption`.
+#[tokio::test]
+async fn tunnel_listener_becomes_a_forward() {
+    let yaml = "listeners:\n  - {name: t, type: tunnel, listen: 127.0.0.1, port: '31000-31001', network: [tcp, udp], target: '1.1.1.1:53', proxy: DIRECT}\n";
+    let config = load_config_from_str(yaml).await.expect("tunnel loads");
+    assert_eq!(config.tunnels.len(), 2);
+    let t = &config.tunnels[1];
+    assert_eq!(t.name.as_deref(), Some("t"));
+    assert!(t.tcp && t.udp);
+    assert_eq!(t.address.port(), 31001);
+    assert_eq!(t.target_port, 53);
+    assert_eq!(t.proxy.as_deref(), Some("DIRECT"));
+    let no_target = "listeners:\n  - {name: t, type: tunnel, port: 0, network: [tcp]}\n";
+    let err = load_config_from_str(no_target).await.err().unwrap();
+    assert!(err.to_string().contains("unset fields: target"), "{err}");
+}
+
+/// Go listener types without a crust server load (warn + skip) instead of
+/// stopping the whole config; Go's required keys still fail them.
+#[tokio::test]
+async fn unserved_go_listener_types_load_and_are_skipped() {
+    let yaml = "listeners:\n  - {name: v, type: vmess, port: 0, users: [{username: a, uuid: 11111111-1111-1111-1111-111111111111, alterId: 0}]}\n  - {name: t, type: trojan, port: 0, users: [{username: a, password: b}]}\n  - {name: h, type: hysteria2, port: 0, certificate: c, private-key: k, users: {a: b}}\n  - {name: s, type: snell, port: 0, psk: x}\n  - {name: m, type: mixed, port: 0}\n";
+    let config = load_config_from_str(yaml).await.expect("loads");
+    let names: Vec<&str> = config.listeners.named.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["m"], "only the served type is started");
+    let missing = "listeners:\n  - {name: v, type: vmess, port: 0}\n";
+    let err = load_config_from_str(missing).await.err().unwrap();
+    assert!(err.to_string().contains("unset fields: users"), "{err}");
+    // A duplicate listener name is repaired (`v-2`) by default; `strict`
+    // keeps the original hard error.
+    let dup = "listeners:\n  - {name: v, type: vmess, port: 0, users: []}\n  - {name: v, type: mixed, port: 0}\n";
+    assert!(load_config_from_str(dup).await.is_ok(), "duplicate name is repaired");
+    let strict_dup = format!("strict: true\n{dup}");
+    assert!(load_config_from_str(&strict_dup).await.is_err(), "duplicate name");
 }

@@ -22,7 +22,8 @@ impl IpCidrRule {
         let parsed: IpNet = cidr.parse()?;
         Ok(Self {
             cidr: parsed,
-            cidr_str: cidr.into(),
+            // Go: `ipnet.String()` (canonical, e.g. `FD00::/8` -> `fd00::/8`).
+            cidr_str: parsed.to_string().into(),
             adapter: intern_adapter(adapter),
             is_src,
             no_resolve,

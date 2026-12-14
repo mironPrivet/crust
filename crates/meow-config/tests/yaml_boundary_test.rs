@@ -47,15 +47,52 @@ fn yaml_11_bool_spellings_stay_strings() {
     }
 }
 
-/// …and a `yes` on a typed `bool` field is a type error, not a coercion.
+/// …but on a typed `bool` field yaml.v3 (mihomo) accepts the YAML 1.1 words
+/// (`allow-lan: yes`), so crust does too (CF-04). Other text is still an error.
 #[test]
-fn yaml_11_bool_spelling_errors_on_bool_field() {
-    // `ipv6: Option<bool>` — serde_norway errored the same way.
-    let err = meow_config::parse_raw_yaml("ipv6: yes\n").unwrap_err();
-    assert!(
-        err.to_string().contains("bool"),
-        "expected a bool-typed error, got: {err}"
-    );
+fn yaml_11_bool_spelling_is_accepted_on_bool_field() {
+    for (spelling, want) in [
+        ("yes", true),
+        ("Yes", true),
+        ("YES", true),
+        ("on", true),
+        ("On", true),
+        ("y", true),
+        ("no", false),
+        ("Off", false),
+        ("n", false),
+        ("'yes'", true),
+    ] {
+        let raw = meow_config::parse_raw_yaml(&format!("ipv6: {spelling}\n")).unwrap();
+        assert_eq!(raw.ipv6, Some(want), "{spelling}");
+    }
+    // yaml.v3's table has no mixed-case spellings, an int is not a bool.
+    for bad in ["yEs", "1", "maybe"] {
+        let err = meow_config::parse_raw_yaml(&format!("ipv6: {bad}\n")).unwrap_err();
+        assert!(err.to_string().contains("bool"), "{bad}: {err}");
+    }
+}
+
+/// CF-04: Go reads inbound ports as `int` — floats truncate, out-of-range
+/// values load (the bind fails later, logged). crust keeps loading and leaves
+/// that inbound off.
+#[test]
+fn out_of_range_and_float_ports_load_like_go() {
+    let raw = meow_config::parse_raw_yaml("mixed-port: 7890.5\nport: -1\nsocks-port: 65536\n")
+        .unwrap();
+    assert_eq!(raw.mixed_port, Some(7890));
+    assert_eq!(raw.port, None);
+    assert_eq!(raw.socks_port, None);
+    let raw = meow_config::parse_raw_yaml("mixed-port: 1e3\nredir-port: 0x1ff0\n").unwrap();
+    assert_eq!(raw.mixed_port, Some(1000));
+    assert_eq!(raw.redir_port, Some(0x1ff0));
+    // Not numbers: still errors, as in Go.
+    for bad in ["true", "[1]", "abc"] {
+        assert!(
+            meow_config::parse_raw_yaml(&format!("mixed-port: {bad}\n")).is_err(),
+            "{bad}"
+        );
+    }
 }
 
 /// Residual divergence: saphyr case-folds the `true`/`false`/`null`
@@ -580,7 +617,7 @@ listeners:
     assert_eq!(listeners.len(), 1);
     assert_eq!(listeners[0].name, "in-mixed");
     assert_eq!(listeners[0].listener_type, "mixed");
-    assert_eq!(listeners[0].port, Some(17890));
+    assert_eq!(listeners[0].single_port(), Some(17890));
 }
 
 // ── PR #827 review pins ──────────────────────────────────────────────────
@@ -656,19 +693,22 @@ fn scalar_coercions_match_the_direct_path() {
         err.contains("invalid u16"),
         "float → u16 must fail, got: {err}"
     );
-    let err = meow_config::parse_raw_yaml("ipv6: \"on\"\n")
+    let err = meow_config::parse_raw_yaml("ipv6: \"maybe\"\n")
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("invalid boolean (strict mode expects true/false)"),
+        err.contains("invalid boolean (expects true/false, or yes/no/on/off)"),
         "quoted non-bool must fail strict booleans, got: {err}"
     );
-    for doc in ["port: -5\n", "port: 70000\n", "port: 1_0_0_x\n"] {
-        assert!(
-            meow_config::parse_raw_yaml(doc).is_err(),
-            "{doc:?} must be an invalid u16"
-        );
+    // Out-of-range inbound ports (`-5`, `70000`) load as unset like Go
+    // (CF-04); only text that is not a number at all still errors.
+    for doc in ["port: -5\n", "port: 70000\n"] {
+        assert_eq!(meow_config::parse_raw_yaml(doc).unwrap().port, None, "{doc:?}");
     }
+    assert!(
+        meow_config::parse_raw_yaml("port: 1_0_0_x\n").is_err(),
+        "non-numeric port text must still be rejected"
+    );
 }
 
 /// Review finding 1 (non-finite collapse): under the `serde_json::Value`
@@ -808,7 +848,7 @@ fn empty_and_null_forms_for_ordered_fields() {
 /// Review finding 4 (diagnostics): typed errors carry the leaf node's
 /// `line/column` plus the dotted field path accumulated through nested
 /// map values — `line 3 column 12: dns.fallback-filter.geoip: invalid
-/// boolean (strict mode expects true/false)`.
+/// boolean (expects true/false, or yes/no/on/off)`.
 #[test]
 fn typed_errors_carry_line_column_and_field_path() {
     let doc = "dns:\n  fallback-filter:\n    geoip: maybe\n";
@@ -825,7 +865,7 @@ fn typed_errors_carry_line_column_and_field_path() {
     let doc = "listeners:\n  - name: l\n    type: mixed\n    port: nope\n";
     let err = meow_config::parse_raw_yaml(doc).unwrap_err().to_string();
     assert!(
-        err.contains("listeners[0].port") && err.contains("invalid u16"),
+        err.contains("listeners[0].port") && err.contains("invalid range"),
         "expected the `[i]`-indexed field path, got: {err}"
     );
 }
@@ -1075,8 +1115,10 @@ fn typed_errors_reach_tun_mtu_and_group_interval() {
         "expected `tun.mtu: invalid u16`, got: {err}"
     );
 
+    // `strict: true` keeps the typed refusal; the default mode repairs the
+    // scalar to unset with a `config repaired:` warning (CF-07).
     let err = meow_config::parse_raw_yaml(
-        "proxy-groups:\n  - name: g\n    type: url-test\n    interval: nope\n",
+        "strict: true\nproxy-groups:\n  - name: g\n    type: url-test\n    interval: nope\n",
     )
     .unwrap_err()
     .to_string();

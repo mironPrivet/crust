@@ -5,6 +5,7 @@
 //! `protect()` before the socket is used. This is the reason the project
 //! ships its own DNS client instead of relying on `hickory-resolver`.
 
+use crate::answer_set::{AnswerShape, RecData, Sections, ShapeRec, QNAME};
 use crate::cache::QueryFamilies;
 use crate::dynamic::DynamicUpstream;
 #[cfg(feature = "quic-dns")]
@@ -648,6 +649,11 @@ fn tls_reuse_budget(timeout: Duration, est_rtt: Duration) -> Option<Duration> {
 pub(crate) struct IpLookupResult {
     pub(crate) ips: Vec<IpAddr>,
     pub(crate) ttl: Duration,
+    /// CNAME chain / per-record TTL layout of the answer (single-family
+    /// lookups only), when it is not a plain RRset.
+    pub(crate) shape: Option<Arc<AnswerShape>>,
+    /// The upstream's SOA / CNAME of a single-family NODATA, relayed as is.
+    pub(crate) sections: Option<Arc<Sections>>,
     /// Preserve the per-family result for the BOTH path. The aggregate IP list
     /// is sufficient for callers that only need addresses, but the resolver
     /// cache also needs to retain NXDOMAIN versus NODATA.
@@ -659,9 +665,11 @@ pub(crate) enum FamilyLookupResult {
     Response(IpLookupResult),
     /// Authoritative "name does not exist". Carries the RFC 2308 negative
     /// cache TTL — `min(SOA.TTL, SOA.MINIMUM)` from the authority section, or
-    /// `0` when the upstream omitted the SOA (the resolver's clamp floor
-    /// still gives it a short cache lifetime).
-    NxDomain(Duration),
+    /// `0` when the upstream omitted the SOA (such an answer is not cached).
+    NxDomain(Duration, Option<Arc<Sections>>),
+    /// An upstream error rcode the server relays to its client unchanged
+    /// (NOTIMP, FORMERR, ...; see [`relayed_error_rcode`]).
+    Rcode(ResponseCode),
 }
 
 /// One family's answer within a [`FamilySet`]. The resolver/cache consume this
@@ -671,15 +679,28 @@ pub(crate) enum FamilyLookupResult {
 #[derive(Clone, Debug)]
 pub(crate) enum FamilyAnswer {
     /// NOERROR with at least one address record of this family.
-    Answer { ips: Vec<IpAddr>, ttl: Duration },
+    Answer {
+        ips: Vec<IpAddr>,
+        ttl: Duration,
+        /// The upstream's CNAME chain / per-record TTL layout, recorded only
+        /// when the answer is not a plain RRset (see `answer_set`).
+        shape: Option<Arc<AnswerShape>>,
+    },
     /// NOERROR with zero address records of this family (NODATA). Carries the
     /// upstream TTL so the cache can expire the negative on its own schedule.
-    NoData(Duration),
+    /// The sections are what the server relays with it (the SOA, or a CNAME
+    /// that leads to no address).
+    NoData(Duration, Option<Arc<Sections>>),
     /// The upstream authoritatively said the name does not exist. Carries the
-    /// RFC 2308 negative cache TTL (SOA-derived) so the cache can serve the
-    /// NXDOMAIN rcode from cache for that family until its own expiry fires,
-    /// damping DGA/retry-loop load (aligns with mihomo `putMsgToCache`).
-    NxDomain(Duration),
+    /// negative cache TTL (the minimum record TTL of the response, like
+    /// mihomo's `putMsgToCache`) so the cache can serve the NXDOMAIN rcode
+    /// for that family until its own expiry fires, damping DGA/retry-loop
+    /// load, and the sections the server relays with it.
+    NxDomain(Duration, Option<Arc<Sections>>),
+    /// The upstream answered with an error rcode mihomo passes through to the
+    /// client untouched (NOTIMP, FORMERR, ...). Not cacheable: it carries no
+    /// records, so mihomo's `putMsgToCache` (minimal TTL 0) stores nothing.
+    Rcode(ResponseCode),
     /// A network/timeout failure for this family — not a definitive answer.
     Failed,
 }
@@ -1283,9 +1304,7 @@ impl DnsClient {
     /// question must match the request before any response flags or records
     /// are used.
     pub async fn query(&self, name: &str, record_type: RecordType) -> Result<Message, ClientError> {
-        let parsed: Name = name
-            .parse()
-            .map_err(|_| ClientError::Protocol("invalid query name"))?;
+        let parsed = parse_query_name(name)?;
         self.query_name(&parsed, record_type).await
     }
 
@@ -1311,9 +1330,7 @@ impl DnsClient {
         name: &str,
         record_type: RecordType,
     ) -> Result<Message, ClientError> {
-        let parsed: Name = name
-            .parse()
-            .map_err(|_| ClientError::Protocol("invalid query name"))?;
+        let parsed = parse_query_name(name)?;
         self.query_parsed(Query::query(parsed, record_type)).await
     }
 
@@ -1378,11 +1395,23 @@ impl DnsClient {
                 // on every attempt (DGA / retry loops). `0` when no SOA is
                 // present; the resolver clamp floor still yields a short life.
                 let ttl = negative_ttl(&message);
-                return Ok(FamilyLookupResult::NxDomain(ttl));
+                return Ok(FamilyLookupResult::NxDomain(
+                    ttl,
+                    Sections::from_message(&message),
+                ));
             }
-            code => return Err(ClientError::Rcode(code)),
+            code => {
+                return match relayed_error_rcode(code) {
+                    Some(code) => Ok(FamilyLookupResult::Rcode(code)),
+                    None => Err(ClientError::Rcode(code)),
+                };
+            }
         }
-        let (ips, answer_ttl) = relevant_ip_answers(&message);
+        let Relevant {
+            ips,
+            ttl: answer_ttl,
+            shape,
+        } = relevant_ip_answers(&message);
         let ttl = if ips.is_empty() {
             // RFC 2308: NODATA uses the SOA negative TTL, not a CNAME or
             // address-answer TTL accidentally found in the response.
@@ -1390,9 +1419,16 @@ impl DnsClient {
         } else {
             Duration::from_secs(u64::from(answer_ttl.unwrap_or(0)))
         };
+        let sections = if ips.is_empty() {
+            Sections::from_message(&message)
+        } else {
+            None
+        };
         Ok(FamilyLookupResult::Response(IpLookupResult {
             ips,
             ttl,
+            shape,
+            sections,
             v4: None,
             v6: None,
         }))
@@ -1434,12 +1470,19 @@ impl DnsClient {
             Ok(FamilyLookupResult::Response(r)) => {
                 let ttl = r.ttl;
                 if r.ips.is_empty() {
-                    FamilyAnswer::NoData(ttl)
+                    FamilyAnswer::NoData(ttl, r.sections)
                 } else {
-                    FamilyAnswer::Answer { ips: r.ips, ttl }
+                    FamilyAnswer::Answer {
+                        ips: r.ips,
+                        ttl,
+                        shape: r.shape,
+                    }
                 }
             }
-            Ok(FamilyLookupResult::NxDomain(ttl)) => FamilyAnswer::NxDomain(ttl),
+            Ok(FamilyLookupResult::NxDomain(ttl, sections)) => {
+                FamilyAnswer::NxDomain(ttl, sections)
+            }
+            Ok(FamilyLookupResult::Rcode(code)) => FamilyAnswer::Rcode(code),
             // A transport failure must propagate: folding it into
             // `FamilyAnswer::Failed` erases the errno before the
             // resolver's error bookkeeping sees it (#682). `Failed`
@@ -1476,8 +1519,9 @@ impl DnsClient {
                 Err(error) => return Err(error),
             };
             let (ips, ttl) = match &answer {
-                FamilyAnswer::Answer { ips, ttl } => (ips.clone(), *ttl),
-                FamilyAnswer::NoData(ttl) | FamilyAnswer::NxDomain(ttl) => (Vec::new(), *ttl),
+                FamilyAnswer::Answer { ips, ttl, .. } => (ips.clone(), *ttl),
+                FamilyAnswer::NoData(ttl, _) | FamilyAnswer::NxDomain(ttl, _) => (Vec::new(), *ttl),
+                FamilyAnswer::Rcode(_) => (Vec::new(), Duration::ZERO),
                 FamilyAnswer::Failed => {
                     return Err(ClientError::Protocol("no response"));
                 }
@@ -1485,6 +1529,8 @@ impl DnsClient {
             return Ok(IpLookupResult {
                 ips,
                 ttl,
+                shape: None,
+                sections: None,
                 v4: Some(answer),
                 v6: None,
             });
@@ -2577,48 +2623,81 @@ fn ip_from_record(rec: &Record) -> Option<IpAddr> {
     }
 }
 
+/// The name an upstream query carries. mihomo forwards the client's spelling
+/// untouched (`PLAIN.T` stays `PLAIN.T` on the wire), while `Name::from_str`
+/// lowercases through its IDNA path — ASCII names go through `from_ascii`,
+/// which keeps the case; anything else takes the IDNA parse.
+fn parse_query_name(name: &str) -> Result<Name, ClientError> {
+    if name.is_ascii() {
+        if let Ok(parsed) = Name::from_ascii(name) {
+            return Ok(parsed);
+        }
+    }
+    name.parse()
+        .map_err(|_| ClientError::Protocol("invalid query name"))
+}
+
 fn canonical_name(name: &Name) -> Name {
     let mut canonical = name.to_lowercase();
     canonical.set_fqdn(true);
     canonical
 }
 
-/// RFC 2308 negative-cache TTL for an NXDOMAIN/NODATA response: the minimum of
-/// the SOA record's own TTL and its MINIMUM field, taken from the authority
-/// (`authorities`) section. Returns `0` when no SOA is present — the
-/// resolver's clamp floor still gives such a negative a short cache life.
-/// Mirrors mihomo's `minimalTTL(concat(Answer, Ns, Extra))` for negative
-/// responses (the SOA lives in the authority section).
+/// Cache lifetime of an NXDOMAIN/NODATA response: mihomo's `putMsgToCache`
+/// keeps a message for `minimalTTL(Answer + Ns + Extra)` — the smallest TTL
+/// of any record in it (the SOA record's own TTL for a plain negative, not
+/// RFC 2308's `min(TTL, MINIMUM)`; a CNAME that leads nowhere counts too) —
+/// and does not cache at all when that is 0, i.e. when there is no record.
 fn negative_ttl(message: &Message) -> Duration {
-    let mut best: Option<u32> = None;
-    for record in &message.authorities {
-        let RData::SOA(soa) = &record.data else {
-            continue;
-        };
-        let ttl = record.ttl.min(soa.minimum);
-        best = Some(best.map_or(ttl, |b| b.min(ttl)));
-    }
-    Duration::from_secs(u64::from(best.unwrap_or(0)))
+    let min = message
+        .answers
+        .iter()
+        .chain(&message.authorities)
+        .chain(&message.additionals)
+        .map(|record| record.ttl)
+        .min();
+    Duration::from_secs(u64::from(min.unwrap_or(0)))
 }
 
 fn classify_family_message(message: &Message) -> FamilyAnswer {
     match message.metadata.response_code {
         ResponseCode::NoError => {
-            let (ips, ttl) = relevant_ip_answers(message);
+            let Relevant { ips, ttl, shape } = relevant_ip_answers(message);
             if ips.is_empty() {
                 // NODATA uses the SOA negative TTL even when the response
                 // contains a CNAME with its own TTL but no terminal address.
-                FamilyAnswer::NoData(negative_ttl(message))
+                FamilyAnswer::NoData(negative_ttl(message), Sections::from_message(message))
             } else {
                 FamilyAnswer::Answer {
                     ips,
                     ttl: Duration::from_secs(u64::from(ttl.unwrap_or(0))),
+                    shape,
                 }
             }
         }
-        ResponseCode::NXDomain => FamilyAnswer::NxDomain(negative_ttl(message)),
-        _ => FamilyAnswer::Failed,
+        ResponseCode::NXDomain => {
+            FamilyAnswer::NxDomain(negative_ttl(message), Sections::from_message(message))
+        }
+        code => relayed_error_rcode(code).map_or(FamilyAnswer::Failed, FamilyAnswer::Rcode),
     }
+}
+
+/// The upstream error rcodes mihomo hands to its client as they are. Its
+/// `batchExchange` turns SERVFAIL and REFUSED into an error (so the client
+/// gets a bare SERVFAIL, and another upstream may still win the race); every
+/// other rcode — NOTIMP, FORMERR, YXDOMAIN, ... — is a message like any
+/// other and `withResolver` relays it via `SetRcode(r, msg.Rcode)`. Extended
+/// rcodes (BADVERS, ...) need an OPT the relay does not forward.
+pub(crate) fn relayed_error_rcode(code: ResponseCode) -> Option<ResponseCode> {
+    (code.high() == 0
+        && !matches!(
+            code,
+            ResponseCode::NoError
+                | ResponseCode::NXDomain
+                | ResponseCode::ServFail
+                | ResponseCode::Refused
+        ))
+    .then_some(code)
 }
 
 /// Merge the concurrent A and AAAA exchange results of the dual-stack
@@ -2644,12 +2723,14 @@ fn merge_family_results(
 
     // NXDOMAIN from A means the name does not exist at all — propagate
     // to both families (mirrors the old sequential behaviour).
-    if let Some(FamilyAnswer::NxDomain(ttl)) = &v4 {
+    if let Some(FamilyAnswer::NxDomain(ttl, sections)) = &v4 {
         return Ok(IpLookupResult {
             ips: Vec::new(),
             ttl: *ttl,
+            shape: None,
+            sections: None,
             v4: v4.clone(),
-            v6: Some(FamilyAnswer::NxDomain(*ttl)),
+            v6: Some(FamilyAnswer::NxDomain(*ttl, sections.clone())),
         });
     }
     // Symmetric arm: a v6 NXDOMAIN is equally name-authoritative. When the
@@ -2657,11 +2738,13 @@ fn merge_family_results(
     // state cannot resurrect a nonexistent name. (When v4 produced a
     // verdict, it is kept verbatim below.)
     if v4.is_none() {
-        if let Some(FamilyAnswer::NxDomain(ttl)) = &v6 {
+        if let Some(FamilyAnswer::NxDomain(ttl, sections)) = &v6 {
             return Ok(IpLookupResult {
                 ips: Vec::new(),
                 ttl: *ttl,
-                v4: Some(FamilyAnswer::NxDomain(*ttl)),
+                shape: None,
+                sections: None,
+                v4: Some(FamilyAnswer::NxDomain(*ttl, sections.clone())),
                 v6: v6.clone(),
             });
         }
@@ -2670,11 +2753,11 @@ fn merge_family_results(
     // Collect addresses with IPv4 first (prefer-IPv4 ordering).
     let mut addrs = Vec::new();
     let mut min_ttl: Option<Duration> = None;
-    if let Some(FamilyAnswer::Answer { ips, ttl }) = &v4 {
+    if let Some(FamilyAnswer::Answer { ips, ttl, .. }) = &v4 {
         addrs.extend_from_slice(ips);
         min_ttl = Some(*ttl);
     }
-    if let Some(FamilyAnswer::Answer { ips, ttl }) = &v6 {
+    if let Some(FamilyAnswer::Answer { ips, ttl, .. }) = &v6 {
         addrs.extend_from_slice(ips);
         min_ttl = Some(min_ttl.map_or(*ttl, |current| current.min(*ttl)));
     }
@@ -2687,6 +2770,8 @@ fn merge_family_results(
     Ok(IpLookupResult {
         ips: addrs,
         ttl: min_ttl.unwrap_or(Duration::ZERO),
+        shape: None,
+        sections: None,
         v4,
         v6,
     })
@@ -2698,12 +2783,26 @@ struct CnameLink {
     ambiguous: bool,
 }
 
-fn relevant_ip_answers(message: &Message) -> (Vec<IpAddr>, Option<u32>) {
+/// What the address pipeline keeps of one A/AAAA response.
+#[derive(Debug, Default, PartialEq)]
+struct Relevant {
+    /// Addresses of the queried family reachable from QNAME, upstream order.
+    ips: Vec<IpAddr>,
+    /// Minimum TTL over the whole message mihomo caches by: the relayed
+    /// answer records (CNAME links included) plus the authority and
+    /// additional records that travel with them.
+    ttl: Option<u32>,
+    /// The chain / per-record TTL layout, only when the answer is not a plain
+    /// RRset (CNAME chain or mixed TTLs).
+    shape: Option<Arc<AnswerShape>>,
+}
+
+fn relevant_ip_answers(message: &Message) -> Relevant {
     let Some(question) = message.queries.first() else {
-        return (Vec::new(), None);
+        return Relevant::default();
     };
     if !matches!(question.query_type, RecordType::A | RecordType::AAAA) {
-        return (Vec::new(), None);
+        return Relevant::default();
     }
 
     // Index CNAME links once, then walk the single chain from QNAME. Besides
@@ -2740,26 +2839,29 @@ fn relevant_ip_answers(message: &Message) -> (Vec<IpAddr>, Option<u32>) {
         }
     }
 
+    let qname = canonical_name(&question.name);
     let mut reachable = HashSet::new();
-    let mut current = canonical_name(&question.name);
+    let mut current = qname.clone();
     let mut cname_ttl: Option<u32> = None;
     loop {
         if !reachable.insert(current.clone()) {
             // A CNAME loop has no usable terminal address.
-            return (Vec::new(), None);
+            return Relevant::default();
         }
         let Some(link) = cname_links.get(&current) else {
             break;
         };
         if link.ambiguous {
-            return (Vec::new(), None);
+            return Relevant::default();
         }
         cname_ttl = Some(cname_ttl.map_or(link.ttl, |ttl| ttl.min(link.ttl)));
         current = link.target.clone();
     }
+    let has_chain = reachable.len() > 1;
 
     let mut addrs = Vec::new();
     let mut min_ttl = cname_ttl;
+    let mut max_ttl = cname_ttl;
     for record in &message.answers {
         if record.dns_class != question.query_class
             || !reachable.contains(&canonical_name(&record.name))
@@ -2773,9 +2875,112 @@ fn relevant_ip_answers(message: &Message) -> (Vec<IpAddr>, Option<u32>) {
         if matches_query {
             addrs.extend(ip_from_record(record));
             min_ttl = Some(min_ttl.map_or(record.ttl, |ttl| ttl.min(record.ttl)));
+            max_ttl = Some(max_ttl.map_or(record.ttl, |ttl| ttl.max(record.ttl)));
         }
     }
-    (addrs, min_ttl)
+    // A plain RRset (every record owned by QNAME, one TTL, nothing else in
+    // the message, RA set) is rebuilt from the address list alone; a chain,
+    // per-record TTLs, other sections or a missing RA need the layout.
+    let extras = if addrs.is_empty() {
+        None
+    } else {
+        Sections::extras_of(message)
+    };
+    let ra = message.metadata.recursion_available;
+    let mut overall = min_ttl;
+    if let Some(extra_min) = extras.as_ref().and_then(|e| e.min_ttl()) {
+        overall = Some(overall.map_or(extra_min, |ttl| ttl.min(extra_min)));
+    }
+    let shape = if !addrs.is_empty()
+        && (has_chain || min_ttl != max_ttl || extras.is_some() || !ra)
+    {
+        let answer_min = min_ttl.unwrap_or(0);
+        let lift = answer_min.saturating_sub(overall.unwrap_or(0));
+        build_shape(
+            message,
+            question,
+            &qname,
+            &reachable,
+            answer_min,
+            ra,
+            lift,
+            extras,
+        )
+    } else {
+        None
+    };
+    Relevant {
+        ips: addrs,
+        ttl: overall,
+        shape,
+    }
+}
+
+/// Uncompressed wire form of `name`, original case.
+fn name_wire(name: &Name) -> Box<[u8]> {
+    let mut out = Vec::with_capacity(name.len());
+    for label in name {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label);
+    }
+    out.push(0);
+    out.into()
+}
+
+/// Record the relayed records of `message` (the CNAME chain plus the queried
+/// family's addresses, in upstream order) the way mihomo hands them on: each
+/// under its own owner, each keeping its own TTL relative to the minimum.
+/// `None` when the layout cannot be expressed (name table overflow).
+#[allow(clippy::too_many_arguments)]
+fn build_shape(
+    message: &Message,
+    question: &Query,
+    qname: &Name,
+    reachable: &HashSet<Name>,
+    min_ttl: u32,
+    ra: bool,
+    lift: u32,
+    extras: Option<Arc<Sections>>,
+) -> Option<Arc<AnswerShape>> {
+    let mut names: Vec<Box<[u8]>> = Vec::new();
+    let mut intern = |name: &Name| -> Option<u16> {
+        let wire = name_wire(name);
+        if let Some(i) = names.iter().position(|n| n.eq_ignore_ascii_case(&wire)) {
+            return Some(i as u16);
+        }
+        if names.len() >= usize::from(QNAME) - 1 {
+            return None;
+        }
+        names.push(wire);
+        Some((names.len() - 1) as u16)
+    };
+    let mut recs = Vec::new();
+    for record in &message.answers {
+        if record.dns_class != question.query_class {
+            continue;
+        }
+        let owner = canonical_name(&record.name);
+        if !reachable.contains(&owner) {
+            continue;
+        }
+        let data = match (&record.data, question.query_type) {
+            (RData::CNAME(target), _) => RecData::Cname(intern(&target.0)?),
+            (RData::A(a), RecordType::A) => RecData::Addr(IpAddr::V4(a.0)),
+            (RData::AAAA(a), RecordType::AAAA) => RecData::Addr(IpAddr::V6(a.0)),
+            _ => continue,
+        };
+        let owner = if owner == *qname {
+            QNAME
+        } else {
+            intern(&record.name)?
+        };
+        recs.push(ShapeRec {
+            owner,
+            data,
+            extra: record.ttl.saturating_sub(min_ttl),
+        });
+    }
+    Some(Arc::new(AnswerShape::new(names, recs, ra, lift, extras)))
 }
 
 /// Convert the prefer-IPv4 A-then-AAAA result into a [`FamilySet`]. The
@@ -3325,6 +3530,29 @@ fn tls_layer(sni: &str, alpn: &[&str], extra_roots: &[Vec<u8>]) -> Result<TlsLay
         ..TlsConfig::new(sni)
     };
     TlsLayer::new(&config).map_err(|e| ClientError::Tls(format!("invalid SNI '{sni}': {e}")))
+}
+
+#[cfg(test)]
+mod query_name_case_tests {
+    use super::parse_query_name;
+
+    #[test]
+    fn upstream_query_name_keeps_the_clients_case() {
+        let trim = |n: &str| {
+            parse_query_name(n)
+                .unwrap()
+                .to_ascii()
+                .trim_end_matches('.')
+                .to_owned()
+        };
+        assert_eq!(trim("PLAIN.T"), "PLAIN.T");
+        assert_eq!(trim("Plain.t."), "Plain.t");
+        // Non-ASCII names still take the IDNA path.
+        assert!(parse_query_name("bücher.example")
+            .unwrap()
+            .to_ascii()
+            .starts_with("xn--"));
+    }
 }
 
 #[cfg(test)]
@@ -4003,9 +4231,10 @@ mod tests {
         message.add_answer(a_record("unrelated.example", 1, [6, 6, 6, 6]));
         message.add_answer(cname_record("victim.example", 60, "alias.example"));
 
-        let (addrs, ttl) = relevant_ip_answers(&message);
-        assert_eq!(addrs, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))]);
-        assert_eq!(ttl, Some(60));
+        let rel = relevant_ip_answers(&message);
+        assert_eq!(rel.ips, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))]);
+        assert_eq!(rel.ttl, Some(60));
+        assert!(rel.shape.is_some(), "a CNAME chain must be recorded");
     }
 
     #[test]
@@ -4017,7 +4246,7 @@ mod tests {
         ));
         message.add_answer(a_record("unrelated.example", 30, [6, 6, 6, 6]));
 
-        assert_eq!(relevant_ip_answers(&message), (Vec::new(), None));
+        assert_eq!(relevant_ip_answers(&message), Relevant::default());
     }
 
     #[test]
@@ -4031,7 +4260,7 @@ mod tests {
         message.add_answer(cname_record("alias.example", 30, "victim.example"));
         message.add_answer(a_record("alias.example", 300, [192, 0, 2, 10]));
 
-        assert_eq!(relevant_ip_answers(&message), (Vec::new(), None));
+        assert_eq!(relevant_ip_answers(&message), Relevant::default());
     }
 
     #[test]
@@ -4046,7 +4275,7 @@ mod tests {
         message.add_answer(a_record("first.example", 300, [192, 0, 2, 10]));
         message.add_answer(a_record("second.example", 300, [192, 0, 2, 11]));
 
-        assert_eq!(relevant_ip_answers(&message), (Vec::new(), None));
+        assert_eq!(relevant_ip_answers(&message), Relevant::default());
     }
 
     /// A factory that overrides only `bind_udp` with a single-family IPv4
@@ -4873,11 +5102,10 @@ mod tests {
         );
     }
 
-    /// RFC 2308: the negative cache TTL of an NXDOMAIN/NODATA response is
-    /// `min(SOA.TTL, SOA.MINIMUM)` from the authority section. Verifies the
-    /// helper used by the NXDOMAIN-cache path picks the smaller of the record
-    /// TTL and the SOA MINIMUM field, and falls back to 0 when no SOA is
-    /// present (the resolver clamp floor still gives it a short life).
+    /// The negative cache TTL of an NXDOMAIN/NODATA response is mihomo's
+    /// `minimalTTL(Answer + Ns + Extra)`: the smallest record TTL, which for a
+    /// plain negative is the SOA record's own TTL (its MINIMUM field is not
+    /// consulted), and 0 — not cached — when the response has no record.
     fn soa_record(name: &str, ttl: u32, minimum: u32) -> Record {
         use hickory_proto::rr::rdata::SOA;
         Record::from_rdata(
@@ -4896,19 +5124,26 @@ mod tests {
     }
 
     #[test]
-    fn negative_ttl_uses_min_of_soa_ttl_and_minimum() {
-        let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
-        // SOA TTL 600, MINIMUM 300 → negative TTL 300.
-        msg.add_authority(soa_record("example.", 600, 300));
-        assert_eq!(negative_ttl(&msg), Duration::from_secs(300));
+    fn negative_ttl_is_the_soa_record_ttl_not_its_minimum_field() {
+        for (ttl, minimum) in [(600, 300), (120, 3600)] {
+            let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+            msg.add_authority(soa_record("example.", ttl, minimum));
+            assert_eq!(negative_ttl(&msg), Duration::from_secs(u64::from(ttl)));
+        }
     }
 
     #[test]
-    fn negative_ttl_picks_the_soa_record_ttl_when_smaller_than_minimum() {
+    fn negative_ttl_is_the_smallest_record_ttl_across_sections() {
         let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
-        // SOA TTL 120, MINIMUM 3600 → negative TTL 120.
-        msg.add_authority(soa_record("example.", 120, 3600));
-        assert_eq!(negative_ttl(&msg), Duration::from_secs(120));
+        msg.add_answer(Record::from_rdata(
+            "a.example.".parse().unwrap(),
+            100,
+            RData::CNAME(hickory_proto::rr::rdata::CNAME(
+                "b.example.".parse().unwrap(),
+            )),
+        ));
+        msg.add_authority(soa_record("example.", 600, 300));
+        assert_eq!(negative_ttl(&msg), Duration::from_secs(100));
     }
 
     #[test]
@@ -4936,10 +5171,10 @@ mod tests {
         let ans = classify_family_message(&msg);
         assert!(matches!(
             ans,
-            FamilyAnswer::Answer { ips, ttl } if ips == vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))] && ttl == Duration::from_secs(60)
+            FamilyAnswer::Answer { ips, ttl, .. } if ips == vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))] && ttl == Duration::from_secs(60)
         ));
 
-        // NoError with zero address records → NoData(SOA TTL).
+        // NoError with zero address records → NoData(SOA record TTL).
         let mut msg = Message::new(2, MessageType::Response, OpCode::Query);
         msg.metadata.response_code = ResponseCode::NoError;
         msg.add_query(Query::query(
@@ -4948,15 +5183,15 @@ mod tests {
         ));
         msg.add_authority(soa_record("example.", 600, 300));
         let ans = classify_family_message(&msg);
-        assert!(matches!(ans, FamilyAnswer::NoData(t) if t == Duration::from_secs(300)));
+        assert!(matches!(ans, FamilyAnswer::NoData(t, _) if t == Duration::from_secs(600)));
 
-        // NXDOMAIN → NxDomain(SOA TTL).
+        // NXDOMAIN → NxDomain(SOA record TTL).
         let mut msg = Message::new(3, MessageType::Response, OpCode::Query);
         msg.metadata.response_code = ResponseCode::NXDomain;
         msg.add_query(Query::query("gone.example".parse().unwrap(), RecordType::A));
         msg.add_authority(soa_record("example.", 600, 300));
         let ans = classify_family_message(&msg);
-        assert!(matches!(ans, FamilyAnswer::NxDomain(t) if t == Duration::from_secs(300)));
+        assert!(matches!(ans, FamilyAnswer::NxDomain(t, _) if t == Duration::from_secs(600)));
 
         // SERVFAIL → Failed.
         let mut msg = Message::new(4, MessageType::Response, OpCode::Query);
@@ -5290,11 +5525,11 @@ mod tests {
             let r = merge_family_results(v4, v6).expect("NXDOMAIN settles the lookup");
             assert!(r.ips.is_empty());
             assert!(
-                matches!(r.v4, Some(FamilyAnswer::NxDomain(_))),
+                matches!(r.v4, Some(FamilyAnswer::NxDomain(..))),
                 "missing sibling must be synthesized as NxDomain: {:?}",
                 r.v4
             );
-            assert!(matches!(r.v6, Some(FamilyAnswer::NxDomain(_))));
+            assert!(matches!(r.v6, Some(FamilyAnswer::NxDomain(..))));
         }
 
         // A positive answer still wins over a sibling failure.

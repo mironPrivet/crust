@@ -121,7 +121,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
         // `include-all` provider members are not registry keys, so a
         // name lookup found zero of them and a `use:`-only group woke
         // every interval to probe nothing (issue #543 item 1).
-        let Some(member_proxies) = group.member_proxies() else {
+        let Some(member_proxies) = group.sweep_proxies() else {
             continue;
         };
 
@@ -652,16 +652,16 @@ mod tests {
             self.health.alive()
         }
 
-        fn alive_for_url(&self, _url: &str) -> bool {
-            self.health.alive()
+        fn alive_for_url(&self, url: &str) -> bool {
+            self.health.alive_for_url(url)
         }
 
         fn last_delay(&self) -> u16 {
             self.health.last_delay()
         }
 
-        fn last_delay_for_url(&self, _url: &str) -> u16 {
-            self.health.last_delay()
+        fn last_delay_for_url(&self, url: &str) -> u16 {
+            self.health.last_delay_for_url(url)
         }
 
         fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
@@ -863,10 +863,14 @@ mod tests {
 
         until(Duration::from_secs(5), || a.dials() >= 1).await;
         assert!(
-            !a.alive(),
-            "expected-status '200' must reject the canned 204 — member dead"
+            !a.alive_for_url("http://probe.test/204"),
+            "expected-status '200' must reject the canned 204 — member dead for the group's URL"
         );
-        assert_eq!(a.last_delay(), 0, "failed probe records delay 0");
+        assert_eq!(
+            a.last_delay_for_url("http://probe.test/204"),
+            0,
+            "an unsatisfied status records delay 0 for that URL"
+        );
 
         task.abort();
     }

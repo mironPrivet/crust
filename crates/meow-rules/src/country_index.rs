@@ -127,7 +127,16 @@ impl CountryIndex {
         // (often all networks of one country) share a single data record;
         // caching by offset turns ~10⁶ decodes into ~10² decodes.
         // `None` ⇒ checked, not in allowlist; `Some(idx)` ⇒ allowed at idx.
-        let mut offset_cache: HashMap<usize, Option<u16>> = HashMap::new();
+        let mut offset_cache: HashMap<usize, Vec<u16>> = HashMap::new();
+
+        // mihomo's own `geoip.metadb` (`Meta-geoip0`) and the sing-box
+        // `sing-geoip` database store the code as the record itself — a
+        // lowercase string, or for `Meta-geoip0` a list of strings when a
+        // network belongs to several countries — not `country.iso_code`.
+        let flat_codes = matches!(
+            reader.metadata.database_type.as_str(),
+            "Meta-geoip0" | "sing-geoip"
+        );
 
         for result in iter {
             let Ok(lookup) = result else {
@@ -139,42 +148,56 @@ impl CountryIndex {
                 continue;
             };
 
-            let bucket_idx = match offset_cache.get(&offset) {
-                Some(&cached) => cached,
+            let bucket_idxs: &[u16] = match offset_cache.get(&offset) {
+                Some(cached) => cached,
                 None => {
-                    let resolved = match lookup.decode_path::<&str>(&path) {
-                        Ok(Some(iso)) => {
-                            let key = CountryKey::from_str_upper(iso);
-                            allowed_keys
-                                .iter()
-                                .position(|k| *k == key)
-                                .map(|idx| idx as u16)
-                        }
-                        _ => None,
+                    let position = |iso: &str| {
+                        let key = CountryKey::from_str_upper(iso);
+                        allowed_keys
+                            .iter()
+                            .position(|k| *k == key)
+                            .map(|idx| idx as u16)
                     };
-                    offset_cache.insert(offset, resolved);
-                    resolved
+                    let resolved: Vec<u16> = if flat_codes {
+                        match lookup.decode::<String>() {
+                            Ok(Some(code)) => position(&code).into_iter().collect(),
+                            _ => match lookup.decode::<Vec<String>>() {
+                                Ok(Some(codes)) => {
+                                    codes.iter().filter_map(|c| position(c)).collect()
+                                }
+                                _ => Vec::new(),
+                            },
+                        }
+                    } else {
+                        match lookup.decode_path::<&str>(&path) {
+                            Ok(Some(iso)) => position(iso).into_iter().collect(),
+                            _ => Vec::new(),
+                        }
+                    };
+                    offset_cache.entry(offset).or_insert(resolved)
                 }
             };
 
-            let Some(bucket_idx) = bucket_idx else {
+            if bucket_idxs.is_empty() {
                 continue;
-            };
+            }
 
             let Ok(net) = lookup.network() else {
                 continue;
             };
             let prefix = net.prefix();
-            let bucket = &mut buckets[bucket_idx as usize];
-            match net.network() {
-                IpAddr::V4(v4) => {
-                    if let Ok(net4) = Ipv4Net::new(v4, prefix) {
-                        bucket.add_v4(net4);
+            for &bucket_idx in bucket_idxs {
+                let bucket = &mut buckets[bucket_idx as usize];
+                match net.network() {
+                    IpAddr::V4(v4) => {
+                        if let Ok(net4) = Ipv4Net::new(v4, prefix) {
+                            bucket.add_v4(net4);
+                        }
                     }
-                }
-                IpAddr::V6(v6) => {
-                    if let Ok(net6) = Ipv6Net::new(v6, prefix) {
-                        bucket.add_v6(net6);
+                    IpAddr::V6(v6) => {
+                        if let Ok(net6) = Ipv6Net::new(v6, prefix) {
+                            bucket.add_v6(net6);
+                        }
                     }
                 }
             }
@@ -236,6 +259,54 @@ mod tests {
         }
         let bytes = std::fs::read(&path).ok()?;
         maxminddb::Reader::from_source(bytes).ok()
+    }
+
+    /// A hand-assembled `Meta-geoip0` database (the format mihomo downloads
+    /// as `geoip.metadb`): `0.0.0.0/1` -> "cn", `128.0.0.0/1` -> ["us","jp"].
+    fn meta_geoip0_db() -> Vec<u8> {
+        let hex = "0000110000140000000000000000000000000000000042636e0204427573426a70abcdef4d61784d696e642e636f6de95b62696e6172795f666f726d61745f6d616a6f725f76657273696f6ea1025b62696e6172795f666f726d61745f6d696e6f725f76657273696f6ea04b6275696c645f65706f63680102014d64617461626173655f747970654b4d6574612d67656f6970304b6465736372697074696f6ee04a69705f76657273696f6ea104496c616e67756167657300044a6e6f64655f636f756e74c1014b7265636f72645f73697a65a118";
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn meta_geoip0_string_and_list_records_are_indexed() {
+        let reader = maxminddb::Reader::from_source(meta_geoip0_db()).unwrap();
+        assert_eq!(reader.metadata.database_type, "Meta-geoip0");
+        let allowed: HashSet<String> = ["CN", "US", "JP", "DE"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let idx = CountryIndex::build(&reader, &allowed).unwrap();
+        let cn = idx.ranges_for("cn");
+        assert!(cn.contains("10.0.0.1".parse().unwrap()));
+        assert!(!cn.contains("200.0.0.1".parse().unwrap()));
+        // A multi-country record lands in every listed country.
+        for code in ["us", "jp"] {
+            let r = idx.ranges_for(code);
+            assert!(r.contains("200.0.0.1".parse().unwrap()), "{code}");
+            assert!(!r.contains("10.0.0.1".parse().unwrap()), "{code}");
+        }
+        assert!(idx.ranges_for("de").is_empty());
+    }
+
+    /// The real MetaCubeX database, when a copy is lying around (skipped
+    /// otherwise): CN must cover a well-known CN address and not 8.8.8.8.
+    #[test]
+    fn real_geoip_metadb_indexes_cn() {
+        let path = std::path::Path::new("/opt/Koala.Clash/resources/files/geoip.metadb");
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let reader = maxminddb::Reader::from_source(bytes).unwrap();
+        let allowed: HashSet<String> = ["CN".to_string()].into_iter().collect();
+        let idx = CountryIndex::build(&reader, &allowed).unwrap();
+        let cn = idx.ranges_for("CN");
+        assert!(!cn.is_empty());
+        assert!(cn.contains("114.114.114.114".parse().unwrap()));
+        assert!(!cn.contains("8.8.8.8".parse().unwrap()));
     }
 
     #[test]

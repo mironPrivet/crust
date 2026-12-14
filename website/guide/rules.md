@@ -140,7 +140,7 @@ process rules — not even `*` or `^$`.
 | `IN-TYPE` | `IN-TYPE,SOCKS5,Proxy` | Inbound type: `HTTP`/`HTTPS`/`SOCKS5`/`TPROXY`/`INNER`/`ANYTLS`/`VLESS` |
 | `IN-USER` | `IN-USER,alice,Proxy` | Authenticated inbound username |
 
-`IN-TYPE,HTTP` matches both plaintext HTTP and HTTPS; use `HTTPS` for TLS only. `DSCP`
+`IN-TYPE,HTTP` matches plain HTTP forward requests only; a CONNECT tunnel is `HTTPS` (write `HTTP/HTTPS` for both, as mihomo does). `DSCP`
 only ever matches on the TProxy listener.
 
 ## Rule sets & sub-rules
@@ -288,5 +288,6 @@ If the target is omitted, `MATCH` defaults to `DIRECT`. Place it last.
 ## Editing rules at runtime
 
 Rules can be inspected and changed live through the [REST API](../reference/rest-api):
-`GET /rules`, `POST /rules` (replace all), `PUT /rules` (update by index),
-`DELETE /rules/{index}`, and `POST /rules/reorder`.
+`GET /rules`, `POST /rules/append`, `DELETE /rules/{index}`, and
+`POST /rules/reorder`. `/rules` itself is read-only (`POST`/`PUT` answer 405,
+as in mihomo); replace the rule list with `PUT /configs`.

@@ -477,3 +477,19 @@ sniffer:
         vec!["+.y.example".to_string(), "+.z.example".to_string()]
     );
 }
+
+/// An enabled `sniffer:` block without `override-destination` takes
+/// upstream's `DefaultRawConfig` value, `true`; `false` is an opt-out.
+#[tokio::test]
+async fn s19_override_destination_defaults_to_true_like_upstream() {
+    let on = load_config_from_str("sniffer:\n  enable: true\n  sniff:\n    TLS: {ports: [443]}\n")
+        .await
+        .expect("must load");
+    assert!(on.sniffer.override_destination);
+    let off = load_config_from_str(
+        "sniffer:\n  enable: true\n  override-destination: false\n  sniff:\n    TLS: {ports: [443]}\n",
+    )
+    .await
+    .expect("must load");
+    assert!(!off.sniffer.override_destination);
+}

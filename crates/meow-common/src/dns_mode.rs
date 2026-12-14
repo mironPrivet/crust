@@ -8,6 +8,10 @@ pub enum DnsMode {
     Normal,
     Mapping,
     FakeIp,
+    /// The destination came from a `hosts:` entry (upstream `DNSHosts`):
+    /// the flow carries the entry's address and the dial uses it instead
+    /// of the name. Never a configured resolver mode.
+    Hosts,
 }
 
 impl DnsMode {
@@ -25,6 +29,7 @@ impl fmt::Display for DnsMode {
             DnsMode::Normal => write!(f, "normal"),
             DnsMode::Mapping => write!(f, "redir-host"),
             DnsMode::FakeIp => write!(f, "fake-ip"),
+            DnsMode::Hosts => write!(f, "hosts"),
         }
     }
 }

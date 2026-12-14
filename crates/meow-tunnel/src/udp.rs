@@ -90,12 +90,30 @@ struct CountedPacketConn {
     conn: Box<dyn ProxyPacketConn>,
     stats: Arc<Statistics>,
     counters: Arc<ConnCounters>,
+    /// The flow's `/connections` row (RT-08), when the listener asked for
+    /// one ([`TunnelInner::dial_udp_tracked`]): removed with the conn, and
+    /// a close request on it (`DELETE /connections/{id}`, a reload) ends
+    /// the reads, which every listener reads as the session ending.
+    row: Option<uuid::Uuid>,
 }
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for CountedPacketConn {
     async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
-        let (n, from) = self.conn.read_packet(buf).await?;
+        let (n, from) = if self.row.is_some() {
+            tokio::select! {
+                biased;
+                () = self.counters.closed() => {
+                    return Err(meow_common::MeowError::Io(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "udp connection closed",
+                    )));
+                }
+                read = self.conn.read_packet(buf) => read?,
+            }
+        } else {
+            self.conn.read_packet(buf).await?
+        };
         self.stats.record_download(&self.counters, n as Int);
         Ok((n, from))
     }
@@ -121,7 +139,10 @@ impl ProxyPacketConn for CountedPacketConn {
 
 impl Drop for CountedPacketConn {
     fn drop(&mut self) {
-        self.stats.end_udp_flow(&self.counters);
+        match self.row {
+            Some(id) => self.stats.close_connection(id),
+            None => self.stats.end_udp_flow(&self.counters),
+        }
     }
 }
 
@@ -136,6 +157,31 @@ impl TunnelInner {
         &self,
         proxy: &dyn ProxyAdapter,
         metadata: &Metadata,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        self.dial_udp_inner(proxy, metadata, None).await
+    }
+
+    /// [`Self::dial_udp`] for a flow the inbound routed by `rule`: after the
+    /// dial the flow also gets its `/connections` row (network `udp`, the
+    /// rule, the chain), like mihomo's `statistic.NewUDPTracker`, listed
+    /// from the successful dial until the conn is dropped. A flow ending at
+    /// REJECT or PASS has no row, as it has no counters.
+    pub async fn dial_udp_tracked(
+        &self,
+        proxy: &dyn ProxyAdapter,
+        metadata: &Metadata,
+        rule: &str,
+        rule_payload: &str,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        self.dial_udp_inner(proxy, metadata, Some((rule, rule_payload)))
+            .await
+    }
+
+    async fn dial_udp_inner(
+        &self,
+        proxy: &dyn ProxyAdapter,
+        metadata: &Metadata,
+        row: Option<(&str, &str)>,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
         let counted = udp_leaf(proxy, metadata);
         // The member carrying the leaf's dialer-proxy hop is peeked before
@@ -181,10 +227,27 @@ impl TunnelInner {
             return Ok(conn);
         };
         let leaf = leaf.as_deref().map_or(proxy.name(), |leaf| leaf.name());
+        let (counters, row) = match row {
+            Some((rule, rule_payload)) => {
+                let (id, counters) = self.stats.track_udp_connection(
+                    metadata.pure(),
+                    rule.into(),
+                    rule_payload.into(),
+                    crate::tcp::connection_chain(proxy, metadata),
+                    || via,
+                );
+                // Upstream `packetConn.RemoteDestination`: the adapter's own
+                // address host (a datagram conn has no single peer).
+                counters.set_remote_destination(&crate::tcp::adapter_addr_host(proxy, metadata));
+                (counters, Some(id))
+            }
+            None => (self.stats.begin_udp_flow(leaf, || via, metadata), None),
+        };
         Ok(Box::new(CountedPacketConn {
             conn,
             stats: Arc::clone(&self.stats),
-            counters: self.stats.begin_udp_flow(leaf, || via, metadata),
+            counters,
+            row,
         }))
     }
 }
@@ -406,7 +469,10 @@ pub async fn handle_udp(
     // Bounded like mihomo's `C.DefaultUDPTimeout`. An unbounded dial here is
     // worse than on TCP: the key is still unclaimed (see below), so every
     // datagram of the flow starts its own stalled dial.
-    match tunnel.dial_udp(proxy.as_ref(), &metadata).await {
+    match tunnel
+        .dial_udp_tracked(proxy.as_ref(), &metadata, &rule_name, &rule_payload)
+        .await
+    {
         Ok(conn) if flush.is_flushed() => {
             debug!(
                 "UDP {} -> {}: sessions flushed during the dial; dropping datagram",
@@ -1729,5 +1795,52 @@ mod tests {
             .expect("second read delivers");
         assert_eq!(&buf[..n], b"pong");
         assert_eq!(stats.snapshot(), (0, 4));
+    }
+
+    /// RT-08: a tracked UDP dial files a `/connections` row (network `udp`,
+    /// the rule, the chain) that lives as long as the conn, and a close
+    /// request on the row ends the reads.
+    #[tokio::test]
+    async fn tracked_udp_dial_lists_a_connection_until_dropped() {
+        let tunnel = mk_tunnel();
+        let stats = tunnel.statistics();
+        let proxy = OversizeStubProxy {
+            health: ProxyHealth::new(),
+        };
+        let src: SocketAddr = "127.0.0.1:41200".parse().unwrap();
+        let dst: SocketAddr = "1.2.3.4:53".parse().unwrap();
+        let conn = tunnel
+            .inner()
+            .dial_udp_tracked(
+                &proxy,
+                &mk_metadata(src, dst),
+                "AND",
+                "((Network,udp) && (DstPort,53))",
+            )
+            .await
+            .expect("dial");
+        let rows = stats.active_connections();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.metadata.network, Network::Udp);
+        assert_eq!(row.rule, "AND");
+        assert_eq!(row.rule_payload, "((Network,udp) && (DstPort,53))");
+        assert_eq!(row.chains.len(), 1);
+        let id = row.id;
+
+        // An untracked dial adds no row.
+        let plain = tunnel
+            .inner()
+            .dial_udp(&proxy, &mk_metadata(src, dst))
+            .await
+            .expect("dial");
+        assert_eq!(stats.active_connections().len(), 1);
+        drop(plain);
+
+        stats.close_connection(id);
+        let mut buf = [0u8; 64];
+        assert!(conn.read_packet(&mut buf).await.is_err());
+        drop(conn);
+        assert!(stats.active_connections().is_empty());
     }
 }

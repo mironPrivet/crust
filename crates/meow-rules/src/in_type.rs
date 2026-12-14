@@ -3,7 +3,7 @@
 //! upstream: `rules/common/inbound.go`
 //!
 //! Mapping:
-//!   HTTP   → ConnType::Http OR ConnType::Https
+//!   HTTP   → ConnType::Http only (`C.HTTP`; a CONNECT is `C.HTTPS`)
 //!   HTTPS  → ConnType::Https only
 //!   SOCKS5 → ConnType::Socks5
 //!   TPROXY → ConnType::TProxy
@@ -24,6 +24,7 @@ pub struct InTypeRule {
     /// Bitmask stored as a small fixed array; we have at most 2 variants to match.
     match_http: bool,
     match_https: bool,
+    match_socks4: bool,
     match_socks5: bool,
     match_tproxy: bool,
     match_inner: bool,
@@ -37,10 +38,12 @@ impl InTypeRule {
     /// upstream: `rules/common/inbound.go::NewInType`
     pub fn new(type_str: &str, adapter: &str) -> Result<Self, String> {
         let mut r = Self {
-            raw: type_str.into(),
+            // Go: `payload: strings.ToUpper(iTypes)`.
+            raw: type_str.to_uppercase().into(),
             adapter: intern_adapter(adapter),
             match_http: false,
             match_https: false,
+            match_socks4: false,
             match_socks5: false,
             match_tproxy: false,
             match_inner: false,
@@ -50,12 +53,18 @@ impl InTypeRule {
         // mihomo accepts a `/`-separated list (`SOCKS/HTTP`).
         for part in type_str.split('/') {
             match part.trim().to_uppercase().as_str() {
-                "HTTP" => {
-                    r.match_http = true;
-                    r.match_https = true;
-                }
+                // upstream `C.ParseType("HTTP")` is `C.HTTP` alone: a CONNECT
+                // tunnel is `C.HTTPS`, so `HTTP/HTTPS` is how both are named.
+                "HTTP" => r.match_http = true,
                 "HTTPS" => r.match_https = true,
-                "SOCKS" | "SOCKS4" | "SOCKS5" => r.match_socks5 = true,
+                // upstream `parseInTypes`: `SOCKS` expands to SOCKS4 + SOCKS5;
+                // `SOCKS4` / `SOCKS5` each match only their own type.
+                "SOCKS" => {
+                    r.match_socks4 = true;
+                    r.match_socks5 = true;
+                }
+                "SOCKS4" => r.match_socks4 = true,
+                "SOCKS5" => r.match_socks5 = true,
                 "TPROXY" => r.match_tproxy = true,
                 "INNER" => r.match_inner = true,
                 "ANYTLS" => r.match_anytls = true,
@@ -81,6 +90,7 @@ impl Rule for InTypeRule {
         match metadata.conn_type {
             ConnType::Http => self.match_http,
             ConnType::Https => self.match_https,
+            ConnType::Socks4 => self.match_socks4,
             ConnType::Socks5 => self.match_socks5,
             ConnType::TProxy => self.match_tproxy,
             ConnType::Inner => self.match_inner,
@@ -116,10 +126,13 @@ mod tests {
     }
 
     #[test]
-    fn in_type_http_matches_http_and_https() {
+    fn in_type_http_matches_only_plain_http() {
         let r = InTypeRule::new("HTTP", "DIRECT").unwrap();
         assert!(r.match_metadata(&meta_with_conn(ConnType::Http), &helper()));
-        assert!(r.match_metadata(&meta_with_conn(ConnType::Https), &helper()));
+        assert!(!r.match_metadata(&meta_with_conn(ConnType::Https), &helper()));
+        let both = InTypeRule::new("HTTP/HTTPS", "DIRECT").unwrap();
+        assert!(both.match_metadata(&meta_with_conn(ConnType::Http), &helper()));
+        assert!(both.match_metadata(&meta_with_conn(ConnType::Https), &helper()));
     }
 
     #[test]
@@ -134,6 +147,18 @@ mod tests {
         let r = InTypeRule::new("SOCKS5", "DIRECT").unwrap();
         assert!(r.match_metadata(&meta_with_conn(ConnType::Socks5), &helper()));
         assert!(!r.match_metadata(&meta_with_conn(ConnType::Http), &helper()));
+    }
+
+    #[test]
+    fn in_type_socks_family_matches_like_upstream() {
+        let socks = InTypeRule::new("SOCKS", "DIRECT").unwrap();
+        assert!(socks.match_metadata(&meta_with_conn(ConnType::Socks4), &helper()));
+        assert!(socks.match_metadata(&meta_with_conn(ConnType::Socks5), &helper()));
+        let s4 = InTypeRule::new("SOCKS4", "DIRECT").unwrap();
+        assert!(s4.match_metadata(&meta_with_conn(ConnType::Socks4), &helper()));
+        assert!(!s4.match_metadata(&meta_with_conn(ConnType::Socks5), &helper()));
+        let s5 = InTypeRule::new("SOCKS5", "DIRECT").unwrap();
+        assert!(!s5.match_metadata(&meta_with_conn(ConnType::Socks4), &helper()));
     }
 
     #[test]

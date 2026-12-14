@@ -1,7 +1,7 @@
 use axum::{
     body::Body,
     extract::ws::{Message, WebSocketUpgrade},
-    extract::{FromRequestParts, Path, Query, Request, State},
+    extract::{FromRequest, FromRequestParts, Path, Query, Request, State},
     http::{header, request::Parts, uri::Authority, Method, StatusCode, Version},
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
@@ -40,19 +40,6 @@ use crate::{
 
 struct MaybeWebSocket(Option<WebSocketUpgrade>);
 
-/// Whether the request is a WebSocket upgrade attempt on either HTTP
-/// version axum serves: `Upgrade: websocket` on HTTP/1.1, or an RFC 8441
-/// extended CONNECT on h2 — `axum::serve` advertises
-/// `SETTINGS_ENABLE_CONNECT_PROTOCOL` (no opt-out), so h2 clients may
-/// legitimately arrive this way (issue #974).
-fn is_websocket_attempt(method: &Method, version: Version, headers: &header::HeaderMap) -> bool {
-    headers
-        .get(header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-        || (*method == Method::CONNECT && version >= Version::HTTP_2)
-}
-
 impl<S> FromRequestParts<S> for MaybeWebSocket
 where
     S: Send + Sync,
@@ -73,16 +60,107 @@ where
                     (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]).into_response()
                 });
         }
-        if !is_websocket_attempt(&parts.method, parts.version, &parts.headers) {
+        // Go's handlers upgrade only on `Upgrade == "websocket"` exactly
+        // (any other spelling is a plain GET), then `wsUpgrade` vets the
+        // handshake itself and answers a failure with a text/plain body.
+        let upgrade_header = parts
+            .headers
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok());
+        if upgrade_header != Some("websocket") {
             return Ok(Self(None));
         }
-        Ok(Self(
-            WebSocketUpgrade::from_request_parts(parts, state)
-                .await
-                .ok(),
-        ))
+        if let Some(reject) = go_ws_handshake_error(parts) {
+            return Err(reject);
+        }
+        WebSocketUpgrade::from_request_parts(parts, state)
+            .await
+            .map(|upgrade| Self(Some(upgrade)))
+            .map_err(IntoResponse::into_response)
     }
 }
+
+/// mihomo's `wsUpgrade` request checks, in its order. `None` when the
+/// handshake is acceptable.
+fn go_ws_handshake_error(parts: &Parts) -> Option<Response> {
+    let reject = |status: StatusCode, body: &'static str, version_hdr: bool| {
+        let mut resp = (
+            status,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            body,
+        )
+            .into_response();
+        if version_hdr {
+            resp.headers_mut().insert(
+                "sec-websocket-version",
+                header::HeaderValue::from_static("13"),
+            );
+        }
+        Some(resp)
+    };
+    let headers = &parts.headers;
+    if parts.method != Method::GET {
+        return reject(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "handshake error: bad HTTP request method",
+            false,
+        );
+    }
+    if parts.version < Version::HTTP_11 {
+        return reject(
+            StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+            "handshake error: bad HTTP protocol version",
+            false,
+        );
+    }
+    let has_host =
+        headers.get(header::HOST).is_some_and(|h| !h.is_empty()) || parts.uri.authority().is_some();
+    if !has_host {
+        return reject(
+            StatusCode::BAD_REQUEST,
+            "handshake error: bad Host header",
+            false,
+        );
+    }
+    let connection_ok = headers
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("upgrade"));
+    if !connection_ok {
+        return reject(
+            StatusCode::BAD_REQUEST,
+            "handshake error: bad Connection header",
+            false,
+        );
+    }
+    if headers
+        .get("sec-websocket-key")
+        .is_none_or(|k| k.len() != 24)
+    {
+        return reject(
+            StatusCode::BAD_REQUEST,
+            "handshake error: bad Sec-WebSocket-Key header",
+            false,
+        );
+    }
+    match headers
+        .get("sec-websocket-version")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some("13") => None,
+        Some(_) => reject(
+            StatusCode::UPGRADE_REQUIRED,
+            "handshake error: bad Sec-WebSocket-Version header",
+            true,
+        ),
+        None => reject(
+            StatusCode::BAD_REQUEST,
+            "handshake error: bad Sec-WebSocket-Version header",
+            false,
+        ),
+    }
+}
+
 #[derive(Default)]
 pub struct TrafficFeed {
     sender: std::sync::Mutex<Option<broadcast::Sender<Arc<str>>>>,
@@ -152,6 +230,10 @@ pub struct AppState {
     /// embedder; tests can scope a missing-feature gate to one router
     /// instead of poisoning the process-global `OnceLock` for siblings.
     pub listener_gate: Option<crate::ListenerGate>,
+    /// Live top-level inbound surface (ports, allow-lan, bind-address,
+    /// LAN ACL, skip-auth) installed by the embedder; see
+    /// [`crate::inbound`].
+    pub inbound: Arc<crate::inbound::InboundControl>,
 }
 
 /// Handle to the running standalone DNS server (config `dns.listen`).
@@ -302,8 +384,24 @@ async fn require_auth_ws(
     req: Request,
     next: Next,
 ) -> Response {
+    if request_authorized(&state, &query, &req) {
+        next.run(req).await
+    } else {
+        unauthorized()
+    }
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({"message": "Unauthorized"})),
+    )
+        .into_response()
+}
+
+fn request_authorized(state: &AppState, query: &HashMap<String, String>, req: &Request) -> bool {
     if req.extensions().get::<LocalTransport>().is_some() {
-        return next.run(req).await;
+        return true;
     }
     let expected = state.secret.as_deref().unwrap_or("");
 
@@ -313,29 +411,248 @@ async fn require_auth_ws(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
 
-    let token_param = if is_websocket_attempt(req.method(), req.version(), req.headers()) {
+    // Go honours `?token=` only when `Upgrade` is exactly `websocket`.
+    // (An h2 extended CONNECT — RFC 8441, which Go does not serve — takes
+    // the token too.)
+    let token_param = if req
+        .headers()
+        .get(header::UPGRADE)
+        .is_some_and(|v| v.as_bytes() == b"websocket")
+        || (req.method() == Method::CONNECT && req.version() >= Version::HTTP_2)
+    {
         query.get("token").map(std::string::String::as_str)
     } else {
         None
     };
-    let provided = bearer.or(token_param);
-
-    let ok = match provided {
+    match bearer.or(token_param) {
         Some(t) if t.len() == expected.len() => {
             use subtle::ConstantTimeEq;
             t.as_bytes().ct_eq(expected.as_bytes()).into()
         }
         _ => false,
-    };
-    if ok {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"message": "Unauthorized"})),
-        )
-            .into_response()
     }
+}
+
+// ── mihomo's route table ─────────────────────────────────────────────
+//
+// chi answers a request in three steps this router has to mirror: a path
+// no route matches is a 404, a path whose routes lack the method is a 405
+// with one `Allow` line per registered method (never `HEAD`/`OPTIONS`),
+// and bearer auth wraps only the `Mount`ed sub-routers — a wrong method on
+// `/`, `/version`, `/logs`, `/traffic` or `/memory` is a 405 before auth,
+// while `/proxies/x` with any method and no token is a 401 first.
+// crust's own endpoints (`/statistics`, `/api/*`, …) sit outside the table.
+
+/// Go's methods for `segs`, `None` when mihomo has no such path.
+fn go_methods(segs: &[&str]) -> Option<&'static [&'static str]> {
+    const GET: &[&str] = &["GET"];
+    const POST: &[&str] = &["POST"];
+    const PUT: &[&str] = &["PUT"];
+    const PATCH: &[&str] = &["PATCH"];
+    const DEL: &[&str] = &["DELETE"];
+    // Registration order, which is the order of chi's `Allow` lines.
+    const GET_PUT: &[&str] = &["GET", "PUT"];
+    const GET_PUT_PATCH: &[&str] = &["GET", "PUT", "PATCH"];
+    const GET_DEL: &[&str] = &["GET", "DELETE"];
+    const GET_PUT_DEL: &[&str] = &["GET", "PUT", "DELETE"];
+    if segs.iter().skip(1).any(|s| s.is_empty()) {
+        return None;
+    }
+    Some(match segs {
+        [""] | ["logs" | "traffic" | "memory" | "version"] => GET,
+        ["configs"] => GET_PUT_PATCH,
+        ["configs", "geo"] => POST,
+        ["proxies"]
+        | ["group"]
+        | ["rules"]
+        | ["providers", "proxies"]
+        | ["providers", "rules"]
+        | ["dns", "query"] => GET,
+        ["proxies", _] => GET_PUT_DEL,
+        ["proxies", _, "delay"] | ["group", _] | ["group", _, "delay"] => GET,
+        ["rules", "disable"] => PATCH,
+        ["connections"] => GET_DEL,
+        ["connections", _] => DEL,
+        ["providers", "proxies", _] => GET_PUT,
+        ["providers", "proxies", _, _] => GET,
+        ["providers", "rules", _] => PUT,
+        ["cache", "fakeip" | "dns", "flush"]
+        | ["restart"]
+        | ["upgrade"]
+        | ["upgrade", "ui" | "geo"] => POST,
+        ["storage", _] => GET_PUT_DEL,
+        _ => return None,
+    })
+}
+
+/// Whether bearer auth guards `segs` in mihomo (a `Mount`ed sub-router).
+fn go_mounted(segs: &[&str]) -> bool {
+    matches!(
+        segs.first().copied(),
+        Some(
+            "configs"
+                | "proxies"
+                | "group"
+                | "rules"
+                | "connections"
+                | "providers"
+                | "cache"
+                | "dns"
+                | "storage"
+                | "restart"
+                | "upgrade"
+        )
+    )
+}
+
+/// crust endpoints that extend a mihomo path with a method (or a path
+/// under a mihomo mount) mihomo lacks. They keep working; everything else
+/// under a mihomo path follows mihomo's table.
+fn crust_extension(method: &Method, segs: &[&str]) -> bool {
+    match (method.as_str(), segs) {
+        ("DELETE", ["rules", _]) | ("POST", ["rules", "append" | "reorder"]) => true,
+        ("GET", ["connections", _] | ["dns", "results"]) => true,
+        ("GET", ["proxies", _, "chain-health"]) => true,
+        ("GET", ["providers", "proxies", _, _, "healthcheck"]) => true,
+        _ => false,
+    }
+}
+
+enum GoVerdict {
+    Pass,
+    NotFound,
+    MethodNotAllowed(&'static [&'static str]),
+}
+
+fn go_verdict(method: &Method, version: Version, path: &str) -> GoVerdict {
+    let segs: Vec<&str> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
+    let known = go_methods(&segs);
+    let mounted = go_mounted(&segs);
+    if known.is_none() && !mounted {
+        return GoVerdict::Pass; // crust's own namespace
+    }
+    // An RFC 8441 extended CONNECT is the h2 spelling of a WebSocket
+    // upgrade; mihomo has no h2, so it is crust's to serve.
+    if *method == Method::CONNECT && version >= Version::HTTP_2 {
+        return GoVerdict::Pass;
+    }
+    if known.is_some_and(|m| m.contains(&method.as_str())) || crust_extension(method, &segs) {
+        return GoVerdict::Pass;
+    }
+    match known {
+        Some(m) => GoVerdict::MethodNotAllowed(m),
+        None => GoVerdict::NotFound,
+    }
+}
+
+fn go_verdict_response(verdict: GoVerdict) -> Option<Response> {
+    match verdict {
+        GoVerdict::Pass => None,
+        GoVerdict::NotFound => Some(go_not_found_response()),
+        GoVerdict::MethodNotAllowed(methods) => Some(
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, methods.join(", "))],
+            )
+                .into_response(),
+        ),
+    }
+}
+
+/// Before auth: the directly registered routes (`/`, `/version`, `/logs`,
+/// `/traffic`, `/memory`) answer a wrong method with a bare 405.
+async fn go_direct_gate(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let segs: Vec<&str> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
+    if !go_mounted(&segs) {
+        if let Some(resp) = go_verdict_response(go_verdict(req.method(), req.version(), path)) {
+            return resp;
+        }
+    }
+    next.run(req).await
+}
+
+/// After auth: the `Mount`ed sub-routers' 405 and 404.
+async fn go_mounted_gate(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let segs: Vec<&str> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
+    // chi's `findRuleProviderByName` middleware runs before the method
+    // check: an unknown provider is a JSON 404 whatever the method.
+    if let ["providers", "rules", name] = segs.as_slice() {
+        let name = percent_decode_path(name);
+        if !state.rule_providers.read().contains_key(&name) {
+            return msg_err(StatusCode::NOT_FOUND, "Resource not found");
+        }
+    }
+    if go_mounted(&segs) {
+        if let Some(resp) = go_verdict_response(go_verdict(req.method(), req.version(), path)) {
+            return resp;
+        }
+    }
+    next.run(req).await
+}
+
+/// Paths no route serves: a mounted prefix answers 401 before 404/405,
+/// anything else is chi's plain 404.
+async fn go_fallback(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    let path = req.uri().path();
+    let segs: Vec<&str> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
+    if !go_mounted(&segs) {
+        return go_not_found_response();
+    }
+    if state.auth_required() && !request_authorized(&state, &query, &req) {
+        return unauthorized();
+    }
+    match go_verdict_response(go_verdict(req.method(), req.version(), path)) {
+        Some(resp) => resp,
+        None => go_not_found_response(),
+    }
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Go's `http.Server` answers a request line it cannot parse — here a
+/// malformed percent escape in the path — with a bare 400 before any
+/// router middleware runs.
+async fn go_bad_escape(req: Request, next: Next) -> Response {
+    let bytes = req.uri().path().as_bytes();
+    let bad = bytes.iter().enumerate().any(|(i, b)| {
+        *b == b'%'
+            && !(bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
+    });
+    if bad {
+        return (
+            StatusCode::BAD_REQUEST,
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::CONNECTION, "close"),
+            ],
+            "400 Bad Request",
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// Marker extension the `external-controller-tls` router clone inserts:
@@ -379,6 +696,17 @@ pub async fn mark_tls_transport(mut req: Request, next: Next) -> Response {
 /// `CONNECT` the WS routes take for h2 extended-CONNECT upgrades, which
 /// upstream never advertises (issue #974).
 async fn allow_header_compat(mut resp: Response) -> Response {
+    // mihomo writes the 101 itself after hijacking the connection: exactly
+    // `Upgrade`, `Connection: Upgrade` (capitalised) and the accept key —
+    // none of the middleware headers (`Vary`) ride it.
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        resp.headers_mut().remove(header::VARY);
+        resp.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("Upgrade"),
+        );
+        return resp;
+    }
     let Some(allow) = resp.headers_mut().remove(header::ALLOW) else {
         return resp;
     };
@@ -537,6 +865,78 @@ fn is_json_media_type(t: &str) -> bool {
                 .is_some_and(|tail| tail.eq_ignore_ascii_case("+json")))
 }
 
+/// A JSON request body decoded the way mihomo's `render.DecodeJSON` does
+/// (`json.NewDecoder(r.Body).Decode`): only the first JSON value is read, so
+/// trailing bytes are ignored; a duplicate key keeps its last value; `null`
+/// leaves the target at its defaults; unknown keys are ignored. A body that
+/// is empty, malformed or of the wrong type answers
+/// `400 {"message":"Body invalid"}`, never axum's plain-text 4xx.
+pub(crate) struct GoJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for GoJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned + Default,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        use futures::StreamExt as _;
+        // Like Go's `json.NewDecoder(r.Body).Decode`: read only until the
+        // first JSON value is complete. Bytes after it are never looked at,
+        // so a chunked body whose framing breaks after the value still
+        // decodes (Go answers 204 where buffering the whole body fails).
+        let mut stream = req.into_body().into_data_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            match serde_json::Deserializer::from_slice(&buf)
+                .into_iter::<serde_json::Value>()
+                .next()
+            {
+                // A complete first value (an incomplete one is an EOF error).
+                Some(Ok(_)) => break,
+                Some(Err(e)) if !e.is_eof() => break,
+                _ => {}
+            }
+            match stream.next().await {
+                Some(Ok(chunk)) => {
+                    if buf.len() + chunk.len() > GO_JSON_BODY_LIMIT {
+                        return Err(msg_err(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "length limit exceeded",
+                        ));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                // Out of bytes (or a read error) before a complete value.
+                Some(Err(_)) | None => break,
+            }
+        }
+        decode_go_json(&buf)
+            .map(GoJson)
+            .ok_or_else(|| msg_err(StatusCode::BAD_REQUEST, "Body invalid"))
+    }
+}
+
+/// axum's default request-body cap, kept for the bodies `GoJson` reads.
+const GO_JSON_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+fn decode_go_json<T: serde::de::DeserializeOwned + Default>(bytes: &[u8]) -> Option<T> {
+    let first = serde_json::Deserializer::from_slice(bytes)
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()?;
+    if first.is_null() {
+        return Some(T::default());
+    }
+    // Every target is a Go struct: only an object fits (serde would also
+    // read a struct from an array, Go refuses it).
+    if !first.is_object() {
+        return None;
+    }
+    serde_json::from_value(first).ok()
+}
+
 pub fn create_router(state: Arc<AppState>) -> Router {
     // WS routes — accept header or ?token= query param for browser dashboard compat.
     // REST API routes gated behind the Bearer middleware (header-only).
@@ -553,10 +953,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/group", get(get_groups))
         .route("/group/{name}", get(get_group))
         .route("/group/{name}/delay", get(get_group_delay))
-        .route(
-            "/rules",
-            get(get_rules).post(replace_rules).put(update_rule_at_index),
-        )
+        .route("/rules", get(get_rules))
         .route("/rules/append", post(append_rule))
         .route("/rules/{index}", delete(delete_rule))
         .route("/rules/disable", patch(disable_rules))
@@ -580,6 +977,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/configs",
             get(get_configs).put(put_configs).patch(update_configs),
         )
+        // mihomo's `/configs` key set only; what crust adds sits here.
+        .route("/crust/configs", get(get_crust_configs))
         .route("/metrics", get(get_metrics))
         .route(
             "/traffic",
@@ -607,7 +1006,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
                 .delete(crate::storage::delete_storage),
         )
         .route("/dns/results", get(get_dns_results))
-        .route("/dns/query", get(dns_query_get).post(dns_query))
+        .route("/dns/query", get(dns_query_get))
         .route("/cache/dns/flush", post(flush_dns_cache))
         .route("/cache/fakeip/flush", post(flush_fakeip_cache))
         .route("/network/changed", post(network_changed))
@@ -656,23 +1055,30 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         // Rule providers
         .route("/providers/rules", get(get_rule_providers))
-        .route(
-            "/providers/rules/{name}",
-            get(get_rule_provider).put(refresh_rule_provider),
-        )
+        .route("/providers/rules/{name}", put(refresh_rule_provider))
         // Listeners (read-only list)
         .route("/listeners", get(get_listeners))
         // Self-diagnostics report (meow extension)
         .route("/doctor", get(crate::doctor::get_doctor))
         .route("/diagnostics/report", get(crate::doctor::get_doctor));
+    // Unknown paths answer inside the layer stack below, so they carry the
+    // CORS `Vary` like every other response (chi's `NotFound` runs behind
+    // the router-level CORS middleware too).
+    let api = api.fallback(go_fallback);
     let auth_required = state.auth_required();
+    let api = api.route_layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        go_mounted_gate,
+    ));
     let api = if auth_required {
         api.route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             require_auth_ws,
         ))
+        .layer(middleware::from_fn(go_direct_gate))
     } else {
-        api.layer(middleware::from_fn(require_controller_origin))
+        api.layer(middleware::from_fn(go_direct_gate))
+            .layer(middleware::from_fn(require_controller_origin))
     };
 
     // Web UI is intentionally unauthenticated so dashboards can load and then
@@ -704,15 +1110,86 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             crate::cors::handle,
         ))
     } else {
-        router
+        router.layer(middleware::from_fn(crate::cors::vary_origin_only))
     };
     let app = router.with_state(state);
     // `allow_header_compat` has to see the response after the method
     // router attaches `allow`, so the routes are served behind a catch-all
     // fallback service — a `Route` endpoint carries no allow list of its
     // own, so nothing re-adds the header the shim removed (issue #974).
+    let app = middleware::map_response::<_, ()>(allow_header_compat).layer(app);
+    // chi mounts a sub-router on `prefix` and `prefix/`; the rewrite has to
+    // run before routing, so it wraps the whole router.
+    let app = middleware::map_request(go_trailing_slash).layer(app);
     Router::new()
-        .fallback_service(middleware::map_response::<_, ()>(allow_header_compat).layer(app))
+        .fallback_service(app)
+        .layer(middleware::from_fn(go_bad_escape))
+}
+
+/// mihomo's (chi's) answer to a path no route matches: Go's
+/// `http.NotFound`.
+fn go_not_found_response() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        "404 page not found\n",
+    )
+        .into_response()
+}
+
+/// Whether chi serves `path` (which ends in `/`) as the root of a mounted
+/// sub-router: `/proxies/`, `/proxies/{name}/`, `/providers/proxies/{p}/{n}/`
+/// and kin. Everything else with a trailing slash is a 404 in mihomo.
+fn go_trailing_slash_route(path: &str) -> bool {
+    let Some(trimmed) = path.strip_suffix('/') else {
+        return false;
+    };
+    let one_segment = |rest: &str| !rest.is_empty() && !rest.contains('/');
+    match trimmed {
+        "/configs" | "/proxies" | "/group" | "/rules" | "/connections" | "/providers/proxies"
+        | "/providers/rules" => true,
+        _ => {
+            if let Some(rest) = trimmed
+                .strip_prefix("/proxies/")
+                .or_else(|| trimmed.strip_prefix("/group/"))
+                .or_else(|| trimmed.strip_prefix("/providers/rules/"))
+            {
+                one_segment(rest)
+            } else if let Some(rest) = trimmed.strip_prefix("/providers/proxies/") {
+                let mut parts = rest.split('/');
+                matches!(
+                    (parts.next(), parts.next(), parts.next()),
+                    (Some(p), None, None) | (Some(p), Some(_), None) if !p.is_empty()
+                ) && !rest.ends_with('/')
+                    && rest.split('/').all(|seg| !seg.is_empty())
+            } else {
+                false
+            }
+        }
+    }
+}
+
+async fn go_trailing_slash(mut req: Request) -> Request {
+    let path = req.uri().path();
+    if !go_trailing_slash_route(path) {
+        return req;
+    }
+    let mut rewritten = path[..path.len() - 1].to_string();
+    if let Some(query) = req.uri().query() {
+        rewritten.push('?');
+        rewritten.push_str(query);
+    }
+    let mut parts = req.uri().clone().into_parts();
+    if let Ok(path_and_query) = rewritten.parse() {
+        parts.path_and_query = Some(path_and_query);
+        if let Ok(uri) = axum::http::Uri::from_parts(parts) {
+            *req.uri_mut() = uri;
+        }
+    }
+    req
 }
 
 // ── Basic endpoints ──────────────────────────────────────────────────
@@ -760,9 +1237,26 @@ struct ProxyInfo {
     test_url: Option<String>,
     #[serde(rename = "expectedStatus", skip_serializing_if = "Option::is_none")]
     expected_status: Option<String>,
-    /// Last measured delay in ms; omitted until a probe has succeeded.
+    /// Group-only: the proxy a group with no live member falls back to.
+    #[serde(rename = "emptyFallback", skip_serializing_if = "Option::is_none")]
+    empty_fallback: Option<&'static str>,
+    /// Leaf-only: mihomo's per-adapter uuid, stable for the adapter's life.
     #[serde(skip_serializing_if = "Option::is_none")]
-    delay: Option<u16>,
+    id: Option<String>,
+    /// Per-test-URL delay histories (`{url: {alive, history}}`).
+    extra: std::collections::BTreeMap<String, meow_common::ProxyState>,
+    /// Transport knobs mihomo reports on every proxy and group. Dashboards
+    /// read them as plain booleans/strings, so they are always present.
+    #[serde(rename = "dialer-proxy")]
+    dialer_proxy: &'static str,
+    interface: &'static str,
+    #[serde(rename = "routing-mark")]
+    routing_mark: u32,
+    mptcp: bool,
+    smux: bool,
+    tfo: bool,
+    uot: bool,
+    xudp: bool,
     /// The proxy-provider the proxy came from; `""` for inline proxies,
     /// groups and built-ins. Present on every entry, as in mihomo, and GUIs
     /// key on it: Clash Party probes a node whose `provider-name` is set
@@ -783,6 +1277,22 @@ struct ProxyInfo {
     fingerprint_mlkem: Option<bool>,
 }
 
+/// A stable uuid for an adapter, shaped like mihomo's per-adapter `id`.
+/// mihomo draws a random v4 at construction; deriving it from the name
+/// keeps it stable across requests, which is all clients rely on.
+fn adapter_id(name: &str, kind: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut bytes = [0u8; 16];
+    for (i, chunk) in bytes.chunks_mut(8).enumerate() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (i, name, kind).hash(&mut h);
+        chunk.copy_from_slice(&h.finish().to_be_bytes());
+    }
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
 impl ProxyInfo {
     /// `provider` names the proxy-provider `proxy` was read from; pass `""`
     /// for route-table entries, which never come from one.
@@ -801,21 +1311,52 @@ impl ProxyInfo {
             current = ?current,
             "building ProxyInfo",
         );
-        let delay = Some(proxy.last_delay()).filter(|&d| d > 0);
+        let is_group = members.is_some();
+        // mihomo's selector reports `testUrl` as `""` unless the user set
+        // one, and its load-balance group has no `now`.
+        let test_url = proxy
+            .test_url()
+            .map(str::to_string)
+            .or_else(|| is_group.then(String::new));
+        let load_balance = proxy.adapter_type() == meow_common::AdapterType::LoadBalance;
         Self {
             name: proxy.name().to_string(),
             proxy_type: proxy.adapter_type().to_string(),
-            alive: proxy.alive(),
-            history: proxy.delay_history(),
+            // A group's own flag and history, as mihomo's wrapper keeps them:
+            // they move only when the group itself is probed (its delay
+            // route), not with its members.
+            alive: if is_group {
+                proxy.health().alive()
+            } else {
+                proxy.alive()
+            },
+            history: if is_group {
+                proxy.health().delay_history()
+            } else {
+                proxy.delay_history()
+            },
             udp: proxy.support_udp(),
             all: members,
-            now: current,
+            now: current.filter(|_| !load_balance),
             fixed: proxy
                 .selection()
                 .and_then(meow_common::ProxySelection::fixed),
-            test_url: proxy.test_url().map(str::to_string),
-            expected_status: proxy.expected_status().map(str::to_string),
-            delay,
+            test_url,
+            // A blank `expected-status` means "any" and mihomo says so: `*`.
+            expected_status: proxy
+                .expected_status()
+                .map(|e| if e.trim().is_empty() { "*" } else { e }.to_string()),
+            empty_fallback: is_group.then_some("COMPATIBLE"),
+            id: (!is_group).then(|| adapter_id(proxy.name(), &proxy.adapter_type().to_string())),
+            extra: proxy.health().extra_histories(),
+            dialer_proxy: "",
+            interface: "",
+            routing_mark: 0,
+            mptcp: false,
+            smux: false,
+            tfo: false,
+            uot: false,
+            xudp: false,
             provider_name: provider.to_string(),
             hidden: display.as_ref().map(|d| d.hidden),
             icon: display.map(|d| d.icon.into_string()),
@@ -832,21 +1373,19 @@ struct ProxiesResponse {
 
 async fn get_proxies(State(state): State<Arc<AppState>>) -> Json<ProxiesResponse> {
     let route = state.tunnel.route_snapshot();
-    let mut result = std::collections::HashMap::new();
+    let mut result = std::collections::HashMap::with_capacity(route.proxies.len());
     for (name, proxy) in route.proxies.iter() {
         result.insert(name.to_string(), ProxyInfo::from_proxy(proxy, ""));
     }
     Json(ProxiesResponse { proxies: result })
 }
 
-/// The proxy a `GET /proxies/{name}[/delay]` path names, with the
+/// The proxy a `chain-health` path names (crust-only), with the
 /// proxy-provider it came from (`""` for a route-table entry).
 ///
-/// Route-table keys come first: inline proxies, groups and built-ins, the
-/// set mihomo answers there. A miss falls back to the proxy-providers'
-/// members, where mihomo answers 404: a client that probes each member of
-/// a `use:` group through this route would otherwise see every provider
-/// node as down. Providers are searched in name order, the order
+/// Route-table keys come first: inline proxies, groups and built-ins. A
+/// miss falls back to the proxy-providers' members, which mihomo's own
+/// `/proxies/{name}` routes do not (they answer 404). Providers are searched in name order, the order
 /// `include-all` lists them in, so when two providers ship the same name
 /// the first one answers; `/providers/proxies/{provider}/{name}` reaches
 /// either.
@@ -878,21 +1417,24 @@ fn find_proxy(
 async fn get_proxy(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
     let route = state.tunnel.route_snapshot();
     // mihomo answers an unknown name with `{"message": ...}`, not an empty body.
-    let Some((proxy, provider)) = find_proxy(&state, &route.proxies, &name) else {
+    // mihomo's `findProxyByName` reads the route table alone: a provider
+    // member is a 404 here and lives under `/providers/proxies/{p}/{n}`.
+    let Some(proxy) = route.proxies.get(name.as_str()) else {
         return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
-    Json(ProxyInfo::from_proxy(&proxy, &provider)).into_response()
+    Json(ProxyInfo::from_proxy(proxy, "")).into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct UpdateProxyRequest {
+    #[serde(default)]
     name: String,
 }
 
 async fn update_proxy(
     State(state): State<Arc<AppState>>,
     Path(group_name): Path<String>,
-    Json(body): Json<UpdateProxyRequest>,
+    GoJson(body): GoJson<UpdateProxyRequest>,
 ) -> Response {
     let route = state.tunnel.route_snapshot();
     let Some(proxy) = route.proxies.get(group_name.as_str()).cloned() else {
@@ -906,11 +1448,18 @@ async fn update_proxy(
             info!("Proxy group '{}' switched to '{}'", group_name, body.name);
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"message": format!("Selector update error: {e}")})),
-        )
-            .into_response(),
+        // mihomo's `Selector update error: proxy not exist`, without the
+        // `Proxy error:` label this error type prints.
+        Err(e) => {
+            let reason = match e {
+                meow_common::MeowError::Proxy(reason) => reason,
+                other => other.to_string(),
+            };
+            msg_err(
+                StatusCode::BAD_REQUEST,
+                &format!("Selector update error: {reason}"),
+            )
+        }
     }
 }
 
@@ -932,15 +1481,24 @@ async fn unfix_proxy(
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn get_groups(State(state): State<Arc<AppState>>) -> Json<ProxiesResponse> {
+/// `GET /group` is a list in mihomo (`{"proxies":[{...}]}`), unlike
+/// `/proxies`, which is a name-keyed object.
+#[derive(Serialize)]
+struct GroupsResponse {
+    proxies: Vec<ProxyInfo>,
+}
+
+async fn get_groups(State(state): State<Arc<AppState>>) -> Json<GroupsResponse> {
     let route = state.tunnel.route_snapshot();
-    let proxies = route
+    let mut proxies: Vec<ProxyInfo> = route
         .proxies
-        .iter()
-        .filter(|(_, proxy)| proxy.members().is_some())
-        .map(|(name, proxy)| (name.to_string(), ProxyInfo::from_proxy(proxy, "")))
+        .values()
+        .filter(|proxy| proxy.members().is_some())
+        .map(|proxy| ProxyInfo::from_proxy(proxy, ""))
         .collect();
-    Json(ProxiesResponse { proxies })
+    // mihomo walks a Go map (random order); a stable one is kinder to diffs.
+    proxies.sort_by(|a, b| a.name.cmp(&b.name));
+    Json(GroupsResponse { proxies })
 }
 
 async fn get_group(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
@@ -962,22 +1520,23 @@ struct RuleInfo<'a> {
     payload: &'a str,
     proxy: &'a str,
     size: i64,
-    extra: RuleExtra,
+    extra: RuleExtra<'a>,
 }
 
 /// mihomo's `RuleExtra` (`hub/route/rules.go`): dashboards draw the
-/// enable switch and hit statistics from it. Misses are not counted
-/// (see `meow_tunnel::rule_stats`), so they stay zero / the epoch.
+/// enable switch and hit/miss statistics from it. Misses are derived to
+/// match upstream's per-evaluation count without evaluating every rule
+/// (see `meow_tunnel::rule_stats`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct RuleExtra {
+struct RuleExtra<'a> {
     disabled: bool,
     hit_count: u64,
-    /// `Cow` so the never-hit epoch answer stays one shared constant
-    /// instead of an allocation per rule.
-    hit_at: std::borrow::Cow<'static, str>,
+    /// `Cow` so the never-hit epoch answer borrows one string per call
+    /// instead of allocating per rule.
+    hit_at: std::borrow::Cow<'a, str>,
     miss_count: u64,
-    miss_at: &'static str,
+    miss_at: std::borrow::Cow<'a, str>,
 }
 
 #[derive(Serialize)]
@@ -989,27 +1548,43 @@ async fn get_rules(State(state): State<Arc<AppState>>) -> Response {
     // Serialise straight off the route snapshot — the old rules_info()
     // accessor built 3 Strings per rule per call (audit #182).
     let route = state.tunnel.route_snapshot();
+    // Go prints `time.Unix(0, 0)` in the local zone; one string per call.
+    let local_epoch = local_rfc3339(0).unwrap_or_else(|| EPOCH_RFC3339.to_string());
+    let misses = route.rule_stats.misses();
     let result: Vec<RuleInfo> = route
         .rules
         .iter()
         .enumerate()
         .map(|(index, r)| {
             let stat = route.rule_stats.view(index);
+            let miss = misses.get(index).copied().unwrap_or_default();
             RuleInfo {
                 index,
                 rule_type: r.rule_type().mihomo_name(),
                 payload: r.payload(),
                 proxy: r.adapter(),
-                size: r.size(),
+                // `GetRecodeSize` is read for GEOIP and GEOSITE only; every
+                // other rule (RULE-SET, IP-ASN, SRC-GEOIP, …) reports -1.
+                size: if matches!(
+                    r.rule_type(),
+                    meow_common::RuleType::GeoIp | meow_common::RuleType::GeoSite
+                ) {
+                    r.size()
+                } else {
+                    -1
+                },
                 extra: RuleExtra {
                     disabled: stat.disabled,
                     hit_count: stat.hits,
-                    hit_at: unix_rfc3339(u64::from(stat.hit_at))
-                        .map_or(std::borrow::Cow::Borrowed(EPOCH_RFC3339), |s| {
-                            std::borrow::Cow::Owned(s)
-                        }),
-                    miss_count: 0,
-                    miss_at: EPOCH_RFC3339,
+                    hit_at: unix_rfc3339(u64::from(stat.hit_at)).map_or(
+                        std::borrow::Cow::Borrowed(local_epoch.as_str()),
+                        std::borrow::Cow::Owned,
+                    ),
+                    miss_count: miss.misses,
+                    miss_at: unix_rfc3339(u64::from(miss.miss_at)).map_or(
+                        std::borrow::Cow::Borrowed(local_epoch.as_str()),
+                        std::borrow::Cow::Owned,
+                    ),
                 },
             }
         })
@@ -1045,17 +1620,138 @@ async fn disable_rules(State(state): State<Arc<AppState>>, body: axum::body::Byt
     StatusCode::NO_CONTENT.into_response()
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ConnectionsResponse<'a> {
+struct ConnectionsResponse {
     upload_total: i64,
     download_total: i64,
     memory: u64,
-    /// Serialised straight from the live table — no per-connection
-    /// `serde_json::Value` tree, no cloned snapshot Vec (audit M8). The
-    /// JSON shape (id/upload/download/start/chains/rule/rulePayload) comes
-    /// from `ConnectionInfo`'s `Serialize` derive.
-    connections: meow_tunnel::statistics::ActiveConnectionsView<'a>,
+    /// `null` when nothing is tracked, as Go marshals its nil slice.
+    connections: Option<Vec<meow_tunnel::statistics::ConnectionInfo>>,
+}
+
+impl Serialize for ConnectionsResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(4))?;
+        map.serialize_entry("downloadTotal", &self.download_total)?;
+        map.serialize_entry("uploadTotal", &self.upload_total)?;
+        map.serialize_entry(
+            "connections",
+            &self
+                .connections
+                .as_ref()
+                .map(|all| GoConnections(all.as_slice())),
+        )?;
+        map.serialize_entry("memory", &self.memory)?;
+        map.end()
+    }
+}
+
+struct GoConnections<'a>(&'a [meow_tunnel::statistics::ConnectionInfo]);
+
+impl Serialize for GoConnections<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(GoConnection))
+    }
+}
+
+/// One `/connections` entry in mihomo's `TrackerInfo` shape.
+struct GoConnection<'a>(&'a meow_tunnel::statistics::ConnectionInfo);
+
+impl Serialize for GoConnection<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let info = self.0;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("id", &info.id)?;
+        map.serialize_entry(
+            "metadata",
+            &GoMetadata(&info.metadata, info.counters.remote_destination()),
+        )?;
+        map.serialize_entry("upload", &info.counters.upload_bytes())?;
+        map.serialize_entry("download", &info.counters.download_bytes())?;
+        map.serialize_entry("start", &info.start)?;
+        map.serialize_entry("chains", &info.chains)?;
+        // One provider name per hop, `""` for hops that come from no
+        // provider, the same length as `chains`.
+        let providers: Vec<&str> = info.chains.iter().map(|_| "").collect();
+        map.serialize_entry("providerChains", &providers)?;
+        map.serialize_entry("rule", &info.rule)?;
+        map.serialize_entry("rulePayload", &info.rule_payload)?;
+        if let Some(fingerprint) = &info.client_fingerprint {
+            map.serialize_entry("clientFingerprint", fingerprint)?;
+        }
+        if let Some(mlkem) = info.fingerprint_mlkem {
+            map.serialize_entry("fingerprintMlKem", &mlkem)?;
+        }
+        map.end()
+    }
+}
+
+/// mihomo's `C.Metadata` JSON: ports are strings (`,string` tags), an unset
+/// address is `""`, `uid` and `dscp` are numbers, `type` has Go's names, and
+/// the keys crust has no value for read as Go's zero values.
+struct GoMetadata<'a>(&'a meow_common::Metadata, &'a str);
+
+fn go_conn_type(kind: meow_common::ConnType) -> &'static str {
+    use meow_common::ConnType as T;
+    match kind {
+        T::Http => "HTTP",
+        T::Https => "HTTPS",
+        T::Socks4 => "Socks4",
+        T::Socks5 => "Socks5",
+        T::Shadowsocks => "ShadowSocks",
+        T::Vless => "Vless",
+        T::Redir => "Redir",
+        T::TProxy => "TProxy",
+        T::Tun => "Tun",
+        T::Tunnel => "Tunnel",
+        T::Tuic => "Tuic",
+        T::Hysteria2 => "Hysteria2",
+        T::Inner => "Inner",
+        // Errata U4: pinned lower-case, mihomo has no such type.
+        T::WireGuard => "wireguard",
+        T::Anytls => "AnyTLS",
+    }
+}
+
+impl Serialize for GoMetadata<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let m = self.0;
+        let addr = |ip: Option<std::net::IpAddr>| ip.map(|ip| ip.to_string()).unwrap_or_default();
+        // Go marshals a never-queried geo list as `null`.
+        fn geo(list: &[smol_str::SmolStr]) -> Option<&[smol_str::SmolStr]> {
+            (!list.is_empty()).then_some(list)
+        }
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("network", &m.network)?;
+        map.serialize_entry("type", go_conn_type(m.conn_type))?;
+        map.serialize_entry("sourceIP", &addr(m.src_ip))?;
+        map.serialize_entry("destinationIP", &addr(m.dst_ip))?;
+        map.serialize_entry("sourceGeoIP", &geo(&m.src_geo_ip))?;
+        map.serialize_entry("destinationGeoIP", &geo(&m.dst_geo_ip))?;
+        map.serialize_entry("sourceIPASN", "")?;
+        map.serialize_entry("destinationIPASN", "")?;
+        map.serialize_entry("sourcePort", &m.src_port.to_string())?;
+        map.serialize_entry("destinationPort", &m.dst_port.to_string())?;
+        map.serialize_entry("inboundIP", "")?;
+        map.serialize_entry("inboundPort", &m.in_port.to_string())?;
+        map.serialize_entry("inboundName", &m.in_name)?;
+        map.serialize_entry("inboundUser", m.in_user.as_deref().unwrap_or(""))?;
+        map.serialize_entry("rematchName", m.rematch_name())?;
+        map.serialize_entry("host", &m.host)?;
+        // mihomo's `DNSMode.String()`: `redir-host`, not the serde `mapping`.
+        map.serialize_entry("dnsMode", &m.dns_mode.to_string())?;
+        map.serialize_entry("uid", &m.uid.unwrap_or(0))?;
+        map.serialize_entry("process", &m.process)?;
+        map.serialize_entry("processPath", &m.process_path)?;
+        map.serialize_entry("specialProxy", m.special_proxy())?;
+        map.serialize_entry("specialRules", m.special_rules())?;
+        map.serialize_entry("remoteDestination", self.1)?;
+        map.serialize_entry("dscp", &m.dscp.unwrap_or(0))?;
+        map.serialize_entry("sniffHost", &m.sniff_host)?;
+        map.end()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1109,10 +1805,10 @@ async fn connections_json(state: &AppState) -> String {
         upload_total: upload,
         download_total: download,
         memory,
-        connections: stats.active_connections_view(),
+        connections: Some(stats.active_connections()).filter(|all| !all.is_empty()),
     })
     .unwrap_or_else(|_| {
-        "{\"uploadTotal\":0,\"downloadTotal\":0,\"memory\":0,\"connections\":[]}".into()
+        "{\"downloadTotal\":0,\"uploadTotal\":0,\"connections\":null,\"memory\":0}".into()
     })
 }
 
@@ -1121,11 +1817,17 @@ async fn get_connections(
     Query(params): Query<ConnectionsParams>,
     MaybeWebSocket(ws): MaybeWebSocket,
 ) -> Response {
-    let Some(interval_ms) = parse_connections_interval(params.interval.as_deref()) else {
-        return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
-    };
+    // mihomo reads `interval` only on the WebSocket path; a plain GET
+    // ignores it.
+    let interval = parse_connections_interval(params.interval.as_deref());
 
     if let Some(ws) = ws {
+        // Go parses `interval` after the 101 went out: the JSON error it
+        // then tries to write hits a hijacked connection, so the client
+        // sees a completed upgrade and a closed socket.
+        let Some(interval_ms) = interval else {
+            return ws.on_upgrade(|socket| async move { drop(socket) });
+        };
         return ws.on_upgrade(move |mut socket| async move {
             if socket
                 .send(Message::Text(connections_json(&state).await.into()))
@@ -1157,8 +1859,10 @@ async fn get_connections(
 /// extension; mihomo only has `DELETE` here). Closed connections stay
 /// readable only when they recorded notes, until the ring ages them out.
 async fn get_connection(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    // mihomo has only `DELETE /connections/{id}`: an id that cannot name
+    // one of crust's detail records answers as that route does.
     let Ok(uuid) = uuid::Uuid::parse_str(&id) else {
-        return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "DELETE")]).into_response();
     };
     match state.tunnel.statistics().connection_detail(uuid) {
         Some(detail) => Json(detail).into_response(),
@@ -1170,13 +1874,11 @@ async fn close_connection(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> StatusCode {
-    match uuid::Uuid::parse_str(&id) {
-        Ok(uuid) => {
-            state.tunnel.statistics().close_connection(uuid);
-            StatusCode::NO_CONTENT
-        }
-        Err(_) => StatusCode::BAD_REQUEST,
+    // mihomo: an unknown (or malformed) id is a no-op, always 204.
+    if let Ok(uuid) = uuid::Uuid::parse_str(&id) {
+        state.tunnel.statistics().close_connection(uuid);
     }
+    StatusCode::NO_CONTENT
 }
 
 /// The `ntp:` section as `GET /configs` reports it — the resolved
@@ -1211,6 +1913,38 @@ impl From<meow_config::NtpConfig> for NtpFields {
     }
 }
 
+/// `GET /crust/configs` (meow extension): the `GET /configs` keys mihomo
+/// has no counterpart for. They live apart so a Clash dashboard sees
+/// exactly mihomo's key set on `/configs`.
+#[derive(Serialize)]
+struct CrustConfigResponse {
+    #[serde(
+        rename = "external-controller",
+        skip_serializing_if = "Option::is_none"
+    )]
+    external_controller: Option<String>,
+    /// mihomo's top-level `global-client-fingerprint` (issue #974) — the
+    /// committed document's value ("" when unset). PUT-only: adapters bake
+    /// it at parse, so it cannot hot-swap.
+    #[serde(rename = "global-client-fingerprint")]
+    global_client_fingerprint: String,
+    /// The effective `profile:` flags — resolved over the committed
+    /// document (`profile.store-fake-ip` > `dns.store-fake-ip` > false),
+    /// matching how mihomo reports them flat on `GET /configs`
+    /// (issue #974).
+    #[serde(rename = "store-selected")]
+    store_selected: bool,
+    #[serde(rename = "store-fake-ip")]
+    store_fake_ip: bool,
+    /// Whether the TUN listener is currently running (issue #326).
+    /// Mirrors `tun.enable` from the raw config and reflects actual
+    /// runtime state so nyanpasu can correctly render its toggle.
+    #[serde(rename = "tun-enable")]
+    tun_enable: bool,
+    /// The resolved `ntp:` section (issue #974).
+    ntp: NtpFields,
+}
+
 #[derive(Serialize)]
 struct ConfigResponse {
     mode: String,
@@ -1228,11 +1962,6 @@ struct ConfigResponse {
     redir_port: u16,
     #[serde(rename = "tproxy-port")]
     tproxy_port: u16,
-    #[serde(
-        rename = "external-controller",
-        skip_serializing_if = "Option::is_none"
-    )]
-    external_controller: Option<String>,
     #[serde(rename = "allow-lan")]
     allow_lan: bool,
     #[serde(rename = "bind-address")]
@@ -1243,8 +1972,41 @@ struct ConfigResponse {
     unified_delay: bool,
     /// `sniffer.enable`, under mihomo's name for it.
     sniffing: bool,
+    /// `null` when none are set (Go marshals a nil slice).
     #[serde(rename = "skip-auth-prefixes")]
-    skip_auth_prefixes: Vec<String>,
+    skip_auth_prefixes: Option<Vec<String>>,
+    /// Go-only keys below: a dashboard reads them and gets `undefined`
+    /// when they are missing. Defaults are mihomo's.
+    #[serde(rename = "lan-allowed-ips")]
+    lan_allowed_ips: Vec<String>,
+    #[serde(rename = "lan-disallowed-ips")]
+    lan_disallowed_ips: Option<Vec<String>>,
+    /// User names only, as mihomo reports them; never the passwords.
+    authentication: Option<Vec<String>>,
+    #[serde(rename = "inbound-tfo")]
+    inbound_tfo: bool,
+    #[serde(rename = "inbound-mptcp")]
+    inbound_mptcp: bool,
+    #[serde(rename = "tuic-server")]
+    tuic_server: serde_json::Value,
+    #[serde(rename = "ss-config")]
+    ss_config: String,
+    #[serde(rename = "vmess-config")]
+    vmess_config: String,
+    #[serde(rename = "geox-url")]
+    geox_url: serde_json::Value,
+    #[serde(rename = "geo-auto-update")]
+    geo_auto_update: bool,
+    #[serde(rename = "geo-update-interval")]
+    geo_update_interval: u64,
+    #[serde(rename = "geodata-mode")]
+    geodata_mode: bool,
+    #[serde(rename = "geodata-loader")]
+    geodata_loader: String,
+    #[serde(rename = "geosite-matcher")]
+    geosite_matcher: String,
+    #[serde(rename = "etag-support")]
+    etag_support: bool,
     #[serde(rename = "routing-mark")]
     routing_mark: u32,
     /// mihomo's top-level `interface-name` (issue #974) — the live global
@@ -1256,11 +2018,6 @@ struct ConfigResponse {
     /// `clash.meta/<version>`).
     #[serde(rename = "global-ua")]
     global_ua: String,
-    /// mihomo's top-level `global-client-fingerprint` (issue #974) — the
-    /// committed document's value ("" when unset). PUT-only: adapters bake
-    /// it at parse, so it cannot hot-swap.
-    #[serde(rename = "global-client-fingerprint")]
-    global_client_fingerprint: String,
     /// mihomo's `tcp-concurrent` — the live dial policy (always reported:
     /// the process-global the next candidate selection reads, not the
     /// document's).
@@ -1280,50 +2037,93 @@ struct ConfigResponse {
     keep_alive_interval: u64,
     #[serde(rename = "disable-keep-alive")]
     disable_keep_alive: bool,
-    /// The effective `profile:` flags — resolved over the committed
-    /// document (`profile.store-fake-ip` > `dns.store-fake-ip` > false),
-    /// matching how mihomo reports them flat on `GET /configs`
-    /// (issue #974).
-    #[serde(rename = "store-selected")]
-    store_selected: bool,
-    #[serde(rename = "store-fake-ip")]
-    store_fake_ip: bool,
-    /// Whether the TUN listener is currently running (issue #326).
-    /// Mirrors `tun.enable` from the raw config and reflects actual
-    /// runtime state so nyanpasu can correctly render its toggle.
-    #[serde(rename = "tun-enable")]
-    tun_enable: bool,
     /// The `tun:` section as mihomo reports it, for clients reading
     /// `tun.enable` rather than `tun-enable`: `enable` is the running
     /// state, the other keys echo the committed section.
-    tun: TunFields,
-    /// The resolved `ntp:` section (issue #974).
-    ntp: NtpFields,
+    tun: serde_json::Value,
+}
+
+fn tun_is_running(state: &AppState) -> bool {
+    // `tun.enable` reports the top-level section's device only — a running
+    // named `type: tun` listener is not `tun.enable` (its lifecycle
+    // belongs to startup, not this toggle).
+    matches!(
+        state.tunnel.tun_owner(),
+        Some(meow_tunnel::TunOwner::TopLevel)
+    )
+}
+
+/// `GET /crust/configs` — the keys crust reports that mihomo's `/configs`
+/// has no counterpart for (see [`CrustConfigResponse`]).
+async fn get_crust_configs(State(state): State<Arc<AppState>>) -> Json<CrustConfigResponse> {
+    let raw = state.raw_config.read();
+    Json(CrustConfigResponse {
+        external_controller: raw.external_controller.clone(),
+        // Echo the committed value normalized, as the parsers resolve it:
+        // `"none"`/`""`/whitespace report unset, case/space folds away.
+        global_client_fingerprint: meow_config::proxy_parser::normalize_client_fingerprint(
+            raw.global_client_fingerprint.as_deref(),
+        )
+        .unwrap_or_default(),
+        // Effective profile flags — the resolved pair, so `GET` reports
+        // what selection/fake-IP persistence actually does, not the
+        // spelling the operator happened to use.
+        store_selected: meow_config::resolve_profile(&raw).store_selected,
+        store_fake_ip: meow_config::resolve_profile(&raw).store_fake_ip,
+        tun_enable: tun_is_running(&state),
+        // The committed document always resolves — it passed admission;
+        // the fallback keeps a hand-rolled test raw from failing the GET.
+        ntp: meow_config::resolve_ntp(&raw).map_or(
+            NtpFields {
+                enable: false,
+                server: "time.apple.com".to_string(),
+                port: 123,
+                interval: 30,
+                dialer_proxy: None,
+                write_to_system: false,
+            },
+            NtpFields::from,
+        ),
+    })
 }
 
 async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse> {
-    // `tun-enable`/`tun.enable` report the top-level section's device
-    // only — a running named `type: tun` listener is not `tun.enable`
-    // (its lifecycle belongs to startup, not this toggle).
-    let tun_running = matches!(
-        state.tunnel.tun_owner(),
-        Some(meow_tunnel::TunOwner::TopLevel)
-    );
+    let tun_running = tun_is_running(&state);
+    // The running inbound surface when the embedder installed one (what
+    // mihomo's `GetGeneral` reads from its listener globals); the
+    // committed document otherwise.
+    let live = state.inbound.live();
     let raw = state.raw_config.read();
     Json(ConfigResponse {
         mode: state.tunnel.mode().to_string(),
-        log_level: raw.log_level.clone().unwrap_or_else(|| "info".to_string()),
-        mixed_port: raw.mixed_port.unwrap_or(0),
-        socks_port: raw.socks_port.unwrap_or(0),
-        http_port: raw.port.unwrap_or(0),
-        redir_port: raw.redir_port.unwrap_or(0),
-        tproxy_port: raw.tproxy_port.unwrap_or(0),
-        external_controller: raw.external_controller.clone(),
-        allow_lan: raw.allow_lan.unwrap_or(false),
-        bind_address: raw
-            .bind_address
-            .clone()
-            .unwrap_or_else(|| "0.0.0.0".to_string()),
+        // mihomo echoes the canonical lower-case level (`log.Level()`).
+        log_level: raw
+            .log_level
+            .as_deref()
+            .map_or_else(|| "info".to_string(), str::to_ascii_lowercase),
+        mixed_port: live
+            .as_ref()
+            .map_or_else(|| raw.mixed_port.unwrap_or(0), |l| l.ports.mixed),
+        socks_port: live
+            .as_ref()
+            .map_or_else(|| raw.socks_port.unwrap_or(0), |l| l.ports.socks),
+        http_port: live
+            .as_ref()
+            .map_or_else(|| raw.port.unwrap_or(0), |l| l.ports.http),
+        redir_port: live
+            .as_ref()
+            .map_or_else(|| raw.redir_port.unwrap_or(0), |l| l.ports.redir),
+        tproxy_port: live
+            .as_ref()
+            .map_or_else(|| raw.tproxy_port.unwrap_or(0), |l| l.ports.tproxy),
+        allow_lan: live
+            .as_ref()
+            .map_or_else(|| raw.allow_lan.unwrap_or(false), |l| l.allow_lan),
+        // mihomo's default is `*`.
+        bind_address: live.as_ref().map_or_else(
+            || raw.bind_address.clone().unwrap_or_else(|| "*".to_string()),
+            |l| l.bind_address.clone(),
+        ),
         ipv6: meow_config::effective_ipv6(raw.ipv6),
         // The live setting, as mihomo reports `UnifiedDelay.Load()`.
         unified_delay: meow_proxy::health::unified_delay(),
@@ -1338,7 +2138,67 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
             || raw.tproxy_sni.unwrap_or(false),
             |s| s.enable.unwrap_or(false),
         ),
-        skip_auth_prefixes: raw.skip_auth_prefixes.clone().unwrap_or_default(),
+        skip_auth_prefixes: match &live {
+            Some(l) => l.skip_auth.clone(),
+            None => raw.skip_auth_prefixes.clone().filter(|p| !p.is_empty()),
+        },
+        lan_allowed_ips: match &live {
+            Some(l) => l.lan_allowed.clone(),
+            None => raw
+                .lan_allowed_ips
+                .clone()
+                .unwrap_or_else(|| vec!["0.0.0.0/0".to_string(), "::/0".to_string()]),
+        },
+        lan_disallowed_ips: match &live {
+            Some(l) => l.lan_disallowed.clone(),
+            None => raw.lan_disallowed_ips.clone().filter(|p| !p.is_empty()),
+        },
+        authentication: raw
+            .authentication
+            .as_ref()
+            .filter(|users| !users.is_empty())
+            .map(|users| {
+                users
+                    .iter()
+                    .map(|u| {
+                        u.split_once(':')
+                            .map_or(u.as_str(), |(name, _)| name)
+                            .to_string()
+                    })
+                    .collect()
+            }),
+        inbound_tfo: false,
+        inbound_mptcp: false,
+        tuic_server: serde_json::json!({
+            "enable": false, "listen": "", "certificate": "", "private-key": "",
+            "ech-key": "", "mux-option": {"brutal": {"enabled": false}},
+        }),
+        ss_config: String::new(),
+        vmess_config: String::new(),
+        geox_url: reported_geox_url(&raw),
+        geo_auto_update: raw
+            .geodata
+            .as_ref()
+            .and_then(|g| g.auto_update)
+            .or(raw.geo_auto_update)
+            .unwrap_or(false),
+        geo_update_interval: u64::from(
+            raw.geodata
+                .as_ref()
+                .and_then(|g| g.auto_update_interval)
+                .or(raw.geo_update_interval)
+                .unwrap_or(24),
+        ),
+        geodata_mode: raw.geodata_mode.unwrap_or(false),
+        geodata_loader: raw
+            .geodata_loader
+            .clone()
+            .unwrap_or_else(|| "memconservative".to_string()),
+        geosite_matcher: raw
+            .geosite_matcher
+            .clone()
+            .unwrap_or_else(|| "succinct".to_string()),
+        etag_support: true,
         // The live mark (what outbound sockets carry), not the document's.
         routing_mark: meow_common::routing_mark(),
         // The live global interface binding likewise (issue #974).
@@ -1348,16 +2208,8 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
             .to_string(),
         // The live UA override likewise — what the next internal fetch or
         // latency probe actually sends (issue #974).
-        global_ua: meow_common::global_ua()
-            .as_deref()
-            .unwrap_or("")
-            .to_string(),
-        // Echo the committed value normalized, as the parsers resolve it:
-        // `"none"`/`""`/whitespace report unset, case/space folds away.
-        global_client_fingerprint: meow_config::proxy_parser::normalize_client_fingerprint(
-            raw.global_client_fingerprint.as_deref(),
-        )
-        .unwrap_or_default(),
+        // mihomo reports the effective UA, default included.
+        global_ua: meow_common::effective_user_agent().to_string(),
         // The live dial policy likewise — what the next candidate run
         // observes; a PATCH can flip it without a committed-document
         // round-trip (like `unified-delay` above).
@@ -1367,29 +2219,20 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
         find_process_mode: state.tunnel.process_lookup_mode().to_string(),
         // The live outbound keepalive posture — same live-vs-document
         // reporting as `tcp-concurrent` (issue #974).
-        keep_alive_idle: meow_common::outbound_tcp_keepalive().idle.as_secs(),
-        keep_alive_interval: meow_common::outbound_tcp_keepalive().interval.as_secs(),
+        // mihomo reports the configured number, `0` when the document sets
+        // none (its dialer then applies the OS-level default itself).
+        keep_alive_idle: if raw.keep_alive_idle.is_some() {
+            meow_common::outbound_tcp_keepalive().idle.as_secs()
+        } else {
+            0
+        },
+        keep_alive_interval: if raw.keep_alive_interval.is_some() {
+            meow_common::outbound_tcp_keepalive().interval.as_secs()
+        } else {
+            0
+        },
         disable_keep_alive: !meow_common::outbound_tcp_keepalive().enabled,
-        // Effective profile flags — the resolved pair, so `GET` reports
-        // what selection/fake-IP persistence actually does, not the
-        // spelling the operator happened to use.
-        store_selected: meow_config::resolve_profile(&raw).store_selected,
-        store_fake_ip: meow_config::resolve_profile(&raw).store_fake_ip,
-        tun_enable: tun_running,
-        tun: TunFields::reported(raw.tun.as_ref(), tun_running),
-        // The committed document always resolves — it passed admission;
-        // the fallback keeps a hand-rolled test raw from failing the GET.
-        ntp: meow_config::resolve_ntp(&raw).map_or(
-            NtpFields {
-                enable: false,
-                server: "time.apple.com".to_string(),
-                port: 123,
-                interval: 30,
-                dialer_proxy: None,
-                write_to_system: false,
-            },
-            NtpFields::from,
-        ),
+        tun: reported_tun(raw.tun.as_ref(), tun_running),
     })
 }
 
@@ -1432,24 +2275,6 @@ struct TunFields {
 }
 
 impl TunFields {
-    /// What `GET /configs` reports for the committed section `tun` while
-    /// the listener is `running`.
-    fn reported(tun: Option<&RawTun>, running: bool) -> Self {
-        let tun = tun.cloned().unwrap_or_default();
-        Self {
-            enable: Some(running),
-            device: tun.device,
-            mtu: tun.mtu,
-            inet4_address: reported_inet4(tun.inet4_address),
-            inet6_address: tun.inet6_address,
-            auto_route: tun.auto_route,
-            outbound_interface: tun.outbound_interface,
-            dns_hijack: tun.dns_hijack,
-            udp_timeout: tun.udp_timeout,
-            stack: tun.stack,
-        }
-    }
-
     /// Merge the keys this patch carries over `tun`.
     fn merge_into(self, tun: &mut RawTun) {
         fn merge<T>(slot: &mut Option<T>, patched: Option<T>) {
@@ -1472,24 +2297,89 @@ impl TunFields {
     }
 }
 
-/// `GET /configs`'s `tun.inet4-address` is a plain CIDR string — or absent
-/// — no matter which spelling the committed `tun:` section uses: `RawTun`
-/// keeps the user's form, which may be mihomo's list (`[]netip.Prefix`).
-/// Reporting the first list entry — the one `parse_tun_config` assigns the
-/// device — restores the `string | absent` contract list-typed clients
-/// broke on; `[]` and `null` report absent, while `""` reports `""`,
-/// exactly as the `Option<String>` field behaved before.
-/// A client that echoes the report back through `PATCH /configs` commits
-/// the string spelling — the parsed address is identical, so the
-/// reconcile's parsed-`TunConfig` diff does not restart the listener.
-/// `inet6-address` keeps echoing its committed form: a raw `Value` there
-/// is its shipped contract, not a regression.
-fn reported_inet4(raw: Option<serde_json::Value>) -> Option<serde_json::Value> {
-    let first = match raw {
-        Some(serde_json::Value::Array(entries)) => entries.into_iter().next(),
-        other => other,
+/// The `tun` object `GET /configs` reports: mihomo's `LC.Tun` with its
+/// defaults (`gVisor`, hijack `0.0.0.0:53`, `198.18.0.1/30`, ...) under the
+/// committed section's values. `enable` is the running state. Address
+/// keys are lists, as in mihomo (`[]netip.Prefix`); a scalar spelling is
+/// wrapped, and an unreportable value falls back to the default.
+fn reported_tun(tun: Option<&RawTun>, running: bool) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let tun = tun.cloned().unwrap_or_default();
+    let prefixes = |raw: Option<Value>, default: &str| -> Value {
+        let list: Vec<Value> = match raw {
+            Some(Value::String(one)) => vec![Value::String(one)],
+            Some(Value::Array(many)) => many.into_iter().filter(Value::is_string).collect(),
+            _ => Vec::new(),
+        };
+        if list.is_empty() {
+            json!([default])
+        } else {
+            Value::Array(list)
+        }
     };
-    first.filter(serde_json::Value::is_string)
+    let stack = match tun
+        .stack
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("system") => "System",
+        Some("mixed") => "Mixed",
+        _ => "gVisor",
+    };
+    let auto_route = match tun.auto_route {
+        Some(RawAutoRoute::Enabled(on)) => on,
+        _ => true,
+    };
+    let mut out = json!({
+        "enable": running,
+        "device": tun.device.clone().unwrap_or_default(),
+        "stack": stack,
+        "dns-hijack": tun.dns_hijack.clone().unwrap_or_else(|| vec!["0.0.0.0:53".to_string()]),
+        "auto-route": auto_route,
+        "auto-detect-interface": tun
+            .auto_detect_interface
+            .as_ref()
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        "inet4-address": prefixes(tun.inet4_address, "198.18.0.1/30"),
+        "inet6-address": prefixes(tun.inet6_address, "fdfe:dcba:9876::1/126"),
+        "file-descriptor": 0,
+        "recvmsgx": true,
+    });
+    if let Some(mtu) = tun.mtu {
+        out["mtu"] = json!(mtu);
+    }
+    if let Some(timeout) = tun.udp_timeout {
+        out["udp-timeout"] = json!(timeout);
+    }
+    out
+}
+
+/// `geox-url` as mihomo reports it: the configured download URLs over its
+/// own defaults.
+fn reported_geox_url(raw: &RawConfig) -> serde_json::Value {
+    let geox = raw.geox_url.as_ref();
+    let urls = raw.geodata.as_ref().and_then(|g| g.url.as_ref());
+    let base = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest";
+    serde_json::json!({
+        "geo-ip": geox
+            .and_then(|g| g.geoip.clone())
+            .unwrap_or_else(|| format!("{base}/geoip.dat")),
+        "mmdb": urls
+            .and_then(|u| u.mmdb.clone())
+            .or_else(|| geox.and_then(|g| g.mmdb.clone()))
+            .unwrap_or_else(|| format!("{base}/geoip.metadb")),
+        "asn": urls
+            .and_then(|u| u.asn.clone())
+            .or_else(|| geox.and_then(|g| g.asn.clone()))
+            .unwrap_or_else(|| format!("{base}/GeoLite2-ASN.mmdb")),
+        "geo-site": urls
+            .and_then(|u| u.geosite.clone())
+            .or_else(|| geox.and_then(|g| g.geosite.clone()))
+            .unwrap_or_else(|| format!("{base}/geosite.dat")),
+    })
 }
 
 #[derive(Deserialize)]
@@ -1528,19 +2418,110 @@ struct UpdateConfigRequest {
     #[serde(rename = "disable-keep-alive")]
     disable_keep_alive: Option<bool>,
     tun: Option<TunFields>,
+    /// The top-level inbound surface (mihomo `configSchema`): applied live
+    /// through [`crate::inbound`] — `PATCH /configs` rebinds the listeners
+    /// for port / allow-lan / bind-address changes and swaps the LAN ACL
+    /// and skip-auth prefixes in place. Ports keep Go's `*int` width.
+    port: Option<i64>,
+    #[serde(rename = "socks-port")]
+    socks_port: Option<i64>,
+    #[serde(rename = "redir-port")]
+    redir_port: Option<i64>,
+    #[serde(rename = "tproxy-port")]
+    tproxy_port: Option<i64>,
+    #[serde(rename = "mixed-port")]
+    mixed_port: Option<i64>,
+    #[serde(rename = "allow-lan")]
+    allow_lan: Option<bool>,
+    #[serde(rename = "bind-address")]
+    bind_address: Option<String>,
+    ipv6: Option<bool>,
+    #[serde(rename = "lan-allowed-ips")]
+    lan_allowed_ips: Option<Vec<String>>,
+    #[serde(rename = "lan-disallowed-ips")]
+    lan_disallowed_ips: Option<Vec<String>>,
+    #[serde(rename = "skip-auth-prefixes")]
+    skip_auth_prefixes: Option<Vec<String>>,
+}
+
+/// Whether `value` is a JSON integer Go's `*int` takes: no fraction, no
+/// exponent, within int64.
+fn is_go_int(value: &serde_json::Value) -> bool {
+    value.is_i64() || value.as_u64().is_some_and(|n| i64::try_from(n).is_ok())
+}
+
+/// Go's `netip.Prefix.UnmarshalText`: `addr/bits` with bits in range.
+fn is_go_prefix(text: &str) -> bool {
+    let Some((addr, bits)) = text.split_once('/') else {
+        return false;
+    };
+    let Ok(addr) = addr.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    !bits.starts_with(['+', '-'])
+        && bits.parse::<u8>().is_ok_and(|bits| bits <= max)
+        && !(bits.len() > 1 && bits.starts_with('0'))
+}
+
+/// The types mihomo's `configSchema` decodes `PATCH /configs` into. A key
+/// of the wrong type fails the whole decode (400 `Body invalid`) before
+/// anything is applied; unknown keys are ignored, and key names match
+/// case-insensitively like Go's `encoding/json`. Returns the top-level
+/// object with its known keys lower-cased, or `None` for a body Go
+/// refuses.
+fn go_patch_schema(body: serde_json::Value) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use serde_json::Value;
+    let Value::Object(object) = body else {
+        return None;
+    };
+    let mut out = serde_json::Map::new();
+    for (key, value) in object {
+        out.insert(key.to_ascii_lowercase(), value);
+    }
+    let ok = out.iter().all(|(key, value)| {
+        if value.is_null() {
+            return true;
+        }
+        match key.as_str() {
+            "port" | "socks-port" | "redir-port" | "tproxy-port" | "mixed-port" => is_go_int(value),
+            "allow-lan" | "ipv6" | "sniffing" | "tcp-concurrent" | "disable-keep-alive" => {
+                value.is_boolean()
+            }
+            "ss-config" | "vmess-config" | "tcptun-config" | "udptun-config" | "bind-address"
+            | "interface-name" | "mode" | "log-level" | "find-process-mode" | "global-ua" => {
+                value.is_string()
+            }
+            "skip-auth-prefixes" | "lan-allowed-ips" | "lan-disallowed-ips" => value
+                .as_array()
+                .is_some_and(|list| list.iter().all(|p| p.as_str().is_some_and(is_go_prefix))),
+            "tun" | "tuic-server" => value.is_object(),
+            _ => true,
+        }
+    });
+    ok.then_some(out)
 }
 
 async fn update_configs(
     State(state): State<Arc<AppState>>,
-    Json(mut body): Json<UpdateConfigRequest>,
+    GoJson(raw_body): GoJson<serde_json::Value>,
 ) -> Response {
+    // A `null` body leaves mihomo's handler dereferencing nil and the
+    // connection dies; 400 is the closest answer a client can use.
+    let Some(known) = go_patch_schema(raw_body) else {
+        return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
+    };
+    let Ok(mut body) = serde_json::from_value::<UpdateConfigRequest>(known.into()) else {
+        return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
+    };
     // Validate every field first so we never partially apply on error.
     let mode = body.mode.map(|s| s.parse::<TunnelMode>());
     if let Some(Err(_)) = mode {
         return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
     }
+    // mihomo's `LogLevelMapping` has no `warn`: only the full spelling.
     if let Some(ref level) = body.log_level {
-        if !crate::log_stream::is_valid_log_level(level) {
+        if !crate::log_stream::is_valid_log_level(level) || level.eq_ignore_ascii_case("warn") {
             return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
         }
     }
@@ -1551,6 +2532,32 @@ async fn update_configs(
             return msg_err(StatusCode::BAD_REQUEST, e.to_string().as_str());
         }
     }
+
+    // Prefix lists (`lan-*-ips`, `skip-auth-prefixes`): parsed up front so a
+    // defect rejects the whole PATCH before anything is applied.
+    let prefixes =
+        |key: &str, list: Option<Vec<String>>, trunc: bool| -> Result<Option<PrefixPatch>, ()> {
+            let Some(raw) = list else { return Ok(None) };
+            let nets = if trunc {
+                meow_config::parse_prefix_list(key, &raw).map_err(|_| ())?
+            } else {
+                raw.iter()
+                    .map(|p| p.parse::<ipnet::IpNet>().map_err(|_| ()))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            Ok(Some(PrefixPatch {
+                raw,
+                nets,
+                nil: false,
+            }))
+        };
+    let (Ok(lan_allowed), Ok(lan_disallowed), Ok(skip_auth)) = (
+        prefixes("lan-allowed-ips", body.lan_allowed_ips.take(), true),
+        prefixes("lan-disallowed-ips", body.lan_disallowed_ips.take(), true),
+        prefixes("skip-auth-prefixes", body.skip_auth_prefixes.take(), false),
+    ) else {
+        return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
+    };
 
     // Enter the shared mutation lane before applying anything: a bare
     // `raw_config.write()` here would race a concurrent PUT /configs,
@@ -1681,6 +2688,27 @@ async fn update_configs(
             (raw.tun.as_ref() != Some(&tun)).then_some(tun)
         }
     };
+    // Inbound surface (ports / allow-lan / bind-address / ACL / skip-auth /
+    // ipv6): every 400 gate above has passed, so this is the first mutation.
+    apply_inbound_patch(
+        &state,
+        InboundPatch {
+            ports: [
+                body.port,
+                body.socks_port,
+                body.redir_port,
+                body.tproxy_port,
+                body.mixed_port,
+            ],
+            allow_lan: body.allow_lan,
+            bind_address: body.bind_address.take(),
+            ipv6: body.ipv6,
+            lan_allowed,
+            lan_disallowed,
+            skip_auth,
+        },
+    )
+    .await;
     // The remaining writes share one commit shape — packaged so the TUN
     // arm can carry the identical tail inside the owned task.
     let tail = PatchTail {
@@ -1753,6 +2781,193 @@ async fn update_configs(
         return response;
     }
     finish_patch_writes(&state, tail)
+}
+
+/// The inbound-surface half of a `PATCH /configs` (mihomo `patchConfigs`).
+struct InboundPatch {
+    /// `port`, `socks-port`, `redir-port`, `tproxy-port`, `mixed-port`.
+    ports: [Option<i64>; 5],
+    allow_lan: Option<bool>,
+    bind_address: Option<String>,
+    ipv6: Option<bool>,
+    lan_allowed: Option<PrefixPatch>,
+    lan_disallowed: Option<PrefixPatch>,
+    skip_auth: Option<PrefixPatch>,
+}
+
+/// A patched CIDR list: the spellings as sent (echoed back verbatim, as
+/// Go's `netip.Prefix` keeps host bits) and their parsed form.
+struct PrefixPatch {
+    raw: Vec<String>,
+    nets: Vec<ipnet::IpNet>,
+    /// Report a nil slice (`null`) instead of `raw` — a document that does
+    /// not carry the key, applied by `PUT /configs?force=true`.
+    nil: bool,
+}
+
+/// Apply the inbound keys like mihomo's `patchConfigs`: swap the ACL /
+/// skip-auth lists, flip `ipv6`, then reconcile the listeners with the
+/// requested allow-lan / bind-address / ports (a key left out keeps its
+/// running value). The committed document follows the live values so the
+/// persisted/`PUT`-merged config agrees with what `GET /configs` reports.
+async fn apply_inbound_patch(state: &AppState, patch: InboundPatch) {
+    if let Some(ipv6) = patch.ipv6 {
+        // mihomo flips `resolver.DisableIPv6`. Switching it off always
+        // sticks; switching it on must not override an explicit
+        // `dns.ipv6: false`, which is its own switch here.
+        let dns_off = state.raw_config.read().dns.as_ref().and_then(|d| d.ipv6) == Some(false);
+        if !ipv6 || !dns_off {
+            state.tunnel.resolver().set_ipv6(ipv6);
+        }
+        state.raw_config.write().ipv6 = Some(ipv6);
+        info!("ipv6 changed to {ipv6}");
+    }
+    let touches_inbound = patch.allow_lan.is_some()
+        || patch.bind_address.is_some()
+        || patch.ports.iter().any(Option::is_some);
+    let Some(handles) = state.inbound.handles() else {
+        // No embedder-installed inbounds (library use): the document is the
+        // only state there is, so a PATCH edits it.
+        let mut raw = state.raw_config.write();
+        if let Some(v) = patch.allow_lan {
+            raw.allow_lan = Some(v);
+        }
+        if let Some(v) = patch.bind_address {
+            raw.bind_address = Some(v);
+        }
+        let port = |p: Option<i64>| p.map(|p| u16::try_from(p).unwrap_or(0));
+        let [http, socks, redir, tproxy, mixed] = patch.ports;
+        if let Some(p) = port(http) {
+            raw.port = Some(p);
+        }
+        if let Some(p) = port(socks) {
+            raw.socks_port = Some(p);
+        }
+        if let Some(p) = port(redir) {
+            raw.redir_port = Some(p);
+        }
+        if let Some(p) = port(tproxy) {
+            raw.tproxy_port = Some(p);
+        }
+        if let Some(p) = port(mixed) {
+            raw.mixed_port = Some(p);
+        }
+        if let Some(n) = patch.lan_allowed {
+            raw.lan_allowed_ips = Some(n.raw);
+        }
+        if let Some(n) = patch.lan_disallowed {
+            raw.lan_disallowed_ips = Some(n.raw);
+        }
+        if let Some(n) = patch.skip_auth {
+            raw.skip_auth_prefixes = Some(n.raw);
+        }
+        return;
+    };
+    if patch.lan_allowed.is_some() || patch.lan_disallowed.is_some() {
+        handles.acl.replace(
+            patch.lan_allowed.as_ref().map(|p| p.nets.clone()),
+            patch.lan_disallowed.as_ref().map(|p| p.nets.clone()),
+        );
+    }
+    if let Some(n) = &patch.skip_auth {
+        handles.auth.set_skip_prefixes(n.nets.clone());
+    }
+    let live = state.inbound.live();
+    let mut ports_now = live.as_ref().map(|l| l.ports);
+    let mut allow_lan = live.as_ref().is_some_and(|l| l.allow_lan);
+    let mut bind_address = live.as_ref().map(|l| l.bind_address.clone());
+    if touches_inbound {
+        if let Some(v) = patch.allow_lan {
+            allow_lan = v;
+        }
+        if let Some(v) = patch.bind_address.clone() {
+            bind_address = Some(v);
+        }
+        if let (Some(rebind), Some(cur), Some(bind_address)) =
+            (&handles.rebind, ports_now, bind_address.clone())
+        {
+            let [http, socks, redir, tproxy, mixed] = patch.ports;
+            let want = crate::inbound::InboundWant {
+                allow_lan,
+                bind_address,
+                http: http.unwrap_or_else(|| i64::from(cur.http)),
+                socks: socks.unwrap_or_else(|| i64::from(cur.socks)),
+                redir: redir.unwrap_or_else(|| i64::from(cur.redir)),
+                tproxy: tproxy.unwrap_or_else(|| i64::from(cur.tproxy)),
+                mixed: mixed.unwrap_or_else(|| i64::from(cur.mixed)),
+            };
+            ports_now = Some(rebind(want).await);
+        }
+    }
+    state.inbound.update(|l| {
+        if let Some(p) = ports_now {
+            l.ports = p;
+        }
+        l.allow_lan = allow_lan;
+        if let Some(b) = bind_address {
+            l.bind_address = b;
+        }
+        if let Some(n) = patch.lan_allowed {
+            l.lan_allowed = n.raw;
+        }
+        if let Some(n) = patch.lan_disallowed {
+            l.lan_disallowed = (!n.nil).then_some(n.raw);
+        }
+        if let Some(n) = patch.skip_auth {
+            l.skip_auth = (!n.nil).then_some(n.raw);
+        }
+    });
+}
+
+/// `PUT /configs?force=true` in mihomo (`ApplyConfig(cfg, force)` →
+/// `updateListeners`) re-applies the document's inbound surface — ports,
+/// allow-lan, bind-address, LAN ACL and skip-auth prefixes — while a plain
+/// PUT leaves the running ones alone. Do the same from the committed
+/// document; a no-op without embedder-installed inbounds.
+async fn apply_document_inbound(state: &AppState, doc: &RawConfig) {
+    if state.inbound.handles().is_none() {
+        return;
+    }
+    let list = |entries: &Option<Vec<String>>, default: &[&str]| -> PrefixPatch {
+        let nil = entries.is_none() && default.is_empty();
+        let raw: Vec<String> = match entries {
+            Some(v) => v.clone(),
+            None => default.iter().map(ToString::to_string).collect(),
+        };
+        let nets = raw
+            .iter()
+            .filter_map(|p| p.parse::<ipnet::IpNet>().ok())
+            .collect();
+        PrefixPatch { raw, nets, nil }
+    };
+    // A document defect the admission gates let through under `force`
+    // simply leaves that list as it was.
+    let port = |p: Option<u16>| Some(i64::from(p.unwrap_or(0)));
+    apply_inbound_patch(
+        state,
+        InboundPatch {
+            ports: [
+                port(doc.port),
+                port(doc.socks_port),
+                port(doc.redir_port),
+                port(doc.tproxy_port),
+                port(doc.mixed_port),
+            ],
+            allow_lan: Some(doc.allow_lan.unwrap_or(false)),
+            bind_address: Some(doc.bind_address.clone().unwrap_or_else(|| "*".to_string())),
+            ipv6: None,
+            lan_allowed: Some(list(&doc.lan_allowed_ips, &["0.0.0.0/0", "::/0"])),
+            lan_disallowed: Some(list(
+                &doc.lan_disallowed_ips.clone().filter(|v| !v.is_empty()),
+                &[],
+            )),
+            skip_auth: Some(list(
+                &doc.skip_auth_prefixes.clone().filter(|v| !v.is_empty()),
+                &[],
+            )),
+        },
+    )
+    .await;
 }
 
 /// The PATCH fields `finish_patch_writes` installs and writes into the
@@ -1994,13 +3209,6 @@ async fn get_statistics(State(state): State<Arc<AppState>>) -> Json<StatisticsRe
 }
 
 #[derive(Deserialize)]
-struct DnsQueryRequest {
-    name: String,
-    #[serde(rename = "type")]
-    qtype: Option<String>,
-}
-
-#[derive(Deserialize)]
 struct DnsResultsQuery {
     search: Option<String>,
     limit: Option<usize>,
@@ -2035,21 +3243,13 @@ async fn get_dns_results(
     Json(results)
 }
 
-async fn dns_query(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<DnsQueryRequest>,
-) -> Json<serde_json::Value> {
-    let resolver = state.tunnel.resolver();
-    let result = resolver.resolve_ip(&body.name).await.ok().flatten();
-    let _ = body.qtype;
-    Json(serde_json::json!({ "name": body.name, "answer": result.map(|ip| ip.to_string()) }))
-}
-
-// upstream: hub/route/dns.go — GET alias added alongside existing POST.
-// Class B per ADR-0002: POST kept for back-compat; GET matches upstream's current form.
+/// `GET /dns/query` — mihomo's `queryDNS` (`hub/route/dns.go`). Like Go it
+/// asks the resolver's nameserver pools directly: hosts entries and fake-IP
+/// synthesis belong to the DNS server in front of the resolver, not to this
+/// route, so an answer is always the upstream's own `Message`.
 async fn dns_query_get(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<DnsQueryRequest>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
     let enabled = state
         .raw_config
@@ -2058,126 +3258,47 @@ async fn dns_query_get(
         .as_ref()
         .is_some_and(|dns| dns.enable.unwrap_or(false));
     if !enabled {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"message": "DNS section is disabled"})),
-        )
-            .into_response();
+        return msg_err(StatusCode::INTERNAL_SERVER_ERROR, "DNS section is disabled");
     }
-
-    use hickory_proto::rr::RecordType;
-    let qtype_text = params.qtype.as_deref().unwrap_or("A").to_ascii_uppercase();
-    let Ok(record_type) = qtype_text.parse::<RecordType>() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"message": "invalid query type"})),
-        )
-            .into_response();
+    // `r.URL.Query().Get`: the first value of a repeated key.
+    let first = |key: &str| {
+        params
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
     };
-
-    let resolver = state.tunnel.resolver();
-    let fqdn = if params.name.ends_with('.') {
-        params.name.clone()
-    } else {
-        format!("{}.", params.name)
+    let name = first("name");
+    let qtype_text = Some(first("type")).filter(|t| !t.is_empty()).unwrap_or("A");
+    let Some(code) = crate::dns_query::string_to_type(qtype_text) else {
+        return msg_err(StatusCode::BAD_REQUEST, "invalid query type");
     };
-    let question = serde_json::json!({
-        "Name": fqdn,
-        "Qtype": u16::from(record_type),
-        "Qclass": 1,
-    });
-
-    let mut response = serde_json::Map::new();
-    response.insert("Status".into(), 0.into());
-    response.insert("Question".into(), serde_json::Value::Array(vec![question]));
-    response.insert("TC".into(), false.into());
-    response.insert("RD".into(), true.into());
-    response.insert("RA".into(), true.into());
-    response.insert("AD".into(), false.into());
-    response.insert("CD".into(), false.into());
-
-    if matches!(record_type, RecordType::A | RecordType::AAAA) {
-        let ips = resolver
-            .resolve_ips(&params.name)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let answers: Vec<_> = ips
-            .into_iter()
-            .filter(|ip| {
-                matches!(record_type, RecordType::A) && ip.is_ipv4()
-                    || matches!(record_type, RecordType::AAAA) && ip.is_ipv6()
-            })
-            .map(|ip| {
-                serde_json::json!({
-                    "name": fqdn,
-                    "type": u16::from(record_type),
-                    "TTL": 60,
-                    "data": ip.to_string(),
-                })
-            })
-            .collect();
-        if !answers.is_empty() {
-            response.insert("Answer".into(), serde_json::Value::Array(answers));
-        }
-    } else if let Some(message) = {
-        let Ok(query_name) = fqdn.parse::<hickory_proto::rr::Name>() else {
-            return (
+    let record_type = hickory_proto::rr::RecordType::from(code);
+    let query_name = match crate::dns_query::parse_query_name(name) {
+        Ok(n) => n,
+        Err(crate::dns_query::NameError::BadRdata) => {
+            return msg_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"message": "DNS query failed"})),
+                "all DNS requests failed, first error: dns: bad rdata",
             )
-                .into_response();
-        };
-        resolver
-            .forward_generic(&params.name, &query_name, record_type)
-            .await
-    } {
-        let metadata = &message.metadata;
-        response.insert("Status".into(), u16::from(metadata.response_code).into());
-        response.insert("TC".into(), metadata.truncation.into());
-        response.insert("RD".into(), metadata.recursion_desired.into());
-        response.insert("RA".into(), metadata.recursion_available.into());
-        response.insert("AD".into(), metadata.authentic_data.into());
-        response.insert("CD".into(), metadata.checking_disabled.into());
-        insert_dns_records(&mut response, "Answer", &message.answers);
-        insert_dns_records(&mut response, "Authority", &message.authorities);
-        insert_dns_records(&mut response, "Additional", &message.additionals);
-    } else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"message": "DNS query failed"})),
-        )
-            .into_response();
-    }
-
-    Json(serde_json::Value::Object(response)).into_response()
-}
-
-fn insert_dns_records(
-    target: &mut serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    records: &[hickory_proto::rr::Record],
-) {
-    if records.is_empty() {
-        return;
-    }
-    target.insert(
-        key.to_string(),
-        serde_json::Value::Array(
-            records
-                .iter()
-                .map(|record| {
-                    serde_json::json!({
-                        "name": record.name.to_string(),
-                        "type": u16::from(record.record_type()),
-                        "TTL": record.ttl,
-                        "data": record.data.to_string(),
-                    })
-                })
-                .collect(),
-        ),
-    );
+        }
+        Err(crate::dns_query::NameError::TooLong) => {
+            return msg_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "context deadline exceeded",
+            )
+        }
+    };
+    let domain = name.trim_end_matches('.');
+    let Some(message) = state
+        .tunnel
+        .resolver()
+        .forward_generic(domain, &query_name, record_type)
+        .await
+    else {
+        return msg_err(StatusCode::INTERNAL_SERVER_ERROR, "all DNS requests failed");
+    };
+    Json(crate::dns_query::render(&message, &query_name, record_type)).into_response()
 }
 
 async fn flush_dns_cache(State(state): State<Arc<AppState>>) -> StatusCode {
@@ -3859,78 +4980,6 @@ async fn select_proxy_in_group(
 // ── Rules CRUD ───────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
-struct ReplaceRulesRequest {
-    rules: Vec<String>,
-}
-
-async fn replace_rules(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<ReplaceRulesRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let count = body.rules.len();
-    let mutation = CONFIG_MUTATION.lock().await;
-    let snapshot = {
-        let mut raw = state.raw_config.read().clone();
-        // Same contract as `append_rule`: a line the reload would warn
-        // and skip fails here — first bad line wins, all-or-nothing.
-        for line in &body.rules {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                if let Err(e) = dry_parse_rule_line(&state, &raw, trimmed) {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        format!("rule '{trimmed}' failed to parse: {e}"),
-                    ));
-                }
-            }
-        }
-        raw.rules = Some(body.rules);
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
-        raw
-    };
-    let change = config_change(format!("Replaced the rules ({count})")).field("rules", count);
-    let _mutation = commit_raw_candidate(&state, snapshot, change, mutation).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-struct UpdateRuleRequest {
-    index: usize,
-    rule: String,
-}
-
-async fn update_rule_at_index(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<UpdateRuleRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let mutation = CONFIG_MUTATION.lock().await;
-    let snapshot = {
-        let mut raw = state.raw_config.read().clone();
-        // Same contract as `append_rule`: a line the reload would warn
-        // and skip fails here instead of answering 204 to a no-op.
-        let trimmed = body.rule.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            if let Err(e) = dry_parse_rule_line(&state, &raw, trimmed) {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    format!("rule '{trimmed}' failed to parse: {e}"),
-                ));
-            }
-        }
-        let rules = raw.rules.get_or_insert_with(Vec::new);
-        if body.index >= rules.len() {
-            return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
-        }
-        rules[body.index] = body.rule;
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
-        raw
-    };
-    let change = config_change(format!("Changed rule {}", body.index)).field("index", body.index);
-    let _mutation = commit_raw_candidate(&state, snapshot, change, mutation).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
 struct AppendRuleRequest {
     rule: String,
 }
@@ -4071,32 +5120,65 @@ pub(crate) fn msg_err(status: StatusCode, message: &str) -> Response {
     (status, Json(serde_json::json!({ "message": message }))).into_response()
 }
 
-/// Validate `url` and `timeout`. Returns `timeout` as `Duration` on success,
-/// or the `400 Body invalid` response on any validation failure — matching
-/// upstream's single "ErrBadRequest" shape for all parse errors.
-fn parse_delay_params(params: &DelayParams) -> Result<Duration, Box<Response>> {
-    // upstream: hub/route/proxies.go::getProxyDelay — url is not strictly
-    // validated upstream, but an empty host would panic our prober.
-    let url = params.url.as_deref().unwrap_or("").trim();
-    if url.is_empty() {
-        return Err(Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid")));
+/// Go's `strconv.ParseInt(s, 10, bits)`: optional sign, ASCII digits only
+/// (no whitespace, no underscores), within the signed `bits`-bit range.
+fn go_parse_int(raw: &str, bits: u32) -> Option<i64> {
+    let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    let value: i64 = raw.parse().ok()?;
+    let limit = 1i64 << (bits - 1);
+    (-limit..limit).contains(&value).then_some(value)
+}
 
-    // upstream parses `timeout` as int16 and treats parse failure as
-    // ErrBadRequest. We reject 0 as well (a zero-budget probe is never useful).
-    let timeout_str = params
+/// Whether `spec` is a valid mihomo `expected` status expression
+/// (`utils.NewUnsignedRanges[uint16]`): empty or `*`, or up to 28 terms of
+/// `N` / `N-M` split by `/` or `,`.
+fn go_expected_is_valid(spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() || spec == "*" {
+        return true;
+    }
+    let spec = spec.replace(',', "/");
+    let terms: Vec<&str> = spec.split('/').collect();
+    if terms.len() > 28 {
+        return false;
+    }
+    let number = |part: &str| {
+        let part = part.trim_matches(['[', ' ', ']']);
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u64>().is_ok()
+    };
+    terms.iter().filter(|t| !t.is_empty()).all(|term| {
+        let parts: Vec<&str> = term.trim().split('-').collect();
+        parts.len() <= 2 && parts.iter().all(|p| number(p))
+    })
+}
+
+/// The `timeout` and `expected` of a delay request, validated as mihomo's
+/// `getProxyDelay` / `getGroupDelay` do: `timeout` is a signed integer of
+/// `timeout_bits` bits (int16 for a proxy, int32 for a group) and `expected`
+/// a status expression; either failing is `400 Body invalid`. `url` is not
+/// validated here — a bad one fails the probe, as in mihomo. A zero or
+/// negative timeout parses fine and simply expires at once.
+fn parse_delay_params(params: &DelayParams, timeout_bits: u32) -> Result<i64, Box<Response>> {
+    let bad = || Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid"));
+    let timeout_ms = params
         .timeout
         .as_deref()
-        .ok_or_else(|| Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid")))?;
-    let timeout_ms: u16 = timeout_str
-        .trim()
-        .parse()
-        .map_err(|_| Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid")))?;
-    if timeout_ms == 0 {
-        return Err(Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid")));
+        .and_then(|t| go_parse_int(t, timeout_bits))
+        .ok_or_else(bad)?;
+    if !go_expected_is_valid(params.expected.as_deref().unwrap_or("")) {
+        return Err(bad());
     }
-    Ok(Duration::from_millis(timeout_ms as u64))
+    Ok(timeout_ms)
 }
+
+/// mihomo's `URLTest` returns a delay for any HTTP status: a status outside
+/// `expected` only clears the per-URL `alive` flag, never the call's
+/// result. The delay endpoints therefore probe with "any status" and use
+/// `expected` for request validation alone.
+const ANY_STATUS: Option<&str> = Some("*");
 
 /// Probe a single adapter and record the result into its health handle.
 /// On success records the measured delay; on any failure records `0` so
@@ -4106,7 +5188,7 @@ async fn probe_and_record(
     url: &str,
     expected: Option<&str>,
     timeout: Duration,
-) -> Result<u16, meow_proxy::health::UrlTestError> {
+) -> Result<meow_proxy::health::Probe, meow_proxy::health::UrlTestError> {
     meow_proxy::health::probe_and_record(proxy, url, expected, timeout).await
 }
 
@@ -4115,25 +5197,46 @@ async fn get_proxy_delay(
     Path(name): Path<String>,
     Query(params): Query<DelayParams>,
 ) -> Response {
-    let timeout = match parse_delay_params(&params) {
+    let route = state.tunnel.route_snapshot();
+    // upstream: hub/route/proxies.go::getProxyDelay — findProxyByName
+    // middleware runs before the query is read, over the route table
+    // alone.
+    let Some(proxy) = route.proxies.get(name.as_str()).cloned() else {
+        return msg_err(StatusCode::NOT_FOUND, "Resource not found");
+    };
+    let timeout_ms = match parse_delay_params(&params, 16) {
         Ok(t) => t,
         Err(resp) => return *resp,
     };
-    let url = params.url.as_deref().unwrap_or("").to_string();
-    let expected = params.expected.clone();
+    delay_response(&proxy, &params, timeout_ms).await
+}
 
-    let route = state.tunnel.route_snapshot();
-    // upstream: hub/route/proxies.go::getProxyDelay — findProxyByName
-    // middleware; provider members also resolve here (see `find_proxy`).
-    let Some((proxy, _)) = find_proxy(&state, &route.proxies, &name) else {
-        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+/// Probe `proxy` for `GET /proxies/{name}/delay` and its provider twin and
+/// render mihomo's answer: `{"delay":N}`, 504 `Timeout`, or 503 `An error
+/// occurred in the delay test`.
+async fn delay_response(
+    proxy: &Arc<dyn meow_common::Proxy>,
+    params: &DelayParams,
+    timeout_ms: i64,
+) -> Response {
+    // mihomo's context is already expired for a non-positive timeout: the
+    // call answers 504 whatever the probe would have found.
+    let Ok(timeout_ms @ 1..) = u64::try_from(timeout_ms) else {
+        return msg_err(StatusCode::GATEWAY_TIMEOUT, "Timeout");
     };
-    // `route` stays alive across the probe — it owns this generation's
-    // dialer registry, and a mid-probe route swap would fail a chained
-    // member closed and report a live node dead (issue #533).
-
-    match probe_and_record(&proxy, &url, expected.as_deref(), timeout).await {
-        Ok(delay) => Json(DelayResp { delay }).into_response(),
+    let url = params.url.as_deref().unwrap_or("");
+    // `route` stays alive across the probe via the caller's snapshot — it
+    // owns this generation's dialer registry, and a mid-probe route swap
+    // would fail a chained member closed and report a live node dead
+    // (issue #533).
+    match probe_and_record(proxy, url, ANY_STATUS, Duration::from_millis(timeout_ms)).await {
+        // upstream `getProxyDelay`: a measured delay of 0 (a reply inside
+        // the first millisecond) is answered 503 like a failed probe.
+        Ok(probe) if probe.raw_ms == 0 => msg_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "An error occurred in the delay test",
+        ),
+        Ok(probe) => Json(DelayResp { delay: probe.delay }).into_response(),
         // upstream: `render.Status(r, http.StatusGatewayTimeout)` → 504.
         Err(meow_proxy::health::UrlTestError::Timeout) => {
             msg_err(StatusCode::GATEWAY_TIMEOUT, "Timeout")
@@ -4146,6 +5249,21 @@ async fn get_proxy_delay(
     }
 }
 
+/// The URL `GET /group/{name}/delay` probes the members with.
+fn group_delay_url(
+    kind: meow_common::AdapterType,
+    group_url: Option<&str>,
+    requested: Option<&str>,
+) -> String {
+    match (kind, group_url) {
+        (meow_common::AdapterType::UrlTest, Some(own)) => own.to_string(),
+        _ => requested.unwrap_or("").to_string(),
+    }
+}
+
+/// mihomo's `GroupBase.URLTest` error when no member produced a delay.
+const ALL_PROXIES_TIMEOUT: &str = "get delay: all proxies timeout";
+
 async fn get_group_delay(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
@@ -4155,30 +5273,39 @@ async fn get_group_delay(
 
     let route = state.tunnel.route_snapshot();
     let Some(group) = route.proxies.get(name.as_str()).cloned() else {
-        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+        return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
     // upstream: findProxyByName rejects non-groups with 404 for this route.
     // Resolved through the group rather than the proxies map so `use:` /
     // `include-all` provider members — which are not registry keys — are
     // probed and reported too (issue #543 item 1).
     let Some(member_proxies) = group.member_proxies() else {
-        return msg_err(StatusCode::NOT_FOUND, "resource not found");
-    };
-
-    let timeout = match parse_delay_params(&params) {
-        Ok(t) => t,
-        Err(resp) => return *resp,
+        return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
 
     // mihomo clears a URLTest/Fallback user pin before every group-wide
-    // health check. Moved after query validation so a malformed request
-    // does not silently clear user state.
+    // health check, before it reads the query.
     if let Some(selection) = group.selection().filter(|s| s.can_unfix()) {
         selection.force_set(None);
     }
 
-    let url = params.url.as_deref().unwrap_or("").to_string();
-    let expected = params.expected.clone();
+    let timeout_ms = match parse_delay_params(&params, 32) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    // upstream `URLTest.URLTest` ignores the request's `url` and probes with
+    // the group's own `testUrl`; fallback and load-balance embed
+    // `GroupBase.URLTest`, which uses the request's.
+    let url = group_delay_url(
+        group.adapter_type(),
+        group.test_url(),
+        params.url.as_deref(),
+    );
+    // A non-positive timeout expires before any member answers.
+    let timeout = Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0));
+    if timeout.is_zero() {
+        return msg_err(StatusCode::GATEWAY_TIMEOUT, ALL_PROXIES_TIMEOUT);
+    }
 
     // The spawned tasks hold their own Arc clones, so the route snapshot
     // only needs to outlive the probe — it owns this generation's dialer
@@ -4197,7 +5324,7 @@ async fn get_group_delay(
     let mut probes = std::pin::pin!(meow_proxy::health::probe_stream_bounded(
         members,
         &url,
-        expected.as_deref(),
+        ANY_STATUS,
         timeout,
         meow_proxy::health::GROUP_DELAY_CONCURRENCY,
     ));
@@ -4208,7 +5335,7 @@ async fn get_group_delay(
         }
     }
     if result.is_empty() {
-        return msg_err(StatusCode::GATEWAY_TIMEOUT, "Timeout");
+        return msg_err(StatusCode::GATEWAY_TIMEOUT, ALL_PROXIES_TIMEOUT);
     }
     Json(result).into_response()
 }
@@ -4274,6 +5401,24 @@ impl From<meow_proxy::health::MemberDiagnosis> for ChainHealthMember {
     }
 }
 
+fn parse_chain_health_params(params: &DelayParams) -> Result<Duration, Box<Response>> {
+    let bad = || Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid"));
+    if params.url.as_deref().unwrap_or("").trim().is_empty() {
+        return Err(bad());
+    }
+    let timeout_ms: u16 = params
+        .timeout
+        .as_deref()
+        .ok_or_else(bad)?
+        .trim()
+        .parse()
+        .map_err(|_| bad())?;
+    if timeout_ms == 0 {
+        return Err(bad());
+    }
+    Ok(Duration::from_millis(u64::from(timeout_ms)))
+}
+
 /// Probe proxy `name` as a chained outbound through each member of
 /// `dialer`, a group or a single proxy, whether or not `name` sets a
 /// `dialer-proxy`. A meow extension: mihomo has no such route. Records
@@ -4286,7 +5431,9 @@ async fn get_chain_health(
 ) -> Response {
     use meow_proxy::health::{diagnose_chain, ChainDiagnosisError};
 
-    let timeout = match parse_delay_params(&params) {
+    // A meow extension keeps its own, stricter parameter contract: a url and
+    // a non-zero timeout are required.
+    let timeout = match parse_chain_health_params(&params) {
         Ok(t) => t,
         Err(resp) => return *resp,
     };
@@ -5228,43 +6375,104 @@ fn outbound_binding_adopted(
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct PutConfigsBody {
     path: Option<String>,
     payload: Option<String>,
 }
 
+/// mihomo's `ErrNotSafePath` text.
+fn not_safe_path_message(path: &str) -> String {
+    let mut allowed = vec![meow_common::resolved_home_dir().display().to_string()];
+    if let Some(extra) = std::env::var_os("SAFE_PATHS") {
+        allowed.extend(
+            std::env::split_paths(&extra)
+                .map(|p| p.display().to_string())
+                .filter(|p| !p.is_empty()),
+        );
+    }
+    format!(
+        "path is not subpath of home directory or SAFE_PATHS: {path} \n allowed paths: [{}]",
+        allowed.join(" ")
+    )
+}
+
+/// Read the config file `PUT /configs {"path": ...}` names. An empty path
+/// means the config the daemon was started from, like mihomo's default
+/// path; anything else must be absolute and inside the home directory or
+/// `SAFE_PATHS`. Error texts follow mihomo's Go errors.
+async fn read_put_configs_path(state: &AppState, path: &str) -> Result<String, String> {
+    let target: std::path::PathBuf = if path.is_empty() {
+        state
+            .config_path
+            .as_deref()
+            .map(Into::into)
+            .ok_or_else(|| "no config file to reload".to_string())?
+    } else {
+        let requested = std::path::Path::new(path);
+        if !requested.is_absolute() {
+            return Err("path is not a absolute path".to_string());
+        }
+        meow_config::resolve_home_contained(requested).map_err(|_| not_safe_path_message(path))?
+    };
+    let shown = target.display();
+    let meta = tokio::fs::metadata(&target)
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("stat {shown}: no such file or directory"),
+            std::io::ErrorKind::PermissionDenied => format!("stat {shown}: permission denied"),
+            _ => e.to_string(),
+        })?;
+    if meta.is_dir() {
+        return Err(format!("read {shown}: is a directory"));
+    }
+    let bytes = tokio::fs::read(&target)
+        .await
+        .map_err(|e| format!("read {shown}: {}", e.to_string().to_lowercase()))?;
+    if bytes.is_empty() {
+        return Err(format!("Configuration file {shown} is empty"));
+    }
+    String::from_utf8(bytes).map_err(|_| "config is not valid UTF-8".to_string())
+}
+
+/// `payload` as the config document. mihomo takes raw YAML; the base64 form
+/// is a meow extension kept for existing clients. YAML text always holds a
+/// `:`/`-`/newline/space that base64 cannot, so a payload made only of
+/// base64 characters that decodes to UTF-8 is the extension form.
+fn put_configs_payload_text(payload: &str) -> String {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    let only_base64 = !payload.is_empty()
+        && payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+    if only_base64 {
+        if let Some(text) = STANDARD
+            .decode(payload)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        {
+            return text;
+        }
+    }
+    payload.to_string()
+}
+
 async fn put_configs(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
-    Json(body): Json<PutConfigsBody>,
+    GoJson(body): GoJson<PutConfigsBody>,
 ) -> Response {
     let force = params.get("force").is_some_and(|v| v == "true");
 
-    let yaml = match (body.path, body.payload) {
-        (Some(p), _) => match tokio::fs::read_to_string(&p).await {
-            Ok(s) => s,
-            Err(e) => return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string()),
+    // mihomo: a non-empty `payload` is the document and wins over `path`;
+    // otherwise `path` (empty = the default config) is read.
+    let yaml = match body.payload.filter(|p| !p.is_empty()) {
+        Some(payload) => put_configs_payload_text(&payload),
+        None => match read_put_configs_path(&state, body.path.as_deref().unwrap_or("")).await {
+            Ok(text) => text,
+            Err(message) => return reload_rejected(StatusCode::BAD_REQUEST, &message),
         },
-        (_, Some(b64)) => {
-            use base64::engine::general_purpose::STANDARD;
-            use base64::Engine as _;
-            let Ok(bytes) = STANDARD.decode(&b64) else {
-                return reload_rejected(StatusCode::BAD_REQUEST, "payload is not valid base64");
-            };
-            match String::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(_) => {
-                    return reload_rejected(StatusCode::BAD_REQUEST, "payload is not valid UTF-8")
-                }
-            }
-        }
-        _ => {
-            return reload_rejected(
-                StatusCode::BAD_REQUEST,
-                "request body must contain 'path' or 'payload'",
-            )
-        }
     };
 
     // YAML syntax check — always 400 even with force=true (per spec).
@@ -5305,6 +6513,26 @@ async fn put_configs(
     // add/refresh — keep resolving before the lane: they never change
     // `tun:`, so the running listener's binding already covers them.)
     let mutation = CONFIG_MUTATION.lock().await;
+    // mihomo only reads the controller secret at startup, so a reload
+    // document that does not mention one (the usual dashboard payload)
+    // simply keeps the running secret: inherit it rather than read the
+    // omission as a change.
+    if raw_config.secret.is_none() {
+        raw_config.secret = state.raw_config.read().secret.clone();
+    }
+    // `ipv6` and `tcp-concurrent` are live process settings that `PATCH
+    // /configs` also drives: a reload document that leaves them out keeps
+    // the running value instead of resetting to the built-in default
+    // (`GET /configs` after a dashboard's reload shows what ran before).
+    {
+        let live = state.raw_config.read();
+        if raw_config.ipv6.is_none() {
+            raw_config.ipv6 = live.ipv6;
+        }
+        if raw_config.tcp_concurrent.is_none() {
+            raw_config.tcp_concurrent = live.tcp_concurrent;
+        }
+    }
     // Compare YAML fields to preserve reloads with a startup secret override.
     let secret_changed = {
         let live = state.raw_config.read();
@@ -6062,6 +7290,8 @@ async fn put_configs(
         )
         .field("error", forced.join("; "))
         .record();
+        let committed = state.raw_config.read().clone();
+        apply_document_inbound(&state, &committed).await;
         return StatusCode::NO_CONTENT.into_response();
     };
     let meow_config::RebuildResult {
@@ -6296,6 +7526,10 @@ async fn put_configs(
     .await;
     let reloaded = reload_succeeded(reload_counts, &forced, receipt.dropped);
     reloaded.record();
+    if force {
+        let committed = state.raw_config.read().clone();
+        apply_document_inbound(&state, &committed).await;
+    }
 
     StatusCode::NO_CONTENT.into_response()
 }
@@ -6487,16 +7721,35 @@ struct LogsParams {
 fn parse_requested_log_level(
     value: Option<&str>,
 ) -> Result<crate::log_stream::LogLevel, Box<Response>> {
-    let value = value.unwrap_or("info");
+    let value = value.filter(|s| !s.is_empty()).unwrap_or("info");
     match value.to_ascii_lowercase().as_str() {
         "debug" | "info" | "warning" | "warn" | "error" | "silent" => Ok(parse_log_level(value)),
         _ => Err(Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid"))),
     }
 }
 
+#[derive(Serialize)]
+struct LogWire<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    payload: &'a str,
+}
+
+#[derive(Serialize)]
+struct LogStructuredWire<'a> {
+    time: String,
+    level: &'static str,
+    message: &'a str,
+    fields: [(); 0],
+}
+
 fn log_json(msg: &LogMessage, structured: bool) -> String {
     if !structured {
-        return serde_json::json!({"type": msg.level.as_str(), "payload": msg.payload}).to_string();
+        return serde_json::to_string(&LogWire {
+            kind: msg.level.as_str(),
+            payload: &msg.payload,
+        })
+        .unwrap_or_default();
     }
     let level = if msg.level.as_str() == "warning" {
         "warn"
@@ -6504,13 +7757,13 @@ fn log_json(msg: &LogMessage, structured: bool) -> String {
         msg.level.as_str()
     };
     let t = msg.time.time();
-    serde_json::json!({
-        "time": format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second()),
-        "level": level,
-        "message": msg.payload,
-        "fields": [],
+    serde_json::to_string(&LogStructuredWire {
+        time: format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second()),
+        level,
+        message: &msg.payload,
+        fields: [],
     })
-    .to_string()
+    .unwrap_or_default()
 }
 
 // upstream: hub/route/logs.go::getLogs
@@ -6545,7 +7798,26 @@ async fn get_logs(
         });
     }
 
-    let stream = futures::stream::unfold(rx, move |mut rx| async move {
+    // mihomo sets the headers but only writes the response head with the
+    // first line it streams, so a plain GET stays silent until a log event
+    // passes the level filter — hold the head the same way.
+    let first = loop {
+        match rx.recv().await {
+            Ok(msg) if msg.level >= level => break Some(msg),
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => break None,
+        }
+    };
+    let Some(first) = first else {
+        return Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::empty())
+            .expect("valid log stream response");
+    };
+    let head = futures::stream::once(futures::future::ready(
+        Ok::<String, std::convert::Infallible>(format!("{}\n", log_json(&first, structured))),
+    ));
+    let tail = futures::stream::unfold(rx, move |mut rx| async move {
         loop {
             match rx.recv().await {
                 Ok(msg) if msg.level >= level => {
@@ -6564,7 +7836,7 @@ async fn get_logs(
     });
     Response::builder()
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from_stream(stream))
+        .body(Body::from_stream(futures::StreamExt::chain(head, tail)))
         .expect("valid log stream response")
 }
 
@@ -6797,12 +8069,45 @@ impl From<meow_config::subscription_userinfo::SubscriptionUserinfo> for Provider
     }
 }
 
-fn unix_rfc3339(seconds: u64) -> Option<String> {
+/// Seconds-since-epoch as RFC 3339 in the host's local zone — Go's
+/// `time.Time` marshals in `time.Local`, so `hitAt` / `updatedAt` read
+/// `...+05:00` there rather than `...Z`. The offset is the one in force at
+/// that instant (DST aware); zero seconds is the epoch, as Go's
+/// `time.Unix(0, 0)` prints it.
+fn local_rfc3339(seconds: u64) -> Option<String> {
     use time::format_description::well_known::Rfc3339;
-    (seconds > 0)
-        .then(|| time::OffsetDateTime::from_unix_timestamp(seconds as i64).ok())
-        .flatten()
-        .and_then(|time| time.format(&Rfc3339).ok())
+    let utc = time::OffsetDateTime::from_unix_timestamp(i64::try_from(seconds).ok()?).ok()?;
+    let local = utc.to_offset(local_utc_offset(seconds));
+    local.format(&Rfc3339).ok()
+}
+
+/// The host zone's UTC offset at `seconds`, UTC where it cannot be told.
+#[cfg(unix)]
+fn local_utc_offset(seconds: u64) -> time::UtcOffset {
+    let Ok(t) = libc::time_t::try_from(seconds) else {
+        return time::UtcOffset::UTC;
+    };
+    // SAFETY: `localtime_r` writes only into the zeroed `tm` we own.
+    let offset = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return time::UtcOffset::UTC;
+        }
+        tm.tm_gmtoff
+    };
+    i32::try_from(offset)
+        .ok()
+        .and_then(|o| time::UtcOffset::from_whole_seconds(o).ok())
+        .unwrap_or(time::UtcOffset::UTC)
+}
+
+#[cfg(not(unix))]
+fn local_utc_offset(_seconds: u64) -> time::UtcOffset {
+    time::UtcOffset::UTC
+}
+
+fn unix_rfc3339(seconds: u64) -> Option<String> {
+    (seconds > 0).then(|| local_rfc3339(seconds)).flatten()
 }
 
 fn provider_to_info(name: &str, provider: &ProxyProvider) -> ProviderInfo {
@@ -6823,14 +8128,98 @@ fn provider_to_info(name: &str, provider: &ProxyProvider) -> ProviderInfo {
         expected_status: provider
             .health_check
             .as_ref()
-            .map_or_else(String::new, |hc| hc.expected_status.clone()),
-        updated_at: unix_rfc3339(provider.updated_at_secs()),
+            .map(|hc| hc.expected_status.trim())
+            .filter(|e| !e.is_empty())
+            .unwrap_or("*")
+            .to_string(),
+        updated_at: Some(
+            unix_rfc3339(provider.updated_at_secs()).unwrap_or_else(|| ZERO_TIME.to_string()),
+        ),
         subscription_info: provider.subscription_userinfo().map(Into::into),
     }
 }
 
+/// `(name, testUrl, members)` of a synthetic `Compatible` provider.
+type CompatibleProvider = (String, String, Vec<Arc<dyn meow_common::Proxy>>);
+
+/// mihomo's `C.DefaultTestURL`.
+const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+
+/// mihomo's synthetic `Compatible` providers: `default` (every outbound and
+/// group, config order) plus one per group that lists `proxies:` itself.
+/// Dashboards skip them by `vehicleType`, but they are in the listing and
+/// `GET /providers/proxies/{name}` answers for them.
+fn compatible_providers(state: &AppState) -> Vec<CompatibleProvider> {
+    let route = state.tunnel.route_snapshot();
+    let raw = state.raw_config.read();
+    let groups = raw.proxy_groups.clone().unwrap_or_default();
+    let has_global = groups.iter().any(|g| g.name == "GLOBAL");
+    let mut default_names: Vec<String> = vec!["DIRECT".into(), "REJECT".into()];
+    for proxy in raw.proxies.iter().flatten() {
+        if let Some(name) = proxy.get("name").and_then(|n| n.as_str()) {
+            default_names.push(name.to_string());
+        }
+    }
+    default_names.extend(groups.iter().map(|g| g.name.clone()));
+    let pick = |names: &[String]| -> Vec<Arc<dyn meow_common::Proxy>> {
+        names
+            .iter()
+            .filter_map(|n| route.proxies.get(n.as_str()).cloned())
+            .collect()
+    };
+    let mut out = vec![("default".to_string(), String::new(), pick(&default_names))];
+    for group in &groups {
+        if group.name == "GLOBAL" && !has_global {
+            continue;
+        }
+        let Some(names) = group.proxies.as_ref().filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let members = pick(names);
+        if !members.is_empty() {
+            // The group's own health check is the provider's: its `url`, or
+            // mihomo's default test URL when the group sets none.
+            let url = group
+                .url
+                .clone()
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| DEFAULT_TEST_URL.to_string());
+            out.push((group.name.clone(), url, members));
+        }
+    }
+    out
+}
+
+fn compatible_provider_info(
+    name: &str,
+    test_url: &str,
+    members: &[Arc<dyn meow_common::Proxy>],
+) -> ProviderInfo {
+    ProviderInfo {
+        name: name.to_string(),
+        provider_type: "Proxy".to_string(),
+        vehicle_type: "Compatible".to_string(),
+        proxies: members
+            .iter()
+            .map(|proxy| ProxyInfo::from_proxy(proxy, ""))
+            .collect(),
+        test_url: test_url.to_string(),
+        expected_status: "*".to_string(),
+        updated_at: Some(ZERO_TIME.to_string()),
+        subscription_info: None,
+    }
+}
+
+/// Go's zero `time.Time`, which `providerForApi.UpdatedAt` serialises when
+/// a provider has never updated.
+const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
+
 async fn get_providers(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let mut map = serde_json::Map::new();
+    for (name, test_url, members) in compatible_providers(&state) {
+        let info = compatible_provider_info(&name, &test_url, &members);
+        map.insert(name, serde_json::to_value(info).unwrap_or_default());
+    }
     for entry in state.proxy_providers.iter() {
         let info = provider_to_info(entry.key(), entry.value());
         map.insert(
@@ -6842,9 +8231,17 @@ async fn get_providers(State(state): State<Arc<AppState>>) -> Json<serde_json::V
 }
 
 async fn get_provider(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
-    match state.proxy_providers.get(&name) {
-        Some(entry) => Json(provider_to_info(&name, entry.value())).into_response(),
-        None => msg_err(StatusCode::NOT_FOUND, "resource not found"),
+    if let Some(entry) = state.proxy_providers.get(&name) {
+        return Json(provider_to_info(&name, entry.value())).into_response();
+    }
+    match compatible_providers(&state)
+        .into_iter()
+        .find(|(n, _, _)| *n == name)
+    {
+        Some((name, test_url, members)) => {
+            Json(compatible_provider_info(&name, &test_url, &members)).into_response()
+        }
+        None => msg_err(StatusCode::NOT_FOUND, "Resource not found"),
     }
 }
 
@@ -6854,7 +8251,7 @@ async fn refresh_provider(
 ) -> Response {
     let provider = match state.proxy_providers.get(&name) {
         Some(entry) => Arc::clone(entry.value()),
-        None => return msg_err(StatusCode::NOT_FOUND, "resource not found"),
+        None => return msg_err(StatusCode::NOT_FOUND, "Resource not found"),
     };
     match provider.refresh().await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -6876,7 +8273,7 @@ async fn provider_healthcheck(
 ) -> Response {
     let provider = match state.proxy_providers.get(&name) {
         Some(entry) => Arc::clone(entry.value()),
-        None => return msg_err(StatusCode::NOT_FOUND, "resource not found"),
+        None => return msg_err(StatusCode::NOT_FOUND, "Resource not found"),
     };
 
     // mihomo's `execute` skips an empty testUrl ("Health Check has been
@@ -6934,10 +8331,6 @@ async fn provider_proxy_healthcheck(
     Path((provider_name, proxy_name)): Path<(String, String)>,
     Query(params): Query<DelayParams>,
 ) -> Response {
-    let timeout = match parse_delay_params(&params) {
-        Ok(timeout) => timeout,
-        Err(response) => return *response,
-    };
     let Some(provider) = state.proxy_providers.get(&provider_name) else {
         return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
@@ -6948,23 +8341,11 @@ async fn provider_proxy_healthcheck(
     else {
         return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
-    match probe_and_record(
-        &proxy,
-        params.url.as_deref().unwrap_or(""),
-        params.expected.as_deref(),
-        timeout,
-    )
-    .await
-    {
-        Ok(delay) => Json(DelayResp { delay }).into_response(),
-        Err(meow_proxy::health::UrlTestError::Timeout) => {
-            msg_err(StatusCode::GATEWAY_TIMEOUT, "Timeout")
-        }
-        Err(meow_proxy::health::UrlTestError::Transport(_)) => msg_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "An error occurred in the delay test",
-        ),
-    }
+    let timeout_ms = match parse_delay_params(&params, 16) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    delay_response(&proxy, &params, timeout_ms).await
 }
 
 // ── Rule Providers ────────────────────────────────────────────────────
@@ -6982,6 +8363,9 @@ struct RuleProviderInfo {
     updated_at: String,
     #[serde(rename = "vehicleType")]
     vehicle_type: String,
+    /// Inline providers only: the `payload:` lines as written.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    payload: Vec<String>,
 }
 
 /// A rule-provider format by the name mihomo reports it under, which
@@ -6996,7 +8380,8 @@ fn rule_format_name(format: meow_rules::RuleSetFormat) -> &'static str {
 }
 
 impl RuleProviderInfo {
-    fn from_provider(p: &Arc<RuleProvider>) -> Self {
+    fn from_provider(p: &Arc<RuleProvider>, raw: &RawConfig) -> Self {
+        let inline = p.provider_type == meow_config::rule_provider::ProviderType::Inline;
         let vehicle_type = match p.provider_type {
             meow_config::rule_provider::ProviderType::Http => "HTTP",
             meow_config::rule_provider::ProviderType::File => "File",
@@ -7006,10 +8391,24 @@ impl RuleProviderInfo {
             name: p.name.clone(),
             provider_type: "Rule".to_string(),
             behavior: p.behavior.to_string(),
-            format: rule_format_name(p.format()),
+            // mihomo's inline provider has no format and says so with "".
+            format: if inline {
+                ""
+            } else {
+                rule_format_name(p.format())
+            },
             rule_count: p.rule_count(),
-            updated_at: unix_rfc3339(p.updated_at_secs()).unwrap_or_default(),
+            updated_at: unix_rfc3339(p.updated_at_secs()).unwrap_or_else(|| ZERO_TIME.to_string()),
             vehicle_type: vehicle_type.to_string(),
+            payload: if inline {
+                raw.rule_providers
+                    .as_ref()
+                    .and_then(|m| m.get(&p.name))
+                    .and_then(|r| r.payload.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -7021,22 +8420,14 @@ struct RuleProvidersResponse {
 
 async fn get_rule_providers(State(state): State<Arc<AppState>>) -> Json<RuleProvidersResponse> {
     let providers = state.rule_providers.read();
+    let raw = state.raw_config.read();
     let map: HashMap<String, RuleProviderInfo> = providers
         .iter()
         .map(|(name, p): (&String, &Arc<RuleProvider>)| {
-            (name.clone(), RuleProviderInfo::from_provider(p))
+            (name.clone(), RuleProviderInfo::from_provider(p, &raw))
         })
         .collect();
     Json(RuleProvidersResponse { providers: map })
-}
-
-async fn get_rule_provider(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-) -> Result<Json<RuleProviderInfo>, StatusCode> {
-    let providers = state.rule_providers.read();
-    let p = providers.get(&name).ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(RuleProviderInfo::from_provider(p)))
 }
 
 async fn refresh_rule_provider(
@@ -7048,7 +8439,7 @@ async fn refresh_rule_provider(
         providers.get(&name).cloned()
     };
     let Some(p) = provider else {
-        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+        return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
     // The provider re-parses in its own load-time ParserContext, so a
     // classical payload with GEOIP/GEOSITE entries survives the refresh
@@ -7139,6 +8530,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn group_delay_url_follows_mihomo_per_group_type() {
+        use meow_common::AdapterType as T;
+        let own = Some("http://own/");
+        let asked = Some("http://asked/");
+        // URLTest.URLTest passes its own testUrl, whatever the query says.
+        assert_eq!(group_delay_url(T::UrlTest, own, asked), "http://own/");
+        assert_eq!(group_delay_url(T::UrlTest, own, None), "http://own/");
+        // Fallback / LoadBalance use GroupBase.URLTest with the request's url.
+        assert_eq!(group_delay_url(T::Fallback, own, asked), "http://asked/");
+        assert_eq!(group_delay_url(T::LoadBalance, own, None), "");
+    }
+
+    #[test]
     fn connections_interval_rejects_zero_and_garbage() {
         // `0` and non-numeric input stay a 400 at the handler — the parser
         // signals both with `None`.
@@ -7160,6 +8564,41 @@ mod tests {
         assert_eq!(parse_connections_interval(Some("101")), Some(101));
         assert_eq!(parse_connections_interval(Some("5000")), Some(5000));
         assert_eq!(parse_connections_interval(None), Some(1000));
+    }
+
+    #[test]
+    fn requested_log_level_empty_defaults_to_info() {
+        assert_eq!(
+            parse_requested_log_level(None).unwrap(),
+            crate::log_stream::LogLevel::Info
+        );
+        assert_eq!(
+            parse_requested_log_level(Some("")).unwrap(),
+            crate::log_stream::LogLevel::Info
+        );
+        assert_eq!(
+            parse_requested_log_level(Some("WARNING")).unwrap(),
+            crate::log_stream::LogLevel::Warning
+        );
+        assert!(parse_requested_log_level(Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn log_json_formats_plain_and_structured_wire_shapes() {
+        let msg = LogMessage {
+            level: crate::log_stream::LogLevel::Warning,
+            payload: "hello \"world\"".to_string(),
+            time: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let plain: serde_json::Value = serde_json::from_str(&log_json(&msg, false)).unwrap();
+        assert_eq!(plain["type"], "warning");
+        assert_eq!(plain["payload"], "hello \"world\"");
+
+        let structured: serde_json::Value = serde_json::from_str(&log_json(&msg, true)).unwrap();
+        assert_eq!(structured["time"], "00:00:00");
+        assert_eq!(structured["level"], "warn");
+        assert_eq!(structured["message"], "hello \"world\"");
+        assert_eq!(structured["fields"], serde_json::json!([]));
     }
 
     /// On `tls://` / `https://` the `#` fragment is SNI, not a proxy tag —
@@ -7903,6 +9342,7 @@ mod outbound_flush_tests {
             dns_server: Default::default(),
             ui_storage: Default::default(),
             listener_gate: None,
+            inbound: Default::default(),
             cors: Default::default(),
         })
     }
@@ -8233,6 +9673,7 @@ mod global_route_binding_tests {
             dns_server: Default::default(),
             ui_storage: Default::default(),
             listener_gate: None,
+            inbound: Default::default(),
             cors: Default::default(),
         })
     }
@@ -8321,25 +9762,17 @@ mod global_route_binding_tests {
         )
     }
 
-    /// Rejected after the rebuild (and so after its fetch) by a
-    /// `listeners:` admission check — but not the document-shape one:
-    /// `resolve_named_listeners` now runs before the global-route
-    /// preinstall, so a malformed entry (the old `udp: true` + managed
-    /// firewall) is refused before the binding ever installs and this
-    /// test could no longer observe it. `proxy: ghost` is document-shape
-    /// *valid* because a group declares the name, yet the group itself
-    /// keeps the lenient warn-drop contract (`type: bogus` builds in no
-    /// feature build, and `strict: false` pins the lenient path a strict
-    /// document would turn into a pre-fetch bail), so the rebuilt map has
-    /// no `ghost` and `validate_listener_proxy_targets` refuses it after
-    /// the rule-provider prefetch. A completely undeclared name cannot
-    /// exercise this path: PUT's shape gate rejects it before the
-    /// preinstall and before any fetch. The only later listeners gate,
-    /// `ensure_listeners_supported`, is unreachable here: tests get the
-    /// permissive `listener_gate`.
-    const BAD_LISTENERS: &str = "strict: false\n\
-         proxy-groups:\n  - name: ghost\n    type: bogus\n\
-         listeners:\n  - name: tp\n    type: mixed\n    port: 7895\n    proxy: ghost\n";
+    /// Rejected after the rule-provider fetch, and still refused under the
+    /// CF-07 repair+warn semantics. `strict: true` is no longer usable for
+    /// this: it turns the document-level defect into a pre-fetch bail, so
+    /// the fetch (and the preinstalled binding it runs under) would never
+    /// be observed. And the former `ghost` listener/group defect is now
+    /// repaired (`type: bogus` -> `select`, dangling target -> `REJECT`)
+    /// and the candidate accepted. A malformed `REMATCH-NAME` predicate
+    /// (empty alternative) is the unrepairable kind: it fails the load in
+    /// both modes (issue #974) and is only found when `sub-rules:` are
+    /// parsed, which the rebuild does after the rule-providers have loaded.
+    const BAD_LISTENERS: &str = "sub-rules:\n  blk:\n    - REMATCH-NAME,a//b,REJECT\n";
 
     const GLOBAL_LO: &str =
         "tun:\n  enable: true\n  auto-route: global\n  outbound-interface: lo\n";
@@ -8459,10 +9892,9 @@ mod global_route_binding_tests {
         let listener_flow = state.tunnel.inner().udp_flush_watch();
         let (status, body) = put(&state, &candidate(GLOBAL_LO, &origin, BAD_LISTENERS)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        // The dangling `listeners[].proxy` target is what refuses the
-        // candidate — the same admission family as the old shape gate,
-        // reached inside the rebuild after the fetch.
-        assert!(body.contains("listeners[tp].proxy: 'ghost'"), "{body}");
+        // The malformed REMATCH-NAME predicate is refused inside the
+        // rebuild, after the fetch, in the default (repairing) mode.
+        assert!(body.contains("REMATCH-NAME"), "{body}");
         assert_eq!(origin.take_seen(), vec![Some("lo".to_string())]);
         assert_eq!(iface(), None, "a rejected PUT must not leave a binding");
         assert!(state.tunnel.inner().nat_table.contains_key(&nat_key));
@@ -8616,6 +10048,7 @@ mod listener_dead_target_tests {
             dns_server: Default::default(),
             ui_storage: Default::default(),
             listener_gate: None,
+            inbound: Default::default(),
             cors: Default::default(),
         })
     }
@@ -8739,11 +10172,14 @@ mod listener_deps_tests {
             max_connections: 0,
             route_override: meow_common::InboundRouteOverride::new(proxy, rule),
             routing_mark: None,
+            users: None,
         }
     }
 
+    /// Parsed WITHOUT the in-memory repair pass: these tests pin the
+    /// guard that still refuses what `strict: true` leaves unrepaired.
     fn raw_with(yaml: &str) -> RawConfig {
-        meow_config::parse_raw_yaml(yaml).unwrap()
+        serde_saphyr::from_str(yaml).unwrap()
     }
 
     fn proxies() -> HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> {
@@ -8840,6 +10276,7 @@ mod anytls_listeners_api_tests {
             dns_server: Default::default(),
             ui_storage: Default::default(),
             listener_gate: None,
+            inbound: Default::default(),
             cors: Default::default(),
         })
     }
@@ -8870,6 +10307,7 @@ mod anytls_listeners_api_tests {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            users: None,
         }
     }
 

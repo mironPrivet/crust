@@ -75,13 +75,14 @@ impl DomainIndex {
                 self.trie.insert(&format!("+.{payload}"), index)
             }
             RuleType::DomainWildcard => {
-                // Only the dominant `*.domain` shape is expressible: the
-                // trie's star kind matches exactly one extra label, which is
-                // byte-for-byte the wildcard glob semantics for this shape
-                // (`*` = one non-empty dot-free run). Other shapes
-                // (`a*b.com`, `example.*`, interior stars) stay on the scan
-                // path.
-                star_wildcard_indexable(payload) && self.trie.insert(payload, index)
+                // Only the dominant `*.domain` shape is expressible: under
+                // upstream mihomo `component/wildcard` semantics `*` matches
+                // zero or more bytes including dots, so for any normalized
+                // host `*.domain` matches any-depth subdomain of `domain` —
+                // identical to the trie's `.domain` wildcard (`&payload[1..]`).
+                // Other shapes (`a*b.com`, `example.*`, interior stars, `?`)
+                // stay on the scan path.
+                star_wildcard_indexable(payload) && self.trie.insert(&payload[1..], index)
             }
             _ => false,
         }
@@ -103,7 +104,7 @@ impl DomainIndex {
 pub fn star_wildcard_indexable(payload: &str) -> bool {
     payload
         .strip_prefix("*.")
-        .is_some_and(|rest| indexable_pattern(rest) && !rest.contains('*'))
+        .is_some_and(|rest| indexable_pattern(rest) && !rest.contains(['*', '?']))
 }
 
 /// True iff `payload` is a plain hostname pattern whose trie insertion

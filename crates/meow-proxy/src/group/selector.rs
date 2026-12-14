@@ -205,7 +205,7 @@ impl ProxyAdapter for SelectorGroup {
     }
 
     fn support_udp(&self) -> bool {
-        self.selected_proxy().is_some_and(|p| p.support_udp())
+        !self.display.disable_udp && self.selected_proxy().is_some_and(|p| p.support_udp())
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
@@ -429,6 +429,16 @@ mod tests {
         drop(store);
         let store2 = crate::group::selector_store::SelectorStore::open(path);
         assert_eq!(store2.get("sel").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn disable_udp_group_reports_no_udp() {
+        let udp = MockProxy::new_udp("udp-able");
+        let g = SelectorGroup::new("sel", vec![udp]).with_display(GroupDisplay {
+            disable_udp: true,
+            ..GroupDisplay::default()
+        });
+        assert!(!g.support_udp(), "disable-udp wins over a UDP-capable member");
     }
 
     #[test]

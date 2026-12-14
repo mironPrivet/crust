@@ -1,7 +1,7 @@
 use crate::http_proxy;
 use crate::sniffer::SnifferRuntime;
 use crate::socks5;
-use meow_common::{AuthConfig, InboundRouteOverride, LanAcl, TcpKeepaliveConfig};
+use meow_common::{AuthConfig, Credentials, InboundRouteOverride, LanAcl, TcpKeepaliveConfig};
 use meow_tunnel::Tunnel;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,12 +20,32 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 #[cfg(test)]
 type AcceptedSocketInspector = Arc<dyn Fn(&tokio::net::TcpStream) + Send + Sync>;
 
+/// Which protocols a [`MixedListener`] accepts (mihomo's `type: mixed`,
+/// `http` and `socks` listeners share the accept loop, not the dispatch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListenerProtocols {
+    /// SOCKS4/4a, SOCKS5 and HTTP, told apart by the first byte.
+    #[default]
+    Mixed,
+    /// HTTP proxy only: every connection is an HTTP request, a SOCKS
+    /// greeting is garbage and gets the HTTP parser's silence.
+    Http,
+    /// SOCKS4/4a and SOCKS5 only: any other first byte closes the socket.
+    Socks,
+}
+
 pub struct MixedListener {
+    protocols: ListenerProtocols,
     tunnel: Tunnel,
     listen_addr: SocketAddr,
     sniffer: Option<Arc<SnifferRuntime>>,
     name: String,
     auth: Option<Arc<AuthConfig>>,
+    /// `listeners[].users` was given: the listener owns its credential
+    /// store, so the global `authentication:` store, `skip-auth-prefixes`
+    /// and `lan-allowed-ips` do not apply (upstream only applies those to
+    /// listeners on the default store).
+    own_auth_store: bool,
     max_connections: usize,
     /// Keepalive knobs applied to every accepted socket (see
     /// [`crate::tcp_posture`]); `enabled: false` writes no keepalive
@@ -54,11 +74,13 @@ pub struct MixedListener {
 impl MixedListener {
     pub fn new(tunnel: Tunnel, listen_addr: SocketAddr, name: String) -> Self {
         Self {
+            protocols: ListenerProtocols::Mixed,
             tunnel,
             listen_addr,
             sniffer: None,
             name,
             auth: None,
+            own_auth_store: false,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             tcp_keepalive: TcpKeepaliveConfig::default(),
             lan_acl: None,
@@ -72,6 +94,13 @@ impl MixedListener {
     #[cfg(test)]
     fn with_accepted_socket_inspector(mut self, inspector: AcceptedSocketInspector) -> Self {
         self.accepted_socket_inspector = Some(inspector);
+        self
+    }
+
+    /// Restrict the listener to one protocol family (`type: http` /
+    /// `type: socks`); the default accepts all of them.
+    pub fn with_protocols(mut self, protocols: ListenerProtocols) -> Self {
+        self.protocols = protocols;
         self
     }
 
@@ -98,8 +127,30 @@ impl MixedListener {
     }
 
     pub fn with_auth(mut self, auth: Arc<AuthConfig>) -> Self {
+        if self.own_auth_store {
+            return self;
+        }
         if !auth.credentials.is_empty() {
             self.auth = Some(auth);
+        }
+        self
+    }
+
+    /// Install the named listener's own `users:` store (upstream
+    /// `AuthUsers.GetAuthStore`). `None` keeps the default (global
+    /// `authentication:`) store; `Some(empty)` (`users: []`) turns
+    /// authentication off for this listener; a non-empty store REPLACES the
+    /// global one and exempts the listener from `skip-auth-prefixes` and the
+    /// LAN ACL, exactly like upstream. Order-independent w.r.t.
+    /// [`Self::with_auth`].
+    pub fn with_users(mut self, users: Option<Arc<Credentials>>) -> Self {
+        if let Some(creds) = users {
+            self.own_auth_store = true;
+            self.auth = if creds.is_empty() {
+                None
+            } else {
+                Some(Arc::new(AuthConfig::new(creds, Vec::new())))
+            };
         }
         self
     }
@@ -165,6 +216,28 @@ impl MixedListener {
         // aborting `run_on` (shutdown / hot-reload) aborts all in-flight
         // HTTP/SOCKS5/UDP-associate tasks with zero leaked Tokio tasks.
         let mut conns = tokio::task::JoinSet::new();
+        // mihomo serves SOCKS5 UDP ASSOCIATE on the listener's own port
+        // (`socks.NewUDP` next to the TCP listener), so the associate reply
+        // carries `BND.PORT` = the listener port. A UDP socket that cannot
+        // take that port falls back to one socket per association.
+        let udp_hub = if matches!(self.protocols, ListenerProtocols::Http) {
+            None
+        } else {
+            match crate::socks5_udp::UdpHub::bind(bound_addr, self.routing_mark).await {
+                Ok(hub) => {
+                    conns.spawn(Arc::clone(&hub).run());
+                    Some(hub)
+                }
+                Err(e) => {
+                    warn!(
+                        "Mixed listener '{}': UDP bind on {bound_addr} failed ({e}); \
+                         UDP ASSOCIATE falls back to per-association ports",
+                        self.name
+                    );
+                    None
+                }
+            }
+        };
         let mut warned_saturated = false;
         // A persistent accept failure (fd exhaustion) must not spin the loop
         // or flood the log; a transient one must not be delayed meaningfully.
@@ -262,7 +335,7 @@ impl MixedListener {
             // the spawn — and only against the real remote IP. A denied
             // peer gets no protocol response; the socket and permit drop
             // with the iteration.
-            if let Some(acl) = &self.lan_acl {
+            if let Some(acl) = self.lan_acl.as_ref().filter(|_| !self.own_auth_store) {
                 if !acl.allows(src_addr.ip()) {
                     debug!(
                         "Mixed listener '{}' dropped {src_addr}: outside lan-allowed-ips",
@@ -288,8 +361,11 @@ impl MixedListener {
             let auth = self.auth.clone();
             let route_override = self.route_override.clone();
             let routing_mark = self.routing_mark;
+            let protocols = self.protocols;
+            let udp_hub = udp_hub.clone();
             conns.spawn(async move {
                 handle_connection(
+                    protocols,
                     tunnel,
                     stream,
                     src_addr,
@@ -299,6 +375,7 @@ impl MixedListener {
                     auth,
                     route_override,
                     routing_mark,
+                    udp_hub,
                 )
                 .await;
                 drop(permit);
@@ -313,6 +390,7 @@ impl MixedListener {
               handler forwards; bundling them only renames the list"
 )]
 async fn handle_connection(
+    protocols: ListenerProtocols,
     tunnel: Tunnel,
     stream: tokio::net::TcpStream,
     src_addr: SocketAddr,
@@ -322,6 +400,7 @@ async fn handle_connection(
     auth: Option<Arc<AuthConfig>>,
     route_override: Option<InboundRouteOverride>,
     routing_mark: Option<u32>,
+    udp_hub: Option<Arc<crate::socks5_udp::UdpHub>>,
 ) {
     // Peek the first byte to determine protocol
     let mut peek = [0u8; 1];
@@ -338,9 +417,32 @@ async fn handle_connection(
         }
     }
 
-    if peek[0] == 0x05 {
+    let (socks, http) = match protocols {
+        ListenerProtocols::Mixed => (true, true),
+        ListenerProtocols::Http => (false, true),
+        ListenerProtocols::Socks => (true, false),
+    };
+    if !http && !matches!(peek[0], 0x04 | 0x05) {
+        // mihomo's `type: socks` closes on any other first byte.
+        socks5::close_like_go(&stream);
+        return;
+    }
+    if socks && peek[0] == 0x04 {
+        // SOCKS4 / SOCKS4a (upstream mixed `socks4.Version` arm)
+        socks5::handle_socks4(
+            &tunnel,
+            stream,
+            src_addr,
+            sniffer.as_deref(),
+            auth.as_deref(),
+            &name,
+            port,
+            route_override.as_ref(),
+        )
+        .await;
+    } else if socks && peek[0] == 0x05 {
         // SOCKS5
-        socks5::handle_socks5(
+        socks5::handle_socks5_with_hub(
             &tunnel,
             stream,
             src_addr,
@@ -350,6 +452,7 @@ async fn handle_connection(
             port,
             route_override.as_ref(),
             routing_mark,
+            udp_hub.as_ref(),
         )
         .await;
     } else {

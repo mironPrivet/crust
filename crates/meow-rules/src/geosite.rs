@@ -334,11 +334,30 @@ fn geosite_config_dir() -> PathBuf {
 pub fn default_geosite_candidates() -> Vec<PathBuf> {
     let cfg = geosite_config_dir();
     vec![
-        cfg.join("geosite.mrs"),
-        cfg.join("geosite.dat"),
+        existing_ignoring_case(&cfg, "geosite.mrs"),
+        // mihomo's own downloader writes `GeoSite.dat`; its lookup
+        // (`constant.Path.GeoSite`) matches the name ignoring case.
+        existing_ignoring_case(&cfg, "geosite.dat"),
         PathBuf::from("./meow/geosite.mrs"),
         PathBuf::from("./meow/geosite.dat"),
     ]
+}
+
+/// `dir/name`, or the file of `dir` whose name equals `name` ignoring ASCII
+/// case when only that spelling exists (exact spelling wins).
+fn existing_ignoring_case(dir: &std::path::Path, name: &str) -> PathBuf {
+    let exact = dir.join(name);
+    if exact.is_file() {
+        return exact;
+    }
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.eq_ignore_ascii_case(name) && dir.join(n).is_file())
+        .min()
+        .map_or(exact, |n| dir.join(n))
 }
 
 /// Resolve the geosite DB from the default discovery chain. Returns `None`
@@ -405,6 +424,28 @@ pub fn discover_and_load_from(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn candidate_matches_mihomo_geosite_spelling_ignoring_case() {
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing there: the plain spelling is the (download) target.
+        assert_eq!(
+            existing_ignoring_case(dir.path(), "geosite.dat"),
+            dir.path().join("geosite.dat")
+        );
+        // mihomo's downloader writes `GeoSite.dat`; it must be found, not shadowed.
+        std::fs::write(dir.path().join("GeoSite.dat"), b"x").unwrap();
+        assert_eq!(
+            existing_ignoring_case(dir.path(), "geosite.dat"),
+            dir.path().join("GeoSite.dat")
+        );
+        // The exact spelling wins when both exist.
+        std::fs::write(dir.path().join("geosite.dat"), b"x").unwrap();
+        assert_eq!(
+            existing_ignoring_case(dir.path(), "geosite.dat"),
+            dir.path().join("geosite.dat")
+        );
+    }
+
     use super::*;
     use crate::mrs_parser::{write_geosite_mrs, GeositePayload};
 
