@@ -2,6 +2,7 @@
 use super::*;
 use crate::hysteria2::ReconnectableClient;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
+use tokio::net::UdpSocket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{sleep, timeout};
 

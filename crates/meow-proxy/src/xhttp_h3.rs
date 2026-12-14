@@ -26,6 +26,10 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 
 use crate::dialer::TcpDialer;
+use crate::hysteria2::obfs::Obfs;
+use crate::quic_params::{QuicKnobs, UdpObfs};
+use crate::udp_hop::HopSocket;
+use xcommon::finalmask::params::UdpHopSettings;
 
 const MAX_UDP_PAYLOAD: usize = 1350;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,6 +46,12 @@ pub struct XhttpH3Endpoint {
     _dialer: Arc<dyn TcpDialer>,
     download_opener: Option<Arc<dyn XhttpDownloadOpener>>,
     finalmask_udp: xcommon::finalmask::udp::UdpLayers,
+    /// `finalmask.udp[salamander]` (+ Gecko `packetSize`).
+    obfs: Option<UdpObfs>,
+    /// `finalmask.udp[udphop]`.
+    udphop: Option<UdpHopSettings>,
+    /// `finalmask.quicParams`.
+    quic: QuicKnobs,
     quic_profile: Option<xcommon::quic_fingerprint::QuicProfile>,
     session: Arc<Mutex<Option<(H3SessionHandle, u64)>>>,
     generation: Arc<AtomicU64>,
@@ -65,6 +75,9 @@ impl XhttpH3Endpoint {
             _dialer: dialer,
             download_opener: None,
             finalmask_udp: xcommon::finalmask::udp::UdpLayers::default(),
+            obfs: None,
+            udphop: None,
+            quic: QuicKnobs::default(),
             quic_profile: Some(xcommon::quic_fingerprint::QuicProfile::Chrome),
             session: Arc::new(Mutex::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
@@ -99,6 +112,30 @@ impl XhttpH3Endpoint {
 
     pub fn with_finalmask_udp(mut self, layers: xcommon::finalmask::udp::UdpLayers) -> Self {
         self.finalmask_udp = layers;
+        self
+    }
+
+    /// `finalmask.udp[salamander]`: the outermost UDP obfuscation here.
+    pub fn with_obfs(mut self, obfs: Option<UdpObfs>) -> Self {
+        self.obfs = obfs;
+        self
+    }
+
+    /// `finalmask.udp[udphop]`: last, on the socket itself.
+    pub fn with_udphop(mut self, hop: Option<UdpHopSettings>) -> Self {
+        self.udphop = hop;
+        self
+    }
+
+    /// `finalmask.quicParams`. `disableChromeParrot` drops the default
+    /// browser profile (an explicit `client-fingerprint` set afterwards
+    /// still wins).
+    pub fn with_quic_params(mut self, mut knobs: QuicKnobs) -> Self {
+        knobs.fit_keep_alive();
+        if knobs.no_chrome_parrot {
+            self.quic_profile = None;
+        }
+        self.quic = knobs;
         self
     }
 
@@ -159,8 +196,22 @@ impl XhttpH3Endpoint {
             .await
             .map_err(TransportError::Io)?;
         let local = socket.local_addr().map_err(TransportError::Io)?;
+        let socket = match &self.udphop {
+            Some(hop) => HopSocket::hopping(socket, hop.clone(), peer),
+            None => HopSocket::plain(socket),
+        };
+        let obfs = match &self.obfs {
+            Some(o) => Some(Obfs::new(&o.to_config().map_err(TransportError::Xhttp)?)),
+            None => None,
+        };
+        let link = UdpLink {
+            socket,
+            obfs,
+            layers: self.finalmask_udp.clone(),
+            local,
+        };
 
-        let mut qcfg = build_quiche_config(self.skip_cert_verify, self.quic_profile)?;
+        let mut qcfg = build_quiche_config(self.skip_cert_verify, self.quic_profile, &self.quic)?;
         let mut scid_bytes = [0u8; quiche::MAX_CONN_ID_LEN];
         rand::fill(&mut scid_bytes);
         let scid = quiche::ConnectionId::from_ref(&scid_bytes);
@@ -171,10 +222,10 @@ impl XhttpH3Endpoint {
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let (ready_tx, ready_rx) = oneshot::channel();
         tokio::spawn(run_h3_driver(
-            socket,
+            link,
             peer,
             conn,
-            self.finalmask_udp.clone(),
+            self.quic.keep_alive_secs.map(Duration::from_secs),
             cmd_rx,
             ready_tx,
         ));
@@ -290,6 +341,7 @@ impl XhttpDownloadOpener for XhttpH3Endpoint {
 fn build_quiche_config(
     skip_cert_verify: bool,
     quic_profile: Option<xcommon::quic_fingerprint::QuicProfile>,
+    knobs: &QuicKnobs,
 ) -> meow_transport::Result<quiche::Config> {
     let mut ssl = SslContextBuilder::new(SslMethod::tls())
         .map_err(|e| TransportError::Tls(format!("xhttp h3 ssl init: {e}")))?;
@@ -326,6 +378,9 @@ fn build_quiche_config(
         qcfg.set_initial_max_streams_bidi(128);
         qcfg.set_initial_max_streams_uni(16);
     }
+    // BBRv2 like hysteria2; `reno` / `force-brutal` come from quicParams.
+    qcfg.set_cc_algorithm(quiche::CongestionControlAlgorithm::Bbr2Gcongestion);
+    knobs.apply(&mut qcfg, true);
     Ok(qcfg)
 }
 
@@ -421,10 +476,10 @@ struct ActiveH3Stream {
 }
 
 async fn run_h3_driver(
-    socket: UdpSocket,
+    mut link: UdpLink,
     peer: SocketAddr,
     mut conn: quiche::Connection,
-    finalmask_udp: xcommon::finalmask::udp::UdpLayers,
+    keep_alive: Option<Duration>,
     mut cmd_rx: mpsc::Receiver<H3Cmd>,
     ready_tx: oneshot::Sender<Result<(), String>>,
 ) {
@@ -435,8 +490,9 @@ async fn run_h3_driver(
     let mut send_buf = vec![0u8; MAX_UDP_PAYLOAD];
     let mut body_buf = vec![0u8; 16384];
 
+    let mut last_keep_alive = Instant::now();
     // Send initial QUIC flight.
-    flush_quic_writes(&socket, peer, &mut conn, &finalmask_udp, &mut send_buf).await;
+    flush_quic_writes(&mut link, peer, &mut conn, &mut send_buf).await;
 
     loop {
         if conn.is_closed() {
@@ -577,7 +633,16 @@ async fn run_h3_driver(
             }
         }
 
-        flush_quic_writes(&socket, peer, &mut conn, &finalmask_udp, &mut send_buf).await;
+        // `quicParams.keepAlivePeriod`: an ack-eliciting packet when quiet.
+        if let Some(period) = keep_alive {
+            if conn.is_established() && last_keep_alive.elapsed() >= period {
+                last_keep_alive = Instant::now();
+                let _ = conn.send_ack_eliciting();
+            }
+        }
+        // `udphop`: bind a new local socket / re-pick the remote when due.
+        link.socket.rotate_if_due().await;
+        flush_quic_writes(&mut link, peer, &mut conn, &mut send_buf).await;
 
         let timeout = conn
             .timeout()
@@ -585,19 +650,9 @@ async fn run_h3_driver(
             .min(Duration::from_millis(20));
 
         tokio::select! {
-            recv = socket.recv_from(&mut recv_buf) => {
+            recv = link.socket.recv_from(&mut recv_buf) => {
                 if let Ok((len, from)) = recv {
-                    let info = quiche::RecvInfo {
-                        from,
-                        to: socket.local_addr().unwrap_or(peer),
-                    };
-                    if !finalmask_udp.is_empty() {
-                        if let Some(mut unmasked) = finalmask_udp.open(from, &recv_buf[..len]) {
-                            let _ = conn.recv(&mut unmasked, info);
-                        }
-                    } else {
-                        let _ = conn.recv(&mut recv_buf[..len], info);
-                    }
+                    link.accept(&mut conn, &mut recv_buf[..len], from);
                 }
             }
             cmd = cmd_rx.recv(), if h3_conn.is_some() => {
@@ -622,7 +677,7 @@ async fn run_h3_driver(
                     }
                     None => {
                         let _ = conn.close(true, 0, b"done");
-                        flush_quic_writes(&socket, peer, &mut conn, &finalmask_udp, &mut send_buf).await;
+                        flush_quic_writes(&mut link, peer, &mut conn, &mut send_buf).await;
                         return;
                     }
                 }
@@ -634,29 +689,81 @@ async fn run_h3_driver(
     }
 }
 
+/// The H3 driver's UDP path, outermost last: `finalmask.udp` layers, then
+/// `salamander` / Gecko, then `udphop` (the socket). Receive undoes them in
+/// the opposite order.
+struct UdpLink {
+    socket: HopSocket,
+    obfs: Option<Obfs>,
+    layers: xcommon::finalmask::udp::UdpLayers,
+    local: SocketAddr,
+}
+
+impl UdpLink {
+    async fn send(&mut self, peer: SocketAddr, packet: &[u8]) {
+        let sealed;
+        let packet = if self.layers.is_empty() {
+            packet
+        } else {
+            match self.layers.seal(peer, packet) {
+                Ok((noise_out, out)) => {
+                    for noise in noise_out {
+                        let _ = self.socket.send_to(&noise, peer).await;
+                    }
+                    sealed = out;
+                    sealed.as_slice()
+                }
+                Err(_) => return,
+            }
+        };
+        match self.obfs.as_mut() {
+            Some(obfs) => {
+                for datagram in obfs.encode(packet).datagrams() {
+                    let _ = self.socket.send_to(datagram, peer).await;
+                }
+            }
+            None => {
+                let _ = self.socket.send_to(packet, peer).await;
+            }
+        }
+    }
+
+    /// Feeds one received datagram to quiche, undoing obfs and masks.
+    fn accept(&mut self, conn: &mut quiche::Connection, pkt: &mut [u8], from: SocketAddr) {
+        let info = quiche::RecvInfo {
+            from,
+            to: self.local,
+        };
+        let unobfs = match self.obfs.as_mut() {
+            Some(obfs) => match obfs.decode(pkt, from) {
+                Some(datagram) => Some(datagram),
+                None => return,
+            },
+            None => None,
+        };
+        if self.layers.is_empty() {
+            let _ = match unobfs {
+                Some(mut datagram) => conn.recv(&mut datagram, info),
+                None => conn.recv(pkt, info),
+            };
+        } else {
+            let wire = unobfs.as_deref().unwrap_or(pkt);
+            if let Some(mut inner) = self.layers.open(from, wire) {
+                let _ = conn.recv(&mut inner, info);
+            }
+        }
+    }
+}
+
 async fn flush_quic_writes(
-    socket: &UdpSocket,
+    link: &mut UdpLink,
     peer: SocketAddr,
     conn: &mut quiche::Connection,
-    finalmask_udp: &xcommon::finalmask::udp::UdpLayers,
     send_buf: &mut [u8],
 ) {
     loop {
         match conn.send(send_buf) {
-            Ok((written, _info)) => {
-                if !finalmask_udp.is_empty() {
-                    if let Ok((noise_out, sealed)) = finalmask_udp.seal(peer, &send_buf[..written])
-                    {
-                        for noise in noise_out {
-                            let _ = socket.send_to(&noise, peer).await;
-                        }
-                        let _ = socket.send_to(&sealed, peer).await;
-                    }
-                } else {
-                    let _ = socket.send_to(&send_buf[..written], peer).await;
-                }
-            }
-            Err(quiche::Error::Done) => break,
+            Ok((written, _info)) => link.send(peer, &send_buf[..written]).await,
             Err(_) => break,
         }
     }
@@ -1071,14 +1178,9 @@ mod tests {
                             }
                         }
                     }
-                    flush_quic_writes(
-                        &socket,
-                        peer,
-                        c,
-                        &xcommon::finalmask::udp::UdpLayers::default(),
-                        &mut out,
-                    )
-                    .await;
+                    while let Ok((n, _)) = c.send(&mut out) {
+                        let _ = socket.send_to(&out[..n], peer).await;
+                    }
                 }
             }
         });

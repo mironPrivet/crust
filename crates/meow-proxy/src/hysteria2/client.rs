@@ -553,6 +553,12 @@ pub(super) async fn connect_addr_with_io(
                 .map_err(Error::Io)?;
             meow_common::enlarge_udp_recv_buffer(&socket);
             let local = socket.local_addr().map_err(Error::Io)?;
+            let socket = match &cfg.udphop {
+                Some(hop) => {
+                    crate::udp_hop::HopSocket::hopping(socket, hop.clone(), server_addr)
+                }
+                None => crate::udp_hop::HopSocket::plain(socket),
+            };
             (DriverSocket::Raw(socket), local, None)
         }
     };

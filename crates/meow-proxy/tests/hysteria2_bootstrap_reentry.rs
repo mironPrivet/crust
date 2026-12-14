@@ -59,6 +59,7 @@ async fn pooled_endpoint_resolution_can_reenter_before_connect_lock() {
                 windows: Default::default(),
                 quic_connections: None,
                 finalmask_udp: Default::default(),
+                finalmask_quic: Default::default(),
             },
             None,
         )

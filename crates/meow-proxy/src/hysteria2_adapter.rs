@@ -66,6 +66,8 @@ pub struct Hy2Options {
     /// Xray `finalmask.udp` per-datagram layers (`noise`, `header-*`, `mkcp-*`,
     /// `filter`, `sudoku`, `xdns`, `xicmp`, `realm`, `xmc`).
     pub finalmask_udp: xcommon::finalmask::udp::UdpLayers,
+    /// Xray `finalmask.quicParams` / `udphop` (see [`crate::quic_params`]).
+    pub finalmask_quic: crate::quic_params::QuicExtras,
     /// Optional browser fingerprint name (`client-fingerprint`) selecting QUIC
     /// Initial transport parameters (Chrome / Firefox / Safari / Edge).
     pub client_fingerprint: Option<String>,
@@ -121,6 +123,19 @@ impl Hy2Options {
                 })
             }
         };
+        // Precedence: mihomo `up`/`down` > finalmask.quicParams > defaults.
+        let mut quic = self.finalmask_quic.knobs;
+        if quic.congestion == Some(xcommon::finalmask::params::Congestion::ForceBrutal)
+            && self.up_bps > 0
+        {
+            quic.rate_cap_bytes = Some(self.up_bps);
+        }
+        let rx_bps = if self.down_bps > 0 {
+            self.down_bps
+        } else {
+            quic.brutal_down.unwrap_or(0)
+        };
+        quic.fit_keep_alive();
         let hop_interval = self.hop_interval.unwrap_or(Hy2HopInterval {
             min_secs: 0,
             max_secs: 0,
@@ -143,7 +158,7 @@ impl Hy2Options {
             server_name: self.sni.unwrap_or_default(),
             auth: self.password,
             insecure: self.skip_cert_verify,
-            rx_bps: self.down_bps,
+            rx_bps,
             obfs,
             hop_ports: self.ports.unwrap_or_default(),
             hop_interval_min_secs: hop_interval.min_secs,
@@ -152,6 +167,8 @@ impl Hy2Options {
             fast_open: self.fast_open,
             windows: self.windows,
             finalmask_udp: self.finalmask_udp,
+            quic,
+            udphop: self.finalmask_quic.udphop,
             quic_profile,
         };
         Ok((addr, self.udp, cfg))
@@ -178,7 +195,9 @@ impl Hy2Adapter {
         options: Hy2Options,
         dialer: Option<Arc<dyn crate::dialer::TcpDialer>>,
     ) -> std::result::Result<Self, String> {
-        if options.up_bps > 0 {
+        let force_brutal = options.finalmask_quic.knobs.congestion
+            == Some(xcommon::finalmask::params::Congestion::ForceBrutal);
+        if options.up_bps > 0 && !force_brutal {
             tracing::warn!(
                 "hysteria2 {}: `up` is ignored — meow runs BBRv2 (no Brutal in quiche)",
                 options.name
@@ -544,6 +563,7 @@ mod tests {
             windows: Default::default(),
             quic_connections: None,
             finalmask_udp: Default::default(),
+            finalmask_quic: Default::default(),
             client_fingerprint: None,
         }
     }
