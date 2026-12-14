@@ -568,6 +568,7 @@ func TestMaskTypeCaseDisagreement(t *testing.T) {
 		{"udp-Mkcp-Legacy", false, legacy("srtp", "")},
 		{"udp-NOISE", false, maskSpec{"type": "NOISE", "settings": map[string]any{"noise": []any{map[string]any{"type": "str", "packet": "n"}}}}},
 	}
+	var gaps []string
 	for _, tc := range cases {
 		spec := tc.spec
 		if tc.name == "tcp-Header-Custom" {
@@ -591,6 +592,9 @@ func TestMaskTypeCaseDisagreement(t *testing.T) {
 			t.Logf("%s: fixed, rust accepts a mixed-case type", tc.name)
 			continue
 		}
-		t.Logf("DISAGREEMENT %s: go accepts a mixed-case type, rust refuses: %s", tc.name, v.Err())
+		gaps = append(gaps, fmt.Sprintf("%s: %s", tc.name, v.Err()))
+	}
+	if len(gaps) > 0 {
+		t.Skipf("KNOWN GAP (disagreement): Go accepts a mixed-case mask type, crust's compile_tcp/compile_udp refuse it: %v", gaps)
 	}
 }

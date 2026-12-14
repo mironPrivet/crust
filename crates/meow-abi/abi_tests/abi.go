@@ -21,6 +21,22 @@
 // is elsewhere. Nothing here needs the network once the Go modules of the
 // Xray checkout are in the module cache.
 //
+// # What the test files cover
+//
+//	block1_validate_test.go   finalmask validate vs Xray's conf loader
+//	block2_udp_test.go        per-datagram UDP layers (mkcp-legacy, noise, filter, ...)
+//	block3_tcp_test.go        TCP masks through a rustEnd session (header-custom basic, sudoku)
+//	tcpdrive_test.go          rustEnd: drives an ABI TcpSession over a net.Pipe following
+//	                          the xcommon contract (handshake_pending / take_handshake_writes /
+//	                          on_read_closed), with fixed socket addrs (TCPSetAddrs)
+//	tcp_hc_test.go            TCP header-custom full: multi-round, capture/reuse/transform,
+//	                          errors, metadata, delays, layer order with sudoku
+//	proxyproto_test.go        TCP proxy-protocol v1/v2 vs pires/go-proxyproto via Xray's mask
+//	udp_hc_test.go            UDP header-custom prefix + standalone (beforeHex / repliesHex)
+//	noise_exp_test.go         UDP noise type=exp: grammar table, fixed bytes, dynamic segments
+//	params_test.go            quicParams / udphop values and mask-list rules (crust_abi_params_json)
+//	block4/5                  fragment, Salamander / Gecko
+//
 // # Conventions (same as xrust's ABI)
 //
 // Every `crust_abi_*` function takes C strings / integers and returns a
