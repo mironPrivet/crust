@@ -289,18 +289,22 @@ impl FinalmaskDialer {
 impl TcpDialer for FinalmaskDialer {
     async fn dial(&self, host: &str, port: u16, internal: bool) -> io::Result<Box<dyn Stream>> {
         let stream = self.inner.dial(host, port, internal).await?;
-        Ok(Box::new(meow_transport::finalmask::MaskedStream::new(
-            stream,
-            self.masks.session(false),
-        )))
+        // Plain TCP under (possibly under a fragment layer): the socket
+        // addresses reach `proxy-protocol` / `header-custom`; through a proxy
+        // chain they stay unknown and those masks degrade (UNKNOWN / LOCAL).
+        Ok(Box::new(
+            meow_transport::finalmask::MaskedStream::from_stream(stream, self.masks.session(false)),
+        ))
     }
 
     async fn dial_addr(&self, addr: SocketAddr, internal: bool) -> io::Result<Box<dyn Stream>> {
         let stream = self.inner.dial_addr(addr, internal).await?;
-        Ok(Box::new(meow_transport::finalmask::MaskedStream::new(
-            stream,
-            self.masks.session(false),
-        )))
+        // Plain TCP under (possibly under a fragment layer): the socket
+        // addresses reach `proxy-protocol` / `header-custom`; through a proxy
+        // chain they stay unknown and those masks degrade (UNKNOWN / LOCAL).
+        Ok(Box::new(
+            meow_transport::finalmask::MaskedStream::from_stream(stream, self.masks.session(false)),
+        ))
     }
 
     fn is_proxy(&self) -> bool {

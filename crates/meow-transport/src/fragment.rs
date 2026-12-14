@@ -387,6 +387,10 @@ impl<S> FragmentStream<S> {
         self.inner
     }
 
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
     fn is_drained(&self) -> bool {
         self.current.is_none()
             && self.pending.is_empty()
