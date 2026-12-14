@@ -22,7 +22,6 @@ use meow_transport::xhttp::{
 use meow_transport::{Stream, TransportError};
 use quiche::h3::{self, NameValue};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 
 use crate::dialer::TcpDialer;
@@ -1088,6 +1087,7 @@ mod tests {
     use super::*;
     use crate::dialer::DirectDialer;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UdpSocket;
 
     /// Spawn a minimal loopback quiche HTTP/3 echo server on `127.0.0.1:0`.
     async fn spawn_h3_echo_server() -> SocketAddr {

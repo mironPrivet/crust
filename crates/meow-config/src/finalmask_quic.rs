@@ -573,14 +573,17 @@ mod tests {
         }
     }
 
-    /// No UDP path (TCP, xhttp over h2): the config still loads, with a warn.
+    /// No UDP path (TCP, xhttp over h2): the masks would be silently ignored,
+    /// so validation refuses the config instead (see `validation::finalmask`).
     #[cfg(feature = "vless")]
     #[test]
-    fn vless_without_a_udp_path_ignores_quic_masks() {
+    fn vless_without_a_udp_path_refuses_quic_masks() {
         let tcp = "name: v\ntype: vless\nserver: 198.51.100.1\nport: 443\nuuid: 11111111-1111-1111-1111-111111111111\ntls: true\nservername: a.example.com\nfinalmask:\n  quicParams:\n    maxIdleTimeout: 3\n  udp:\n    - type: udphop\n      settings:\n        mode: intervalLocal\n";
-        assert!(vless(tcp).is_ok(), "{:?}", vless(tcp).err());
+        let err = vless(tcp).err().expect("tcp vless + udp masks");
+        assert!(err.contains("silently ignored"), "{err}");
         let h2 = VLESS_H3.replace("alpn: [h3]\n", "alpn: [h2]\n");
         let y = format!("{h2}finalmask:\n  udp:\n    - type: salamander\n      settings:\n        password: swordfish\n");
-        assert!(vless(&y).is_ok(), "{:?}", vless(&y).err());
+        let err = vless(&y).err().expect("xhttp h2 + udp masks");
+        assert!(err.contains("silently ignored"), "{err}");
     }
 }
