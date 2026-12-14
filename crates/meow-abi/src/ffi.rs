@@ -8,7 +8,7 @@
 use std::ffi::{c_char, CStr, CString};
 
 use crate::json::{render, Reply};
-use crate::{checks, obfs, plan, session, udp, ABI_VERSION};
+use crate::{checks, noise, obfs, plan, session, udp, ABI_VERSION};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn crust_abi_version() -> u32 {
@@ -284,6 +284,24 @@ pub unsafe extern "C" fn crust_abi_fm_filter_permits(
     ip: *const c_char,
 ) -> *mut c_char {
     run(|| unsafe { udp::filter_permits(arg(cfg_json, "cfg_json")?, arg(ip, "ip")?) })
+}
+
+// --- noise exp --------------------------------------------------------------
+
+/// Parses a UDP `noise` `type: "exp"` expression and expands it `count` times
+/// with one counter and the clock fixed at `now` (Unix seconds):
+/// `{segments, fixedLen, normalized, packetsHex}`; a parse error is
+/// `{"ok":false,"error":...}`.
+///
+/// # Safety
+/// `expr` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crust_abi_noise_exp_json(
+    expr: *const c_char,
+    count: u32,
+    now: u32,
+) -> *mut c_char {
+    run(|| unsafe { noise::noise_exp(arg(expr, "expr")?, count, now) })
 }
 
 // --- Salamander / Gecko -----------------------------------------------------

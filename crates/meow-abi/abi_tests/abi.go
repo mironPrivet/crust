@@ -60,6 +60,7 @@ extern char *crust_abi_fm_udp_pipe_set_local(uint64_t handle, const char *local)
 extern char *crust_abi_fm_udp_pipe_free(uint64_t handle);
 extern char *crust_abi_fm_filter_permits(const char *cfg_json, const char *ip);
 
+extern char *crust_abi_noise_exp_json(const char *expr, uint32_t count, uint32_t now);
 extern char *crust_abi_obfs_new(const char *kind, const char *password, uint16_t min, uint16_t max);
 extern char *crust_abi_obfs_free(uint64_t handle);
 extern char *crust_abi_obfs_seal(uint64_t handle, const char *payload_hex);
@@ -244,6 +245,16 @@ func FilterPermits(cfg, ip string) Reply {
 	c, i := cs(cfg), cs(ip)
 	defer free(c, i)
 	return take(C.crust_abi_fm_filter_permits(c, i))
+}
+
+// --- noise exp ---
+
+// NoiseExp parses a noise `exp` expression and expands it `count` times
+// (one counter from 1, clock fixed at `now`).
+func NoiseExp(expr string, count, now uint32) Reply {
+	e := cs(expr)
+	defer free(e)
+	return take(C.crust_abi_noise_exp_json(e, C.uint32_t(count), C.uint32_t(now)))
 }
 
 // --- Salamander / Gecko ---
