@@ -347,6 +347,12 @@ func newTCPRig(t testing.TB, list []maskSpec, client bool) *tcpRig {
 			return &fakeListener{ch: ch, addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 443}}, nil
 		}, nil, nil)
 	r := &tcpRig{t: t, raw: b, wake: make(chan struct{}, 1), wq: make(chan []byte, 8192)}
+	// The pump runs before the Go stack is built: a mask that writes at dial
+	// time (proxy-protocol) blocks on the synchronous pipe until it is read.
+	_ = r.raw.SetDeadline(time.Now().Add(20 * time.Second))
+	go r.pump()
+	go r.writer()
+	t.Cleanup(func() { _ = pa.Close(); _ = b.Close(); close(r.wq) })
 	var err error
 	if client {
 		r.goC, err = fm.DialTCP(context.Background(), net.TCPDestination(net.ParseAddress("192.0.2.1"), 443))
@@ -359,12 +365,7 @@ func newTCPRig(t testing.TB, list []maskSpec, client bool) *tcpRig {
 	if err != nil {
 		t.Fatalf("xray tcp finalmask stack %v: %v", list, err)
 	}
-	deadline := time.Now().Add(20 * time.Second)
-	_ = r.goC.SetDeadline(deadline)
-	_ = r.raw.SetDeadline(deadline)
-	go r.pump()
-	go r.writer()
-	t.Cleanup(func() { _ = pa.Close(); _ = b.Close(); close(r.wq) })
+	_ = r.goC.SetDeadline(time.Now().Add(20 * time.Second))
 	return r
 }
 
