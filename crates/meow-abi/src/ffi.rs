@@ -171,7 +171,8 @@ pub unsafe extern "C" fn crust_abi_fm_tcp_pair_json(
 /// Stateless seal of one datagram through the `udp` layer list in `cfg_json`
 /// (a fresh pipe per call, so per-datagram counters start at their first
 /// value). `client` is non-zero for the client end. Returns
-/// `{noiseHex:[...], wireHex}`.
+/// `{beforeHex:[...] (= noiseHex), wireHex}`: the datagrams sent ahead of
+/// `wireHex` (noise, a standalone header-custom handshake request).
 ///
 /// # Safety
 /// All string arguments must be valid NUL-terminated strings.
@@ -192,7 +193,9 @@ pub unsafe extern "C" fn crust_abi_fm_udp_seal(
     })
 }
 
-/// Stateless open of one datagram from `peer`: `{dropped, payloadHex}`.
+/// Stateless open of one datagram from `peer`: `{dropped, consumed,
+/// payloadHex, repliesHex}` (`consumed`: a standalone header-custom handshake
+/// datagram, `repliesHex` the datagrams to send back to `peer`).
 ///
 /// # Safety
 /// All string arguments must be valid NUL-terminated strings.
@@ -251,6 +254,19 @@ pub unsafe extern "C" fn crust_abi_fm_udp_pipe_open(
             arg(datagram_hex, "datagram_hex")?,
         )
     })
+}
+
+/// Sets the local socket address (`ip:port`) of a pipe, for the `local_*` /
+/// `dst_*` metadata of `header-custom` transforms.
+///
+/// # Safety
+/// `local` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crust_abi_fm_udp_pipe_set_local(
+    handle: u64,
+    local: *const c_char,
+) -> *mut c_char {
+    run(|| unsafe { udp::udp_set_local(handle, arg(local, "local")?) })
 }
 
 #[unsafe(no_mangle)]

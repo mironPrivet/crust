@@ -56,6 +56,7 @@ extern char *crust_abi_fm_udp_open(const char *cfg_json, int32_t client, const c
 extern char *crust_abi_fm_udp_pipe_new(const char *cfg_json, int32_t client);
 extern char *crust_abi_fm_udp_pipe_seal(uint64_t handle, const char *peer, const char *payload_hex);
 extern char *crust_abi_fm_udp_pipe_open(uint64_t handle, const char *peer, const char *datagram_hex);
+extern char *crust_abi_fm_udp_pipe_set_local(uint64_t handle, const char *local);
 extern char *crust_abi_fm_udp_pipe_free(uint64_t handle);
 extern char *crust_abi_fm_filter_permits(const char *cfg_json, const char *ip);
 
@@ -228,6 +229,13 @@ func UDPPipeOpen(h uint64, peer string, wire []byte) Reply {
 	p, x := cs(peer), cs(hex.EncodeToString(wire))
 	defer free(p, x)
 	return take(C.crust_abi_fm_udp_pipe_open(C.uint64_t(h), p, x))
+}
+
+// UDPPipeSetLocal sets the pipe's local address (header-custom metadata).
+func UDPPipeSetLocal(h uint64, local string) Reply {
+	l := cs(local)
+	defer free(l)
+	return take(C.crust_abi_fm_udp_pipe_set_local(C.uint64_t(h), l))
 }
 
 func UDPPipeFree(h uint64) Reply { return take(C.crust_abi_fm_udp_pipe_free(C.uint64_t(h))) }

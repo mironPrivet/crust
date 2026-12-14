@@ -44,6 +44,6 @@ pub mod api {
         pair_script, tcp_closed, tcp_free, tcp_new, tcp_preamble, tcp_read, tcp_set_addrs, tcp_write,
     };
     pub use crate::udp::{
-        filter_permits, udp_free, udp_new, udp_open, udp_open_once, udp_seal, udp_seal_once,
+        filter_permits, udp_free, udp_new, udp_open, udp_open_once, udp_seal, udp_seal_once, udp_set_local,
     };
 }

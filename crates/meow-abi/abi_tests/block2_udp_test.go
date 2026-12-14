@@ -357,37 +357,8 @@ func TestUDPHeaderCustomCaptureReuse(t *testing.T) {
 	}
 }
 
-// Go's header-custom `mode: standalone` is a request/response handshake and
-// then raw datagrams; the Rust layer accepts the setting but frames every
-// datagram with the prefix like `prefix` mode. Record, do not hide, the gap.
-func TestUDPHeaderCustomStandaloneIsNotGoWire(t *testing.T) {
-	list := ms(custom(
-		[]any{map[string]any{"type": "hex", "packet": "aabbccdd"}},
-		[]any{map[string]any{"type": "hex", "packet": "11223344"}},
-		"standalone",
-	))
-	_, wire := rustSeal(t, list, true, serverAddr, []byte("x"))
-	gc := newGoUDP(t, list, true, serverAddr)
-	defer gc.Close()
-	// Go's first WriteTo blocks on the handshake reply, so give it one.
-	go func() {
-		for d := range gc.mem.out {
-			if bytes.Equal(d.data, []byte{0xaa, 0xbb, 0xcc, 0xdd}) {
-				gc.mem.in <- datagram{[]byte{0x11, 0x22, 0x33, 0x44}, udpAddr(serverAddr)}
-				return
-			}
-		}
-	}()
-	if _, err := gc.conn.WriteTo([]byte("x"), udpAddr(serverAddr)); err != nil {
-		t.Fatalf("go standalone write: %v", err)
-	}
-	goData := <-gc.mem.out
-	if bytes.Equal(wire, goData.data) {
-		t.Fatalf("rust standalone now matches Go's raw datagram; remove this known-gap test")
-	}
-	t.Skipf("KNOWN GAP: header-custom udp mode=standalone is not Go-wire-compatible: "+
-		"rust sends %x (prefix framing every datagram), Go does a one-off handshake then sends %x", wire, goData.data)
-}
+// header-custom `mode: standalone` (handshake request/reply, then raw
+// datagrams) is covered against Go in udp_hc_test.go.
 
 // noise: the datagrams sent ahead of the first real one.
 func TestUDPNoiseInterop(t *testing.T) {

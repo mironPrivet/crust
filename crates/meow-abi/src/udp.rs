@@ -17,7 +17,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::LazyLock;
 
-use meow_transport::finalmask::{compile_udp, UdpLayers};
+use meow_transport::finalmask::{compile_udp, UdpLayer, UdpLayers};
 use serde_json::json;
 
 use crate::json::{from_hex, mask_list, ok, parse, Reply};
@@ -43,6 +43,20 @@ pub fn udp_new(cfg_json: &str, client: bool) -> Reply {
     ok(json!({ "handle": handle, "layers": count }))
 }
 
+/// The local socket address of a pipe, for the `local_*` / `dst_*` metadata of
+/// `header-custom` transforms (Go's `PacketConn.LocalAddr()`).
+pub fn udp_set_local(handle: u64, local: &str) -> Reply {
+    let local = parse_peer(local)?;
+    PIPES.with(handle, |l| {
+        for layer in &mut l.layers {
+            if let UdpLayer::HeaderCustom(h) = layer {
+                h.set_local_addr(Some(local));
+            }
+        }
+    })?;
+    ok(json!({}))
+}
+
 pub fn udp_free(handle: u64) -> Reply {
     ok(json!({ "freed": PIPES.remove(handle) }))
 }
@@ -51,8 +65,13 @@ fn seal_with(layers: &UdpLayers, peer: &str, payload_hex: &str) -> Reply {
     let peer = parse_peer(peer)?;
     let payload = from_hex(payload_hex, "payload")?;
     let (noise, wire) = layers.seal(peer, &payload).map_err(|e| e.to_string())?;
+    let before: Vec<String> = noise.iter().map(hex::encode).collect();
+    // `noiseHex` is the historical name; `beforeHex` is the same list: every
+    // datagram that goes out ahead of `wireHex` (noise packets and the
+    // handshake request of a standalone header-custom client).
     ok(json!({
-        "noiseHex": noise.iter().map(hex::encode).collect::<Vec<_>>(),
+        "noiseHex": before,
+        "beforeHex": before,
         "wireHex": hex::encode(wire),
     }))
 }
@@ -60,9 +79,25 @@ fn seal_with(layers: &UdpLayers, peer: &str, payload_hex: &str) -> Reply {
 fn open_with(layers: &UdpLayers, peer: &str, wire_hex: &str) -> Reply {
     let peer = parse_peer(peer)?;
     let wire = from_hex(wire_hex, "datagram")?;
-    match layers.open(peer, &wire) {
-        Some(payload) => ok(json!({ "dropped": false, "payloadHex": hex::encode(payload) })),
-        None => ok(json!({ "dropped": true, "payloadHex": "" })),
+    // `dropped`: no payload came out (a malformed datagram, or one a layer
+    // consumed). `consumed`: a standalone header-custom handshake datagram,
+    // whose answer is in `repliesHex` (to send back to `peer`).
+    match layers.open_with_replies(peer, &wire) {
+        None => ok(json!({
+            "dropped": true, "consumed": false, "payloadHex": "", "repliesHex": Vec::<String>::new(),
+        })),
+        Some(opened) => {
+            let replies: Vec<String> = opened.replies.iter().map(hex::encode).collect();
+            match opened.payload {
+                Some(payload) => ok(json!({
+                    "dropped": false, "consumed": false,
+                    "payloadHex": hex::encode(payload), "repliesHex": replies,
+                })),
+                None => ok(json!({
+                    "dropped": true, "consumed": true, "payloadHex": "", "repliesHex": replies,
+                })),
+            }
+        }
     }
 }
 
