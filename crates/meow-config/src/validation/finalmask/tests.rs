@@ -74,8 +74,8 @@ fn block_shape_table() {
             "finalmask: {tcp: [{type: nope}]}\n",
             Some("unknown config id: nope"),
         ),
-        ("finalmask: {tcp: [{type: Fragment}]}\n", Some("lower case")),
-        ("finalmask: {tcp: [{type: ' noise'}]}\n", Some("lower case")),
+        ("finalmask: {tcp: [{type: Fragment}]}\n", None),
+        ("finalmask: {tcp: [{type: ' noise'}]}\n", Some("surrounding spaces")),
         (
             "finalmask: {quic-params: {}}\n",
             Some("did you mean 'quicParams'"),

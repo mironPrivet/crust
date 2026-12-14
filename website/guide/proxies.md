@@ -523,7 +523,7 @@ proxies:
 
 `tcp:` and `udp:` are lists of `{type, settings}` entries (`settings` is
 optional). `quicParams:` is a mapping. These three are the only keys.
-`type` is written lower case, exactly as below.
+`type` is matched without regard to case, as in Xray (`noise`, `Noise` and `NOISE` are the same); padding spaces are an error.
 
 ### Which outbounds take it
 

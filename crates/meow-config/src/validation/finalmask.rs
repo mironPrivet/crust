@@ -113,20 +113,19 @@ fn vless_carrier(config: &HashMap<String, Value>) -> Carrier {
     c
 }
 
-/// The `type` of every entry must be spelled exactly as the compilers look it
-/// up (lower case, no padding): `validate_masks` folds case like Go does, but
-/// crust's mask compilers match the literal string, so `Noise` would pass the
-/// list check and then fail (or, for `fragment`, be skipped) at build time.
+/// The `type` of every entry must carry no padding: Xray lowercases it when it
+/// loads a mask (so `Noise` and `FRAGMENT` are fine, and crust's compilers fold
+/// case the same way), but a leading or trailing space is no mask name.
 fn check_type_spelling(list: &str, items: &[Value]) -> Result<(), String> {
     for (i, item) in items.iter().enumerate() {
         let Some(kind) = item.get("type").and_then(Value::as_str) else {
             continue;
         };
-        if kind != kind.trim().to_ascii_lowercase() {
+        if kind != kind.trim() {
             return Err(format!(
-                "finalmask.{list}[{i}] ({kind}): type must be written lower case without \
+                "finalmask.{list}[{i}] ({kind}): type must be written without \
                  surrounding spaces, e.g. '{}'",
-                kind.trim().to_ascii_lowercase()
+                kind.trim()
             ));
         }
     }
