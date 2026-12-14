@@ -12,6 +12,7 @@ import (
 	"io"
 	gonet "net"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/infra/conf"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"google.golang.org/protobuf/proto"
 )
 
 // A mask list entry as it appears in the config: {"type":..., "settings":...}.
@@ -479,4 +481,36 @@ func tryWrapUDP(t testing.TB, list []maskSpec) (net.PacketConn, error) {
 		return nil, err
 	}
 	return c.(*net.PacketConnWrapper).PacketConn, nil
+}
+
+// ---------------------------------------------------------------- list rules
+
+type finalmaskTCP = finalmask.TCPMask
+type finalmaskUDP = finalmask.UDPMask
+
+func serialInstance(msg any) (any, error) {
+	return serial.ToTypedMessage(msg.(proto.Message)).GetInstance()
+}
+
+func containsFold(s, sub string) bool {
+	return strings.Contains(strings.ToLower(s), strings.ToLower(sub))
+}
+
+// listRig is a FinalMask over an in-memory UDP socket, only for the config
+// rules (position checks and what wrapping refuses).
+type listRig struct{ fm *finalmask.FinalMask }
+
+func newFinalMask(tcp []finalmask.TCPMask, udp []finalmask.UDPMask, mem *memPacketConn) *listRig {
+	peer := udpAddr("192.0.2.1:4433")
+	return &listRig{fm: finalmask.NewFinalMask(tcp, udp, nil, nil,
+		func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) { return mem, peer, nil },
+		func(context.Context, net.Addr) (net.PacketConn, error) { return mem, nil })}
+}
+
+func (r *listRig) dial() (net.Conn, error) {
+	return r.fm.DialUDP(context.Background(), net.UDPDestination(net.ParseAddress("192.0.2.1"), 4433))
+}
+
+func (r *listRig) listen() (net.PacketConn, error) {
+	return r.fm.ListenPacket(context.Background(), &net.UDPAddr{IP: net.ParseIP("0.0.0.0"), Port: 4433})
 }
