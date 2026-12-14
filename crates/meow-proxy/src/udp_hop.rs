@@ -253,3 +253,122 @@ impl HopSocket {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn settings(v: serde_json::Value) -> UdpHopSettings {
+        UdpHopSettings::from_value(&v).unwrap()
+    }
+
+    /// A scripted RNG: yields `values` in order, then 0.
+    fn script(values: &[u64]) -> impl FnMut() -> u64 + '_ {
+        let mut it = values.iter().copied();
+        move || it.next().unwrap_or(0)
+    }
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn interval_is_drawn_from_the_range_and_gates_rotation() {
+        let t0 = Instant::now();
+        let cfg = settings(json!({"mode": "intervalLocal", "interval": "5-10"}));
+        // First interval: 5 + 3 % 6 = 8 s.
+        let mut rng = script(&[3, 9]);
+        let mut hop = Schedule::new(cfg, addr("203.0.113.1:443"), t0, &mut rng);
+        assert_eq!(hop.deadline(), Some(t0 + Duration::from_secs(8)));
+        assert!(!hop.is_due(t0 + Duration::from_millis(7_999)));
+        assert!(hop.rotate(t0 + Duration::from_secs(7), &mut rng).is_none());
+        // Due: rotates the local socket only, next draw 5 + 9 % 6 = 8.
+        let now = t0 + Duration::from_secs(8);
+        let r = hop.rotate(now, &mut script(&[9])).expect("due");
+        assert_eq!(r, Rotation { local: true, remote: None });
+        assert_eq!(hop.deadline(), Some(now + Duration::from_secs(8)));
+        assert_eq!(hop.remote(), addr("203.0.113.1:443"));
+    }
+
+    #[test]
+    fn interval_remote_picks_ports_in_list_order() {
+        let t0 = Instant::now();
+        let cfg = settings(json!({
+            "mode": "intervalRemote", "interval": 5, "remotePorts": "20000-20002,443"
+        }));
+        // PortList::ports() is [20000, 20001, 20002, 443]; draws pick 2 then 3.
+        let mut hop = Schedule::new(
+            cfg,
+            addr("203.0.113.1:8443"),
+            t0,
+            &mut script(&[2, 0, 0, 0, 0]),
+        );
+        assert_eq!(hop.remote(), addr("203.0.113.1:20002"));
+        let now = t0 + Duration::from_secs(5);
+        let r = hop.rotate(now, &mut script(&[3, 0, 0, 0, 0])).unwrap();
+        assert!(!r.local);
+        assert_eq!(r.remote, Some(addr("203.0.113.1:443")));
+        assert_eq!(hop.remote().port(), 443);
+    }
+
+    #[test]
+    fn per_conn_remote_picks_once_and_never_rotates() {
+        let t0 = Instant::now();
+        let cfg = settings(json!({
+            "mode": "perConnRemote", "remotePorts": "30000-30009"
+        }));
+        let mut hop = Schedule::new(cfg, addr("203.0.113.1:443"), t0, &mut script(&[4]));
+        assert_eq!(hop.remote(), addr("203.0.113.1:30004"));
+        assert_eq!(hop.deadline(), None);
+        assert!(hop
+            .rotate(t0 + Duration::from_secs(3600), &mut script(&[7]))
+            .is_none());
+        assert_eq!(hop.remote().port(), 30004);
+    }
+
+    #[test]
+    fn remote_ips_pick_inside_the_prefix_and_keep_the_family() {
+        let t0 = Instant::now();
+        let cfg = settings(json!({
+            "mode": "perConnRemote", "remoteIPs": ["198.51.100.0/24", "2001:db8::/32"]
+        }));
+        // select 0 -> the /24; host bits from the last draw (0x2a).
+        let hop = Schedule::new(cfg.clone(), addr("203.0.113.1:443"), t0, &mut script(&[0, 0, 0, 0x2a]));
+        assert_eq!(hop.remote(), addr("198.51.100.42:443"));
+        // select 1 -> the v6 prefix, unusable over a v4 socket: dialled IP stays.
+        let hop = Schedule::new(cfg, addr("203.0.113.1:443"), t0, &mut script(&[0, 1, 0, 1]));
+        assert_eq!(hop.remote().ip(), addr("203.0.113.1:1").ip());
+    }
+
+    #[test]
+    fn replies_from_the_hop_set_map_back_to_the_dialled_address() {
+        let t0 = Instant::now();
+        let canonical = addr("203.0.113.1:443");
+        let cfg = settings(json!({
+            "mode": "intervalRemote", "interval": 5, "remotePorts": "20000-20010"
+        }));
+        let hop = Schedule::new(cfg, canonical, t0, &mut script(&[0]));
+        assert_eq!(hop.normalize_source(addr("203.0.113.1:20005")), canonical);
+        assert_eq!(hop.normalize_source(addr("203.0.113.1:443")), canonical);
+        // Another host, or a port outside the set, is passed through.
+        assert_eq!(hop.normalize_source(addr("198.51.100.9:20005")), addr("198.51.100.9:20005"));
+        assert_eq!(hop.normalize_source(addr("203.0.113.1:9999")), addr("203.0.113.1:9999"));
+        // intervalLocal never rewrites sources.
+        let local = Schedule::new(
+            settings(json!({"mode": "intervalLocal", "interval": 5})),
+            canonical,
+            t0,
+            &mut script(&[0]),
+        );
+        assert_eq!(local.normalize_source(addr("203.0.113.1:20005")), addr("203.0.113.1:20005"));
+    }
+
+    #[test]
+    fn interval_below_five_seconds_is_rejected() {
+        let e = UdpHopSettings::from_value(&json!({"mode": "intervalLocal", "interval": 4}));
+        assert!(e.unwrap_err().contains("at least 5"));
+        let e = UdpHopSettings::from_value(&json!({"mode": "bogus", "interval": 5}));
+        assert!(e.is_err());
+    }
+}

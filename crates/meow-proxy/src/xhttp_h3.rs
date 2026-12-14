@@ -384,6 +384,16 @@ fn build_quiche_config(
     Ok(qcfg)
 }
 
+/// The client config as a test sees it (the builder is private).
+#[cfg(test)]
+pub(crate) fn quiche_config_for_test(
+    skip_cert_verify: bool,
+    profile: Option<xcommon::quic_fingerprint::QuicProfile>,
+    knobs: &QuicKnobs,
+) -> quiche::Config {
+    build_quiche_config(skip_cert_verify, profile, knobs).expect("quiche config")
+}
+
 fn http_request_to_h3_headers(req: &http::Request<()>) -> Vec<h3::Header> {
     let uri = req.uri();
     let scheme = uri.scheme_str().unwrap_or("https");
@@ -1081,6 +1091,20 @@ mod tests {
 
     /// Spawn a minimal loopback quiche HTTP/3 echo server on `127.0.0.1:0`.
     async fn spawn_h3_echo_server() -> SocketAddr {
+        spawn_h3_echo_server_with(None, quiche::CongestionControlAlgorithm::CUBIC)
+            .await
+            .0
+    }
+
+    /// The echo server behind `obfs` (the server's view of salamander /
+    /// Gecko), also counting the datagrams it received from distinct
+    /// sources, so a test can see `udphop` change the client's port.
+    async fn spawn_h3_echo_server_with(
+        mut obfs: Option<Obfs>,
+        _cc: quiche::CongestionControlAlgorithm,
+    ) -> (SocketAddr, Arc<std::sync::Mutex<Vec<SocketAddr>>>) {
+        let sources: Arc<std::sync::Mutex<Vec<SocketAddr>>> = Default::default();
+        let seen = Arc::clone(&sources);
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert_pem = cert.cert.pem();
         let key_pem = cert.key_pair.serialize_pem();
@@ -1123,10 +1147,23 @@ mod tests {
                 tokio::select! {
                     recv = socket.recv_from(&mut buf) => {
                         let Ok((len, from)) = recv else { break };
+                        {
+                            let mut seen = seen.lock().unwrap();
+                            if !seen.contains(&from) {
+                                seen.push(from);
+                            }
+                        }
+                        let mut pkt: Vec<u8> = match obfs.as_mut() {
+                            Some(o) => match o.decode(&buf[..len], from) {
+                                Some(p) => p,
+                                None => continue,
+                            },
+                            None => buf[..len].to_vec(),
+                        };
                         let is_new_initial = conn.is_none()
                             || (from != peer
                                 && quiche::Header::from_slice(
-                                    &mut buf[..len],
+                                    &mut pkt,
                                     quiche::MAX_CONN_ID_LEN,
                                 )
                                 .is_ok_and(|h| h.ty == quiche::Type::Initial));
@@ -1137,7 +1174,7 @@ mod tests {
                         }
                         peer = from;
                         let c = conn.as_mut().unwrap();
-                        let _ = c.recv(&mut buf[..len], quiche::RecvInfo { from, to: addr });
+                        let _ = c.recv(&mut pkt, quiche::RecvInfo { from, to: addr });
                     }
                     () = tokio::time::sleep(Duration::from_millis(5)) => {
                         if let Some(c) = conn.as_mut() {
@@ -1179,13 +1216,22 @@ mod tests {
                         }
                     }
                     while let Ok((n, _)) = c.send(&mut out) {
-                        let _ = socket.send_to(&out[..n], peer).await;
+                        match obfs.as_mut() {
+                            Some(o) => {
+                                for d in o.encode(&out[..n]).datagrams() {
+                                    let _ = socket.send_to(d, peer).await;
+                                }
+                            }
+                            None => {
+                                let _ = socket.send_to(&out[..n], peer).await;
+                            }
+                        }
                     }
                 }
             }
         });
 
-        addr
+        (addr, sources)
     }
 
     #[tokio::test]
@@ -1257,5 +1303,100 @@ mod tests {
         s2.read_to_end(&mut r2).await.unwrap();
         assert_eq!(r2, b"after-reset");
         assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    fn test_endpoint(addr: SocketAddr) -> XhttpH3Endpoint {
+        XhttpH3Endpoint::new(
+            addr.ip().to_string(),
+            addr.port(),
+            "localhost".into(),
+            true,
+            XhttpConfig {
+                path: "/xhttp".into(),
+                hosts: vec!["localhost".into()],
+                scheme: "https".into(),
+                mode: "stream-one".into(),
+                h3: true,
+                ..Default::default()
+            },
+            Arc::new(DirectDialer),
+        )
+    }
+
+    async fn echo_once(endpoint: &XhttpH3Endpoint, payload: &[u8]) {
+        let mut stream = tokio::time::timeout(Duration::from_secs(10), endpoint.open_stream())
+            .await
+            .expect("h3 handshake in time")
+            .expect("h3 stream");
+        stream.write_all(payload).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+    }
+
+    #[tokio::test]
+    async fn salamander_over_xhttp_h3_loopback_roundtrip() {
+        let obfs = UdpObfs {
+            password: "salamander-secret".into(),
+            gecko: None,
+        };
+        let server = Obfs::new(&obfs.to_config().unwrap());
+        let (addr, _) =
+            spawn_h3_echo_server_with(Some(server), quiche::CongestionControlAlgorithm::CUBIC)
+                .await;
+        let endpoint = test_endpoint(addr).with_obfs(Some(obfs));
+        echo_once(&endpoint, b"through-salamander").await;
+    }
+
+    /// Without the server speaking salamander the handshake cannot complete:
+    /// proves the client really wraps its datagrams.
+    #[tokio::test]
+    async fn salamander_client_is_not_plain_quic() {
+        let addr = spawn_h3_echo_server().await;
+        let endpoint = test_endpoint(addr).with_obfs(Some(UdpObfs {
+            password: "salamander-secret".into(),
+            gecko: None,
+        }));
+        let res = tokio::time::timeout(Duration::from_secs(12), endpoint.open_stream()).await;
+        assert!(matches!(res, Ok(Err(_)) | Err(_)), "plain server must not answer");
+    }
+
+    #[tokio::test]
+    async fn gecko_over_xhttp_h3_loopback_roundtrip() {
+        let obfs = UdpObfs {
+            password: "gecko-secret".into(),
+            gecko: Some((600, 1200)),
+        };
+        let server = Obfs::new(&obfs.to_config().unwrap());
+        let (addr, _) =
+            spawn_h3_echo_server_with(Some(server), quiche::CongestionControlAlgorithm::CUBIC)
+                .await;
+        let endpoint = test_endpoint(addr).with_obfs(Some(obfs));
+        echo_once(&endpoint, b"through-gecko").await;
+    }
+
+    /// `intervalLocal`: the server sees the client from a second source port
+    /// while the same QUIC connection keeps working (a NAT rebind to it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn udphop_interval_local_changes_the_client_port() {
+        let (addr, sources) =
+            spawn_h3_echo_server_with(None, quiche::CongestionControlAlgorithm::CUBIC).await;
+        let hop = UdpHopSettings::from_value(&serde_json::json!({
+            "mode": "intervalLocal", "interval": 5
+        }))
+        .unwrap();
+        let endpoint = test_endpoint(addr).with_udphop(Some(hop));
+        echo_once(&endpoint, b"before-hop").await;
+        let first = sources.lock().unwrap().len();
+        assert_eq!(first, 1);
+        // The interval is at least 5 s (Xray's floor); wait it out.
+        tokio::time::sleep(Duration::from_millis(5600)).await;
+        echo_once(&endpoint, b"after-hop").await;
+        assert!(
+            sources.lock().unwrap().len() >= 2,
+            "server never saw a second client port: {:?}",
+            sources.lock().unwrap()
+        );
     }
 }

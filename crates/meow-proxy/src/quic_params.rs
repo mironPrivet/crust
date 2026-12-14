@@ -229,3 +229,253 @@ impl UdpObfs {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn params(v: serde_json::Value) -> Result<QuicParams, String> {
+        QuicParams::from_value(&v)
+    }
+
+    fn knobs(v: serde_json::Value, t: QuicTransport) -> Result<QuicKnobs, String> {
+        QuicKnobs::from_params(&params(v)?, t)
+    }
+
+    #[test]
+    fn rejects_invalid_values() {
+        // (json, message fragment). Xray's own limits, via xcommon.
+        let cases = [
+            (json!({"maxIdleTimeout": 3}), "MaxIdleTimeout"),
+            (json!({"maxIdleTimeout": 121}), "MaxIdleTimeout"),
+            (json!({"keepAlivePeriod": 1}), "KeepAlivePeriod"),
+            (json!({"keepAlivePeriod": 61}), "KeepAlivePeriod"),
+            (json!({"brutalUp": "1 kbps"}), "BrutalUp"),
+            (json!({"brutalDown": "100 kbps"}), "BrutalDown"),
+            (json!({"congestion": "cubic"}), "unknown congestion"),
+            (json!({"congestion": "force-brutal"}), "requires up"),
+            (json!({"bbrProfile": "wild"}), "bbr profile"),
+            (json!({"initStreamReceiveWindow": 100}), "16384"),
+            (json!({"maxIncomingStreams": 3}), "MaxIncomingStreams"),
+        ];
+        for (value, want) in cases {
+            let err = params(value.clone()).unwrap_err();
+            assert!(err.contains(want), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn brutal_is_refused_over_xhttp_h3_only() {
+        let v = json!({"congestion": "brutal"});
+        assert!(knobs(v.clone(), QuicTransport::XhttpH3).is_err());
+        assert_eq!(
+            knobs(v, QuicTransport::Hysteria).unwrap().congestion,
+            Some(Congestion::Brutal)
+        );
+    }
+
+    #[test]
+    fn knobs_map_each_field() {
+        let k = knobs(
+            json!({
+                "congestion": "force-brutal", "brutalUp": "80 mbps", "brutalDown": "40 mbps",
+                "initStreamReceiveWindow": 1_048_576, "maxStreamReceiveWindow": 2_097_152,
+                "initConnectionReceiveWindow": 4_194_304, "maxConnectionReceiveWindow": 8_388_608,
+                "maxIdleTimeout": 20, "keepAlivePeriod": 5,
+                "disablePathMTUDiscovery": true, "disableChromeParrot": true,
+            }),
+            QuicTransport::XhttpH3,
+        )
+        .unwrap();
+        assert_eq!(k.congestion, Some(Congestion::ForceBrutal));
+        // Decimal bits -> bytes/s (Go): 80 Mbit/s = 10_000_000 B/s.
+        assert_eq!(k.rate_cap_bytes, Some(10_000_000));
+        assert_eq!(k.max_pacing_mbps(), Some(80));
+        assert_eq!(k.brutal_down, Some(5_000_000));
+        assert_eq!(
+            (k.init_stream_window, k.max_stream_window),
+            (Some(1_048_576), Some(2_097_152))
+        );
+        assert_eq!(
+            (k.init_conn_window, k.max_conn_window),
+            (Some(4_194_304), Some(8_388_608))
+        );
+        assert_eq!((k.max_idle_secs, k.keep_alive_secs), (Some(20), Some(5)));
+        assert_eq!(k.discover_pmtu, Some(false));
+        assert!(k.no_chrome_parrot);
+    }
+
+    #[test]
+    fn unset_fields_leave_crust_defaults() {
+        let k = knobs(json!({}), QuicTransport::Hysteria).unwrap();
+        assert!(k.is_empty());
+        // Hysteria's default `brutal` is not an explicit choice.
+        assert_eq!(k.congestion, None);
+    }
+
+    #[test]
+    fn brutal_rate_applies_to_force_brutal_only() {
+        let rate = |c: &str| {
+            knobs(
+                json!({"congestion": c, "brutalUp": "8 mbps"}),
+                QuicTransport::Hysteria,
+            )
+            .unwrap()
+            .rate_cap_bytes
+        };
+        assert_eq!(rate("force-brutal"), Some(1_000_000));
+        assert_eq!(rate("brutal"), None);
+        assert_eq!(rate("bbr"), None);
+        assert_eq!(rate("reno"), None);
+    }
+
+    #[test]
+    fn keep_alive_fits_inside_a_short_idle_timeout() {
+        let mut k = knobs(json!({"maxIdleTimeout": 8}), QuicTransport::XhttpH3).unwrap();
+        k.fit_keep_alive();
+        assert_eq!(k.keep_alive_secs, Some(4));
+        let mut k = knobs(json!({"maxIdleTimeout": 120}), QuicTransport::XhttpH3).unwrap();
+        k.fit_keep_alive();
+        assert_eq!(k.keep_alive_secs, Some(10));
+        // An explicit keep-alive is never overridden.
+        let mut k = knobs(
+            json!({"maxIdleTimeout": 8, "keepAlivePeriod": 7}),
+            QuicTransport::XhttpH3,
+        )
+        .unwrap();
+        k.fit_keep_alive();
+        assert_eq!(k.keep_alive_secs, Some(7));
+    }
+
+    #[test]
+    fn unsupported_fields_are_listed_by_xray_name() {
+        let p = params(json!({
+            "bbrProfile": "aggressive", "brutalDisableLossCompensation": true,
+            "maxIncomingStreams": 64, "disableStatelessReset": true,
+            "debug": true, "disableGSO": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            unsupported_fields(&p),
+            [
+                "bbrProfile",
+                "brutalDisableLossCompensation",
+                "maxIncomingStreams",
+                "disableStatelessReset"
+            ]
+        );
+        assert!(unsupported_fields(&QuicParams::default()).is_empty());
+    }
+
+    #[test]
+    fn udp_obfs_gecko_sizes_are_validated() {
+        let ok = UdpObfs {
+            password: "pw-pw".into(),
+            gecko: Some((600, 1200)),
+        };
+        assert!(matches!(
+            ok.to_config().unwrap(),
+            crate::hysteria2::ObfsConfig::Gecko {
+                min_packet_size: 600,
+                max_packet_size: 1200,
+                ..
+            }
+        ));
+        let bad = UdpObfs {
+            gecko: Some((1500, 1200)),
+            ..ok.clone()
+        };
+        assert!(bad.to_config().is_err());
+        let plain = UdpObfs { gecko: None, ..ok };
+        assert!(matches!(
+            plain.to_config().unwrap(),
+            crate::hysteria2::ObfsConfig::Salamander { .. }
+        ));
+    }
+
+    /// In-memory QUIC handshake of `client_cfg` against a plain quiche server;
+    /// returns the transport parameters the server saw from the client.
+    fn handshake_params(mut client_cfg: quiche::Config) -> quiche::TransportParams {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (c, k) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+        std::fs::write(&c, cert.cert.pem()).unwrap();
+        std::fs::write(&k, cert.key_pair.serialize_pem()).unwrap();
+        let mut server_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        server_cfg.load_cert_chain_from_pem_file(c.to_str().unwrap()).unwrap();
+        server_cfg.load_priv_key_from_pem_file(k.to_str().unwrap()).unwrap();
+        server_cfg.set_application_protos(&[b"h3"]).unwrap();
+        server_cfg.set_initial_max_data(1 << 20);
+        server_cfg.set_initial_max_streams_bidi(16);
+        server_cfg.set_initial_max_stream_data_bidi_remote(1 << 16);
+        server_cfg.enable_dgram(true, 16, 16);
+
+        let (ca, sa): (std::net::SocketAddr, std::net::SocketAddr) =
+            ("127.0.0.1:1111".parse().unwrap(), "127.0.0.1:2222".parse().unwrap());
+        let scid = quiche::ConnectionId::from_ref(&[1u8; quiche::MAX_CONN_ID_LEN]);
+        let mut client =
+            quiche::connect(Some("localhost"), &scid, ca, sa, &mut client_cfg).unwrap();
+        let sscid = quiche::ConnectionId::from_ref(&[2u8; quiche::MAX_CONN_ID_LEN]);
+        let mut server = quiche::accept(&sscid, None, sa, ca, &mut server_cfg).unwrap();
+        let mut buf = vec![0u8; 65535];
+        for _ in 0..50 {
+            while let Ok((n, _)) = client.send(&mut buf) {
+                let _ = server.recv(&mut buf[..n], quiche::RecvInfo { from: ca, to: sa });
+            }
+            while let Ok((n, _)) = server.send(&mut buf) {
+                let _ = client.recv(&mut buf[..n], quiche::RecvInfo { from: sa, to: ca });
+            }
+            if server.is_established() && client.is_established() {
+                break;
+            }
+        }
+        assert!(server.is_established(), "in-memory handshake did not finish");
+        server.peer_transport_params().cloned().expect("client params")
+    }
+
+    #[test]
+    fn xhttp_h3_quiche_config_carries_quic_params() {
+        let k = knobs(
+            json!({
+                "maxIdleTimeout": 20, "initConnectionReceiveWindow": 3_000_000,
+                "initStreamReceiveWindow": 700_000, "congestion": "reno",
+                "disableChromeParrot": true,
+            }),
+            QuicTransport::XhttpH3,
+        )
+        .unwrap();
+        assert_eq!(k.cc_algorithm(), quiche::CongestionControlAlgorithm::Reno);
+        let cfg = crate::xhttp_h3::quiche_config_for_test(true, None, &k);
+        let seen = handshake_params(cfg);
+        assert_eq!(seen.max_idle_timeout, 20_000);
+        assert_eq!(seen.initial_max_data, 3_000_000);
+        assert_eq!(seen.initial_max_stream_data_bidi_local, 700_000);
+        // Untouched fields keep the XHTTP/3 defaults.
+        assert_eq!(seen.initial_max_streams_bidi, 128);
+    }
+
+    #[test]
+    fn hysteria2_quiche_config_carries_quic_params() {
+        let mut quic = knobs(
+            json!({"maxIdleTimeout": 12, "disablePathMTUDiscovery": true}),
+            QuicTransport::Hysteria,
+        )
+        .unwrap();
+        quic.fit_keep_alive();
+        let cfg = crate::hysteria2::Config {
+            insecure: true,
+            quic,
+            ..Default::default()
+        };
+        let seen = handshake_params(crate::hysteria2::tls::build_quiche_config(&cfg).unwrap());
+        assert_eq!(seen.max_idle_timeout, 12_000);
+        // Without quicParams crust keeps its 30 s.
+        let plain = crate::hysteria2::Config {
+            insecure: true,
+            ..Default::default()
+        };
+        let seen = handshake_params(crate::hysteria2::tls::build_quiche_config(&plain).unwrap());
+        assert_eq!(seen.max_idle_timeout, 30_000);
+    }
+}
