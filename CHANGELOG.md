@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-15 (CRUST)
+
 #### Что нового
 - `finalmask` по Xray-core (мастер 2026-12-12): новые маски и параметры в блоке `finalmask:` прокси
   (ключи прокси в стиле mihomo, внутри блока camelCase как в Xray).
