@@ -306,6 +306,18 @@ proxies:
 | `tls: false` with no outer encryption | Accepted silently | Warn-once at load — traffic is plaintext. |
 | `flow: xtls-rprx-vision` over `network: ws`/`grpc`/`h2`/`httpupgrade`/`xhttp` (no `encryption`) | Loads; every dial fails ("failed to use vision") | Hard parse error — Vision needs `network: tcp` with `tls: true` or REALITY. |
 
+#### `finalmask` (Xray traffic masks; not in Go mihomo)
+
+crust adds Xray's `streamSettings.finalmask` block as a proxy key on `vless`,
+`ss`, `http`, `socks5`, `direct` (TCP masks) and on `hysteria2` / VLESS xhttp
+over HTTP/3 (UDP masks and `quicParams`). A Go mihomo config never carries it,
+so migrating needs nothing; an Xray `finalmask` can be pasted verbatim (keys
+inside stay camelCase). A mask the connection cannot use (TCP masks on
+Hysteria 2, UDP masks on a TCP-only VLESS) is a load error, not a silent
+no-op: the node is kept out of service, and `strict: true` refuses the config.
+Go mihomo ignores or rejects the key, so do not share such a config with it.
+Full reference: [proxies guide](../website/guide/proxies.md).
+
 #### VLESS Vision server inbound (`listeners: type: vless`)
 
 Implemented behind `listener-vless` (in `full`/`default`, not `minimal`).

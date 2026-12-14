@@ -84,6 +84,7 @@ feature — `simple-obfs` behind `ss-obfs`, `v2ray-plugin` behind
 | kcptun           | Yes      | Yes (SS plugin, smux v1 only) | OK |
 | Reality          | Yes      | Yes  | OK |
 | simple-obfs      | Yes      | Yes  | OK |
+| `finalmask` (Xray traffic masks) | No (Xray-only) | Yes, crust addition | OK — TCP and UDP/QUIC masks, `quicParams`, `udphop` client side on `ss`/`http`/`socks5`/`direct`/`vless`/`hysteria2`, validated at load (`validation/finalmask.rs`); Lua `noise.script` and listener/inbound masks are not supported. See `website/guide/proxies.md#traffic-masks-finalmask` |
 | SMUX / mux       | Yes      | Yes (`mux` feature: smux/yamux/h2mux/muxcool; `smux:`/`mux:` node option incl. `brutal-opts` TCP Brutal negotiation; gost-plugin single-stream; smux v1 also underlays kcptun) | OK |
 
 ### Proxy groups

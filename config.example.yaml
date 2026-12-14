@@ -171,6 +171,65 @@ proxies:
     # the front can carry it (datagram protocols fail closed otherwise).
     # dialer-proxy: "Proxy"
 
+  # `finalmask`: Xray's traffic-mask block, copied as is (camelCase inside,
+  # kebab-case for the proxy's own keys). Keys: tcp, udp, quicParams only.
+  # tcp masks go on ss/http/socks5/direct/vless (TCP transports); udp masks
+  # and quicParams only on hysteria2 and vless xhttp over HTTP/3. A mask the
+  # connection can never use is a load error (the node is kept out of service;
+  # `strict: true` refuses the config). Details: website/guide/proxies.md.
+  #
+  # TCP masks on VLESS: the FIRST list entry is innermost, the LAST is next
+  # to the socket.
+  # - name: "vless-fragment-sudoku"
+  #   type: vless
+  #   server: example.com
+  #   port: 443
+  #   uuid: 00000000-0000-0000-0000-000000000000
+  #   tls: true
+  #   finalmask:
+  #     tcp:
+  #       - type: fragment
+  #         settings: { packets: tlshello, lengths: ["10-20"], delays: ["1-2"] }
+  #       - type: sudoku
+  #         settings: { password: "change-me" }
+  #
+  # UDP masks and quicParams on Hysteria 2 (last UDP entry = closest to the
+  # wire; salamander goes last or just before udphop).
+  # - name: "hy2-masked"
+  #   type: hysteria2
+  #   server: example.com
+  #   port: 443
+  #   password: "your-password"
+  #   finalmask:
+  #     udp:
+  #       - type: noise
+  #         settings:
+  #           reset: "30-60"
+  #           noise:
+  #             - { type: exp, packet: "<b 0d0a0d0a><t><r 24><c><n>" }
+  #       - type: header-srtp
+  #       - type: salamander
+  #         settings: { password: "obfs-pass" }
+  #     quicParams:
+  #       congestion: bbr
+  #       maxIdleTimeout: 60
+  #
+  # VLESS xhttp over HTTP/3 takes the same udp/quicParams (needs tls: true,
+  # alpn: [h3], no reality-opts).
+  # - name: "vless-xhttp-h3"
+  #   type: vless
+  #   server: example.com
+  #   port: 443
+  #   uuid: 00000000-0000-0000-0000-000000000000
+  #   tls: true
+  #   network: xhttp
+  #   alpn: [h3]
+  #   finalmask:
+  #     udp:
+  #       - type: mkcp-aes128gcm
+  #         settings: { password: "change-me" }
+  #     quicParams: { congestion: force-brutal, brutalUp: "100 mbps" }
+
 # Proxy groups
 # Group names must be unique (no collision with a built-in, a proxies:
 # entry, or another group) and the group-membership graph must be

@@ -28,4 +28,8 @@ XHTTP, gRPC, Mux/XUDP), Shadowsocks (`chacha20-ietf-poly1305` / 2022), Hysteria2
 | tunnels | `tunnels:` | **ЗАКРЫТО** | реализован парсинг строкового (`network,address,target[,proxy]`) и map-формата + TCP/UDP port-forwarding listener (`meow-listener/src/tunnel.rs`) |
 | pruning & tests | сторонние протоколы/плагины | **ЗАКРЫТО** | удалены крейт `meow-anytls`, модули `snell`/`trusttunnel`/`kcptun`/`v2ray_plugin`/`gost_plugin`/`jls`/`restls`/`shadow_tls` и их устаревшие тесты (`kcptun_e2e`, `v2ray_plugin_integration` и др.); **WireGuard** (`meow-wireguard`, `meow-wgstack`, outbound + inbound) сохранён; `rule_target_missing_falls_back_visibly` и `meow-common` `process_lookup` проходят |
 
+### Расширения сверх mihomo
+
+- `finalmask` (Xray) у прокси: TCP-маски (`fragment`, `header-custom`, `proxy-protocol`, `noise`, `header/http`, `header/dns`, `filter`, `sudoku`, `realm`, `xmc`) на `vless`/`ss`/`http`/`socks5`/`direct`; UDP-маски, `quicParams` и `udphop` на `hysteria2` и `vless` xhttp по HTTP/3. Конфиг проверяется при загрузке (`crates/meow-config/src/validation/finalmask.rs`). Не поддерживается: Lua `noise.script`, серверные роли (listeners), серверная часть `udphop`. Справка: `website/guide/proxies.md`, раздел «Traffic masks».
+
 ### Открытых пробелов (GAPS) не осталось.
