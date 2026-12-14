@@ -12,7 +12,7 @@ fn validate_accepts_and_refuses() {
     let good = json!({
         "tcp": [{"type": "fragment", "settings": {"packets": "tlshello", "length": "10-20", "delay": "1-2"}},
                 {"type": "sudoku", "settings": {"password": "pw"}}],
-        "udp": [{"type": "salamander", "settings": {"password": "secret"}}, {"type": "mkcp-original"}],
+        "udp": [{"type": "mkcp-original"}, {"type": "salamander", "settings": {"password": "secret"}}],
         "quicParams": {"congestion": "bbr", "maxIdleTimeout": 30}
     });
     let r = body(api::validate(&good.to_string(), "client"));

@@ -60,6 +60,7 @@ extern char *crust_abi_fm_udp_pipe_set_local(uint64_t handle, const char *local)
 extern char *crust_abi_fm_udp_pipe_free(uint64_t handle);
 extern char *crust_abi_fm_filter_permits(const char *cfg_json, const char *ip);
 
+extern char *crust_abi_params_json(const char *cfg_json, const char *role, const char *compat);
 extern char *crust_abi_noise_exp_json(const char *expr, uint32_t count, uint32_t now);
 extern char *crust_abi_obfs_new(const char *kind, const char *password, uint16_t min, uint16_t max);
 extern char *crust_abi_obfs_free(uint64_t handle);
@@ -245,6 +246,16 @@ func FilterPermits(cfg, ip string) Reply {
 	c, i := cs(cfg), cs(ip)
 	defer free(c, i)
 	return take(C.crust_abi_fm_filter_permits(c, i))
+}
+
+// --- params ---
+
+// Params resolves quicParams / udphop of a finalmask object; compat is
+// "xray" (Go's rules) or "xrust" (crust's stricter list rules).
+func Params(cfg, role, compat string) Reply {
+	c, r, p := cs(cfg), cs(role), cs(compat)
+	defer free(c, r, p)
+	return take(C.crust_abi_params_json(c, r, p))
 }
 
 // --- noise exp ---

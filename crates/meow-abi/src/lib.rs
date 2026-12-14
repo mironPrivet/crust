@@ -25,6 +25,7 @@ mod checks;
 mod json;
 mod noise;
 mod obfs;
+mod params;
 mod plan;
 mod registry;
 mod session;
@@ -38,6 +39,7 @@ pub const ABI_VERSION: u32 = 1;
 
 /// The safe entry points behind the C functions, for Rust-side tests.
 pub mod api {
+    pub use crate::params::params_json;
     pub use crate::noise::noise_exp;
     pub use crate::checks::validate;
     pub use crate::obfs::{obfs_free, obfs_new, obfs_open, obfs_seal};

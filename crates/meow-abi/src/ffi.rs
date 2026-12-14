@@ -8,7 +8,7 @@
 use std::ffi::{c_char, CStr, CString};
 
 use crate::json::{render, Reply};
-use crate::{checks, noise, obfs, plan, session, udp, ABI_VERSION};
+use crate::{checks, noise, obfs, params, plan, session, udp, ABI_VERSION};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn crust_abi_version() -> u32 {
@@ -284,6 +284,26 @@ pub unsafe extern "C" fn crust_abi_fm_filter_permits(
     ip: *const c_char,
 ) -> *mut c_char {
     run(|| unsafe { udp::filter_permits(arg(cfg_json, "cfg_json")?, arg(ip, "ip")?) })
+}
+
+// --- params -----------------------------------------------------------------
+
+/// The resolved values of a `finalmask` object (`quicParams`, `udp[udphop]`):
+/// `{quic:{brutalUp (bytes/s), windows, idle, ...}, udphop:[{intervalMin,
+/// intervalMax, remoteIPs, remotePorts, ...}]}` after the list rules of
+/// `compat` (`"xray"` = what Go accepts, `"xrust"` = crust's stricter set).
+///
+/// # Safety
+/// All arguments must be valid NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crust_abi_params_json(
+    cfg_json: *const c_char,
+    role: *const c_char,
+    compat: *const c_char,
+) -> *mut c_char {
+    run(|| unsafe {
+        params::params_json(arg(cfg_json, "cfg_json")?, arg(role, "role")?, arg(compat, "compat")?)
+    })
 }
 
 // --- noise exp --------------------------------------------------------------

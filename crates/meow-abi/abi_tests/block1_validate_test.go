@@ -71,7 +71,7 @@ func TestValidateAgreesWithXrayLoader(t *testing.T) {
 		{"tcp-header-http", `{"tcp":[{"type":"header/http"}]}`, "header/http is xrust/crust only"},
 		{"udp-header-srtp-alias", `{"udp":[{"type":"header-srtp"}]}`, "header-srtp is a crust/xrust alias for mkcp-legacy{header:srtp}"},
 		{"udp-mkcp-original-alias", `{"udp":[{"type":"mkcp-original"}]}`, "mkcp-original is a crust/xrust alias"},
-		{"salamander-short-pw", `{"udp":[{"type":"salamander","settings":{"password":"abc"}}]}`, ""},
+		{"salamander-short-pw", `{"udp":[{"type":"salamander","settings":{"password":"abc"}}]}`, "Go's loader builds it and refuses when the conn is wrapped (TestSalamanderShortPassword); crust refuses at validation"},
 		{"tcp-header-custom-multiround", `{"tcp":[{"type":"header-custom","settings":{"clients":[[{"type":"str","packet":"A"}],[{"type":"str","packet":"B"}]]}}]}`, ""},
 	}
 	for _, c := range cases {

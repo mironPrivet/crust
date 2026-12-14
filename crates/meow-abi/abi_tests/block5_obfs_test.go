@@ -152,11 +152,12 @@ func TestSalamanderWrongPasswordAndTamper(t *testing.T) {
 	}
 }
 
-// Go refuses a PSK under 4 bytes; crust (and Hysteria) take any non-empty one.
-func TestSalamanderShortPasswordGap(t *testing.T) {
+// Go refuses a PSK under 4 bytes (when the conn is wrapped, not in the
+// loader). Since crust validates through xcommon's `params` it refuses at
+// validation time too: same decision, earlier.
+func TestSalamanderShortPassword(t *testing.T) {
 	spec := salamanderSpec("abc", nil)
 	cfg := mustJSON(t, map[string]any{"udp": []any{spec}})
-	// Go's loader builds it; the refusal comes when the conn is wrapped.
 	goErr := func() (err error) {
 		defer func() {
 			if r := recover(); r != nil {
@@ -166,17 +167,15 @@ func TestSalamanderShortPasswordGap(t *testing.T) {
 		_, err = tryWrapUDP(t, ms(spec))
 		return
 	}()
-	r := FinalmaskValidate(cfg, "client")
 	if goErr == nil {
 		t.Fatalf("Go now accepts a 3-byte salamander password")
 	}
-	if !r.OK() {
-		t.Fatalf("rust refuses a short password: %s", r.Err())
+	if r := FinalmaskValidate(cfg, "client"); r.OK() {
+		t.Fatalf("rust accepts a 3-byte salamander password (go refuses at wrap: %v)", goErr)
 	}
-	if len(r["warnings"].([]any)) == 0 {
-		t.Fatalf("validate does not warn about the short password")
+	if r := FinalmaskValidate(mustJSON(t, map[string]any{"udp": []any{salamanderSpec("abcd", nil)}}), "client"); !r.OK() {
+		t.Fatalf("rust refuses a 4-byte password: %s", r.Err())
 	}
-	t.Skipf("KNOWN GAP: Go rejects a salamander password under 4 bytes (%v); crust accepts it (validate only warns)", goErr)
 }
 
 type errPanic struct{ v any }

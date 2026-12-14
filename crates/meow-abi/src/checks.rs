@@ -18,7 +18,14 @@ pub enum Role {
 type Check = fn(&Value, Role, &mut Vec<String>) -> Result<(), String>;
 
 /// Run in order; the first error wins.
-const CHECKS: &[Check] = &[tcp_masks, fragment_masks, udp_layers, udp_obfs, quic_params];
+const CHECKS: &[Check] = &[
+    tcp_masks,
+    fragment_masks,
+    udp_layers,
+    udp_obfs,
+    quic_params,
+    xcommon_params,
+];
 
 pub fn validate(cfg_json: &str, role: &str) -> Reply {
     let role = match role {
@@ -44,6 +51,12 @@ pub fn validate(cfg_json: &str, role: &str) -> Reply {
         "hasQuicParams": cfg.get("quicParams").is_some_and(|v| !v.is_null()),
         "warnings": warnings,
     }))
+}
+
+/// `xcommon::finalmask::params`: `quicParams` and `validate_masks` (types,
+/// `udphop` settings, the position rules).
+fn xcommon_params(cfg: &Value, role: Role, _: &mut Vec<String>) -> Result<(), String> {
+    crate::params::check_params(cfg, role)
 }
 
 fn tcp_masks(cfg: &Value, _: Role, _: &mut Vec<String>) -> Result<(), String> {
@@ -83,7 +96,8 @@ fn udp_obfs(cfg: &Value, _: Role, warnings: &mut Vec<String>) -> Result<(), Stri
         }
         if password.len() < 4 {
             // Go's `NewSalamanderObfuscator` refuses a PSK under 4 bytes;
-            // crust's own parser only refuses an empty one.
+            // the `params` check after this one refuses it as well, so this
+            // note only shows if that check is taken out of CHECKS.
             warnings.push("salamander password under 4 bytes: Go Xray rejects it".into());
         }
         if let Some(size) = settings.get("packetSize").filter(|v| !v.is_null()) {
