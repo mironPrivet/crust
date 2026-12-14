@@ -181,6 +181,39 @@ fn check_block_keys(map: &serde_json::Map<String, Value>) -> Result<(), String> 
     Ok(())
 }
 
+/// `proxy-protocol` puts its header on the wire first and unmasked, so it may
+/// appear once and only as the last entry (ignoring `filter`, which never
+/// touches the stream). `validate_masks` leaves this to the compiled list
+/// (`xcommon` `proxy_protocol::validate_order`); the rule is mirrored here so
+/// a bad order fails with the other validation errors.
+fn check_proxy_protocol_order(tcp: &[Value]) -> Result<(), String> {
+    let kind = |m: &Value| {
+        m.get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let hops: Vec<usize> = (0..tcp.len())
+        .filter(|i| kind(&tcp[*i]) == "proxy-protocol")
+        .collect();
+    if hops.len() > 1 {
+        return Err(format!(
+            "finalmask.tcp[{}] (proxy-protocol): proxy-protocol may appear only once",
+            hops[1]
+        ));
+    }
+    if let Some(&at) = hops.first() {
+        let last = (0..tcp.len()).rfind(|i| kind(&tcp[*i]) != "filter");
+        if last != Some(at) {
+            return Err(format!(
+                "finalmask.tcp[{at}] (proxy-protocol): proxy-protocol must be the last entry \
+                 of finalmask.tcp (its header goes on the wire first, unmasked)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_applicability(c: &Carrier, tcp: &[Value], udp: &[Value]) -> Result<(), String> {
     if !tcp.is_empty() && !c.tcp {
         return Err(format!(
@@ -263,6 +296,7 @@ fn check_block(c: &Carrier, block: &Value) -> Result<(), String> {
     check_type_spelling("tcp", tcp)?;
     check_type_spelling("udp", udp)?;
     validate_masks(tcp, udp, Role::Client).map_err(|e| e.to_string())?;
+    check_proxy_protocol_order(tcp)?;
     check_applicability(c, tcp, udp)?;
     check_obfs_conflict(c, udp)?;
     check_quic_params(c, block)

@@ -384,3 +384,26 @@ fn good_finalmask_loads_under_strict() {
     let result = rebuild(yaml).expect("valid finalmask under strict");
     assert!(result.proxies.contains_key("a"));
 }
+
+#[test]
+fn proxy_protocol_must_be_last_and_single() {
+    let pp = "{type: proxy-protocol, settings: {version: 2}}";
+    let ok = [
+        format!("finalmask: {{tcp: [{pp}]}}\n"),
+        format!("finalmask: {{tcp: [{{type: sudoku}}, {pp}]}}\n"),
+        format!("finalmask: {{tcp: [{{type: sudoku}}, {pp}, {{type: filter}}]}}\n"),
+    ];
+    for extra in &ok {
+        expect(SS, extra, None);
+    }
+    expect(
+        SS,
+        &format!("finalmask: {{tcp: [{pp}, {{type: sudoku}}]}}\n"),
+        Some("must be the last entry"),
+    );
+    expect(
+        SS,
+        &format!("finalmask: {{tcp: [{pp}, {pp}]}}\n"),
+        Some("only once"),
+    );
+}
