@@ -45,6 +45,9 @@ pub struct DirectAdapter {
     connect_timeout: Option<Duration>,
     /// Optional Xray-style TCP/TLS fragmentation applied to outbound direct TCP streams.
     fragment: Option<meow_transport::fragment::FragmentConfig>,
+    /// Optional Xray `finalmask.tcp` masks (other than `fragment`) applied to
+    /// outbound direct TCP streams, over the fragment layer.
+    finalmask: Option<meow_transport::finalmask::TcpMasks>,
     health: ProxyHealth,
 }
 
@@ -57,6 +60,7 @@ impl DirectAdapter {
             direct_slot: None,
             connect_timeout: None,
             fragment: None,
+            finalmask: None,
             health: ProxyHealth::new(),
         }
     }
@@ -126,6 +130,18 @@ impl DirectAdapter {
     pub fn with_fragment(mut self, config: meow_transport::fragment::FragmentConfig) -> Self {
         self.fragment = Some(config);
         self
+    }
+
+    /// Apply Xray `finalmask.tcp` masks to outbound direct TCP streams. The
+    /// socket's addresses reach `proxy-protocol` / `header-custom`.
+    pub fn with_finalmask(mut self, masks: meow_transport::finalmask::TcpMasks) -> Self {
+        self.finalmask = Some(masks);
+        self
+    }
+
+    /// Read back the configured `finalmask.tcp` masks, if any.
+    pub fn finalmask_masks(&self) -> Option<&meow_transport::finalmask::TcpMasks> {
+        self.finalmask.as_ref()
     }
 
     /// Read back the configured fragment settings, if any.
@@ -493,6 +509,23 @@ impl ProxyAdapter for DirectAdapter {
         })
         .await
         .map_err(MeowError::Io)?;
+        if let Some(ref masks) = self.finalmask {
+            // Fragment goes under the masks: it splits what they wrote.
+            let addrs = stream.local_addr().ok().zip(stream.peer_addr().ok());
+            let inner: Box<dyn meow_transport::Stream> = match self.fragment {
+                Some(ref frag) => Box::new(meow_transport::fragment::FragmentStream::new(
+                    stream,
+                    frag.clone(),
+                )),
+                None => Box::new(stream),
+            };
+            let mut masked =
+                meow_transport::finalmask::MaskedStream::new(inner, masks.session(false));
+            if let Some((local, remote)) = addrs {
+                masked = masked.with_addrs(local, remote, None);
+            }
+            return Ok(Box::new(crate::stream_conn::StreamConn(Box::new(masked))));
+        }
         if let Some(ref frag) = self.fragment {
             return Ok(Box::new(crate::stream_conn::StreamConn(Box::new(
                 meow_transport::fragment::FragmentStream::new(stream, frag.clone()),
@@ -660,6 +693,38 @@ mod tests {
         let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
         hosts.insert(host, vec![ip].into());
         Resolver::new(vec![], vec![], DnsMode::Normal, hosts, true, true)
+    }
+
+    #[tokio::test]
+    async fn direct_finalmask_dial_writes_the_masks_with_real_addrs() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let list = serde_json::json!([
+            {"type": "noise", "settings": {"noise": [{"packet": "NN"}]}},
+            {"type": "proxy-protocol", "settings": {"version": 1}}
+        ]);
+        let masks = meow_transport::finalmask::compile_tcp(list.as_array().unwrap()).unwrap();
+        let direct = DirectAdapter::new().with_finalmask(masks);
+        let mut conn = direct
+            .dial_tcp(&tcp_metadata("127.0.0.1", target.port()))
+            .await
+            .unwrap();
+        conn.write_all(b"data").await.unwrap();
+        conn.flush().await.unwrap();
+        let (mut peer, from) = listener.accept().await.unwrap();
+        // PROXY header (real local/remote), then the raw noise, then payload.
+        let want = format!(
+            "PROXY TCP4 127.0.0.1 127.0.0.1 {} {}\r\nNNdata",
+            from.port(),
+            target.port()
+        );
+        let mut got = vec![0u8; want.len()];
+        tokio::time::timeout(Duration::from_secs(5), peer.read_exact(&mut got))
+            .await
+            .expect("timed out")
+            .unwrap();
+        assert_eq!(String::from_utf8(got).unwrap(), want);
     }
 
     #[tokio::test]
