@@ -117,69 +117,29 @@ func recv(t *testing.T, ch <-chan []byte, what string) []byte {
 	}
 }
 
-// rustSideRead feeds wire bytes arriving from Go into the Rust session until
-// `want` plaintext bytes came out; it also sends the Rust end's preamble to
-// Go as soon as it has one pending (a server must answer a header before the
-// Go client's first Write returns).
-func rustSideRead(t *testing.T, rig *tcpRig, h uint64, want int, sendPreamble bool) []byte {
-	t.Helper()
-	var plain []byte
-	// A server that speaks first (a `servers` header with no `clients` one)
-	// must put its preamble out at accept time: Go's client Write blocks until
-	// it has read it. take_preamble() is idempotent, so this is also right
-	// for the other shapes.
-	if sendPreamble {
-		rig.write(segmentsBytes(t, must(t, TCPPreamble(h))))
-	}
-	deadline := time.Now().Add(15 * time.Second)
-	for len(plain) < want && time.Now().Before(deadline) {
-		wire := rig.takeRx(500 * time.Millisecond)
-		if len(wire) == 0 {
-			continue
-		}
-		r := must(t, TCPRead(h, wire))
-		plain = append(plain, r.Bytes("plainHex")...)
-		if sendPreamble {
-			rig.write(segmentsBytes(t, must(t, TCPPreamble(h))))
-		}
-	}
-	if len(plain) != want {
-		t.Fatalf("rust decoded %d plaintext bytes, want %d", len(plain), want)
-	}
-	return plain
-}
-
-// (a) Rust client -> Go server, then Go server -> Rust client.
+// (a) Rust client -> Go server, then Go server -> Rust client. The Rust end
+// is driven through rustEnd (handshake_pending / take_handshake_writes).
 func TestTCPRustClientGoServer(t *testing.T) {
 	for _, tc := range goCompatTCPCases() {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			rnd := rand.New(rand.NewSource(int64(len(tc.name))))
 			rig := newTCPRig(t, tc.list, false)
-			cfg := mustJSON(t, tc.list)
-			rc := must(t, TCPNew(cfg, "client")).Num("handle")
-			defer TCPFree(rc)
+			rc := newRustEnd(t, rig, tc.list, "client", tcpAddrs()...)
 			var sentUp, sentDown int
 			for _, size := range tcpPayloadSizes(rnd) {
 				up := randBytes(rnd, size)
 				down := randBytes(rnd, 1+rnd.Intn(size))
 				got := goReadAsync(rig.goC, len(up))
-				rig.sendRaw(rnd, must(t, TCPWrite(rc, up)).Bytes("wireHex"))
+				rc.Write(up)
 				if g := recv(t, got, "go server read"); !bytes.Equal(g, up) {
 					t.Fatalf("size %d: go server read differs from what rust client wrote", size)
 				}
 				sentUp += size
 				// Go server answers.
 				go func(d []byte) { _, _ = rig.goC.Write(d) }(down)
-				var plain []byte
-				deadline := time.Now().Add(15 * time.Second)
-				for len(plain) < len(down) && time.Now().Before(deadline) {
-					if wire := rig.takeRx(500 * time.Millisecond); len(wire) > 0 {
-						plain = append(plain, must(t, TCPRead(rc, wire)).Bytes("plainHex")...)
-					}
-				}
-				if !bytes.Equal(plain, down) {
-					t.Fatalf("size %d: rust client decoded %d bytes from go server, want %d (equal=%v)", size, len(plain), len(down), bytes.Equal(plain, down))
+				if plain := rc.Read(len(down)); !bytes.Equal(plain, down) {
+					t.Fatalf("size %d: rust client decoded different bytes from go server", size)
 				}
 				sentDown += len(down)
 			}
@@ -188,6 +148,10 @@ func TestTCPRustClientGoServer(t *testing.T) {
 	}
 }
 
+// tcpAddrs are the fixed socket addresses both ends use (local, remote,
+// source) so header-custom variables and state keys are reproducible.
+func tcpAddrs() []string { return []string{"192.0.2.10:40000", "192.0.2.1:443", ""} }
+
 // (b) Go client -> Rust server, then Rust server -> Go client.
 func TestTCPGoClientRustServer(t *testing.T) {
 	for _, tc := range goCompatTCPCases() {
@@ -195,25 +159,21 @@ func TestTCPGoClientRustServer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rnd := rand.New(rand.NewSource(int64(len(tc.name)) + 1))
 			rig := newTCPRig(t, tc.list, true)
-			cfg := mustJSON(t, tc.list)
-			rs := must(t, TCPNew(cfg, "server")).Num("handle")
-			defer TCPFree(rs)
+			rs := newRustEnd(t, rig, tc.list, "server", "192.0.2.1:443", "192.0.2.10:40000", "")
 			for i, size := range tcpPayloadSizes(rnd) {
 				up := randBytes(rnd, size)
 				down := randBytes(rnd, 1+rnd.Intn(size))
 				werr := make(chan error, 1)
 				go func(d []byte) { _, err := rig.goC.Write(d); werr <- err }(up)
-				got := rustSideRead(t, rig, rs, len(up), true)
+				got := rs.Read(len(up))
 				if err := <-werr; err != nil {
 					t.Fatalf("go client write: %v", err)
 				}
 				if !bytes.Equal(got, up) {
 					t.Fatalf("size %d: rust server decoded different bytes than the go client wrote", size)
 				}
-				// Rust server answers: its (rest of the) preamble goes first.
-				resp := must(t, TCPWrite(rs, down)).Bytes("wireHex")
 				rd := goReadAsync(rig.goC, len(down))
-				rig.sendRaw(rnd, resp)
+				rs.Write(down)
 				if g := recv(t, rd, "go client read"); !bytes.Equal(g, down) {
 					t.Fatalf("round %d size %d: go client read differs from what the rust server wrote", i, size)
 				}
@@ -296,6 +256,10 @@ func TestTCPHeaderCustomPreambleBytes(t *testing.T) {
 	// Rust server preamble == what a Go server writes after reading the header.
 	rs := must(t, TCPNew(mustJSON(t, list), "server")).Num("handle")
 	defer TCPFree(rs)
+	if first := segmentsBytes(t, must(t, TCPPreamble(rs))); len(first) != 0 {
+		t.Fatalf("a server starting with `clients` must write nothing first, got %x", first)
+	}
+	must(t, TCPRead(rs, []byte{'A', 'B', 1, 2}))
 	rustSrv := segmentsBytes(t, must(t, TCPPreamble(rs)))
 	gsrv := newTCPRig(t, list, false)
 	go func() { _, _ = gsrv.goC.Read(make([]byte, 8)) }()
@@ -324,7 +288,7 @@ func TestTCPGoServerRefusesWrongHeader(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rc := must(t, TCPNew(mustJSON(t, list), "client")).Num("handle")
 			defer TCPFree(rc)
-			wire := tc.mut(must(t, TCPWrite(rc, []byte("payload"))).Bytes("wireHex"))
+			wire := tc.mut(segmentsBytes(t, must(t, TCPPreamble(rc))))
 			rig := newTCPRig(t, list, false)
 			res := make(chan error, 1)
 			go func() { _, err := rig.goC.Read(make([]byte, 16)); res <- err }()
@@ -451,58 +415,9 @@ func TestTCPRustOnlyMasks(t *testing.T) {
 	}
 }
 
-// Configs Go accepts and Rust refuses (single-round limits of TCP
-// header-custom): refusing is deliberate, the test makes the gap visible.
-func TestTCPHeaderCustomRejectedByRustButNotGo(t *testing.T) {
-	cases := []struct {
-		name string
-		spec maskSpec
-	}{
-		{"two-rounds", hdrCustomTCP(
-			[][]any{{map[string]any{"type": "str", "packet": "A"}}, {map[string]any{"type": "str", "packet": "B"}}},
-			[][]any{{map[string]any{"type": "str", "packet": "C"}}})},
-		{"capture-reuse", hdrCustomTCP(
-			[][]any{{map[string]any{"rand": 4, "capture": "id"}}},
-			[][]any{{map[string]any{"reuse": "id"}}})},
-	}
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			if err := goBuildErr(tc.spec, true); err != nil {
-				t.Fatalf("Go refuses it too: %v", err)
-			}
-			r := TCPNew(mustJSON(t, ms(tc.spec)), "client")
-			if r.OK() {
-				t.Fatalf("Rust now accepts %s; add an interop test", tc.name)
-			}
-			t.Skipf("KNOWN GAP (deliberate): Go accepts, Rust refuses at config time: %s", r.Err())
-		})
-	}
-}
-
-// Go wraps `tcp` back to front, so in [header-custom, sudoku] the header is
-// written *through* sudoku (sudoku-encoded on the wire); crust's session
-// always puts the preamble on the wire raw, whatever the list order, and only
-// the payload goes through the codecs.
-func TestTCPStackOrderGap(t *testing.T) {
-	hdr := hdrCustomTCP([][]any{{map[string]any{"type": "str", "packet": "HELLO"}}}, nil)
-	list := ms(hdr, sudokuTCP(nil))
-	rc := must(t, TCPNew(mustJSON(t, list), "client")).Num("handle")
-	defer TCPFree(rc)
-	rustWire := must(t, TCPWrite(rc, []byte("x"))).Bytes("wireHex")
-	rig := newTCPRig(t, list, true)
-	go func() { _, _ = rig.goC.Write([]byte("x")) }()
-	goWire := rig.takeRx(2 * time.Second)
-	if bytes.HasPrefix(rustWire, []byte("HELLO")) && !bytes.HasPrefix(goWire, []byte("HELLO")) {
-		t.Skipf("KNOWN GAP: tcp [header-custom, sudoku]: Go puts the sudoku-encoded header on the wire (%x...), "+
-			"crust puts the raw header first (%x...). Only [sudoku, header-custom] agrees.", head(goWire), head(rustWire))
-	}
-	t.Fatalf("expected the documented divergence, got rust=%x go=%x", head(rustWire), head(goWire))
-}
-
 // `"servers": null` is a normal way to say "none" in JSON (and an empty YAML
-// key becomes null); Go's loader takes it, crust's settings parser does not.
-func TestTCPHeaderCustomNullListGap(t *testing.T) {
+// key becomes null): both Go and Rust accept it and agree it means none.
+func TestTCPHeaderCustomNullList(t *testing.T) {
 	spec := maskSpec{"type": "header-custom", "settings": map[string]any{
 		"clients": [][]any{{map[string]any{"type": "str", "packet": "HELLO"}}},
 		"servers": nil,
@@ -510,9 +425,18 @@ func TestTCPHeaderCustomNullListGap(t *testing.T) {
 	if err := goBuildErr(spec, true); err != nil {
 		t.Fatalf("Go refuses a null list: %v", err)
 	}
-	r := TCPNew(mustJSON(t, ms(spec)), "client")
-	if r.OK() {
-		return // fixed
+	r := must(t, TCPNew(mustJSON(t, ms(spec)), "client"))
+	pre := segmentsBytes(t, must(t, TCPPreamble(r.Num("handle"))))
+	if string(pre) != "HELLO" {
+		t.Fatalf("rust preamble %q, want HELLO", pre)
 	}
-	t.Skipf("KNOWN GAP: Go accepts \"servers\": null, crust refuses it: %s", r.Err())
+	// and the full wire exchange with a Go server
+	list := ms(spec)
+	rig := newTCPRig(t, list, false)
+	rc := newRustEnd(t, rig, list, "client", tcpAddrs()...)
+	got := goReadAsync(rig.goC, 4)
+	rc.Write([]byte("ping"))
+	if g := recv(t, got, "go server read"); string(g) != "ping" {
+		t.Fatalf("go server read %q", g)
+	}
 }

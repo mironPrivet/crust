@@ -72,7 +72,7 @@ func TestValidateAgreesWithXrayLoader(t *testing.T) {
 		{"udp-header-srtp-alias", `{"udp":[{"type":"header-srtp"}]}`, "header-srtp is a crust/xrust alias for mkcp-legacy{header:srtp}"},
 		{"udp-mkcp-original-alias", `{"udp":[{"type":"mkcp-original"}]}`, "mkcp-original is a crust/xrust alias"},
 		{"salamander-short-pw", `{"udp":[{"type":"salamander","settings":{"password":"abc"}}]}`, ""},
-		{"tcp-header-custom-multiround", `{"tcp":[{"type":"header-custom","settings":{"clients":[[{"type":"str","packet":"A"}],[{"type":"str","packet":"B"}]]}}]}`, "crust single-round only"},
+		{"tcp-header-custom-multiround", `{"tcp":[{"type":"header-custom","settings":{"clients":[[{"type":"str","packet":"A"}],[{"type":"str","packet":"B"}]]}}]}`, ""},
 	}
 	for _, c := range cases {
 		c := c

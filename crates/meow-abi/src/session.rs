@@ -13,6 +13,7 @@
 //! * `tcp_read`: the plaintext in foreign wire bytes (partial input is fine,
 //!   state is kept).
 
+use std::net::SocketAddr;
 use std::sync::LazyLock;
 
 use meow_transport::finalmask::{compile_tcp, TcpSession};
@@ -50,9 +51,62 @@ pub fn tcp_new(cfg_json: &str, role: &str) -> Reply {
     }))
 }
 
+/// State of a session after a call, for the Go driver: whether it must keep
+/// feeding reads, whether the handshake failed (drop the connection after the
+/// writes), and the PROXY source a server read.
+fn state_json(s: &TcpSession) -> Value {
+    json!({
+        "pending": s.handshake_pending(),
+        "failed": s.handshake_failed(),
+        "proxyPending": s.proxy_header_pending(),
+        "peerSource": s.peer_source().map(|a| a.to_string()),
+        "transformsReads": s.transforms_reads(),
+    })
+}
+
+fn reply_segments(s: &mut TcpSession, segments: Vec<(Vec<u8>, std::time::Duration)>) -> Reply {
+    let mut out = ok(json!({ "segments": segments_json(&segments) }))?;
+    if let Value::Object(state) = state_json(s) {
+        out.extend(state);
+    }
+    Ok(out)
+}
+
+/// What can be written now: the preamble on the first call (PROXY header, raw
+/// preambles, the `header-custom` writes up to its first read), afterwards the
+/// handshake writes produced since the last call. Call it after every
+/// `tcp_read` (also after one that failed) and `tcp_closed`.
 pub fn tcp_preamble(handle: u64) -> Reply {
-    let segments = SESSIONS.with(handle, TcpSession::take_preamble)?;
-    ok(json!({ "segments": segments_json(&segments) }))
+    SESSIONS.with(handle, |s| -> Reply {
+        let segments = s.take_handshake_writes();
+        reply_segments(s, segments)
+    })?
+}
+
+/// `proxy-protocol` / `header-custom`: the socket addresses (`source` is the
+/// original inbound source, `""` for none). Call before the first preamble.
+pub fn tcp_set_addrs(handle: u64, local: &str, remote: &str, source: &str) -> Reply {
+    let addr = |text: &str, what: &str| -> Result<SocketAddr, String> {
+        text.parse()
+            .map_err(|e| format!("{what} {text:?} is not ip:port: {e}"))
+    };
+    let (local, remote) = (addr(local, "local")?, addr(remote, "remote")?);
+    let source = match source {
+        "" => None,
+        text => Some(addr(text, "source")?),
+    };
+    SESSIONS.with(handle, |s| s.set_addrs(local, remote, source))?;
+    ok(json!({}))
+}
+
+/// The read side ended (EOF/timeout): the engine fails and a server queues its
+/// `errors[i]`; returns the writes like [`tcp_preamble`].
+pub fn tcp_closed(handle: u64) -> Reply {
+    SESSIONS.with(handle, |s| -> Reply {
+        s.on_read_closed();
+        let segments = s.take_handshake_writes();
+        reply_segments(s, segments)
+    })?
 }
 
 fn segments_json(segments: &[(Vec<u8>, std::time::Duration)]) -> Vec<Value> {
@@ -66,10 +120,11 @@ pub fn tcp_write(handle: u64, plain_hex: &str) -> Reply {
     let plain = from_hex(plain_hex, "plain")?;
     SESSIONS.with(handle, |s| -> Reply {
         let preamble: Vec<u8> = s
-            .take_preamble()
+            .take_handshake_writes()
             .into_iter()
             .flat_map(|(bytes, _)| bytes)
             .collect();
+        ok_or_pending(s)?;
         let body = if s.has_codecs() {
             s.encode(&plain).map_err(|e| e.to_string())?
         } else {
@@ -85,6 +140,18 @@ pub fn tcp_write(handle: u64, plain_hex: &str) -> Reply {
     })?
 }
 
+/// Payload may not be written while a `header-custom` handshake is pending
+/// (also for sessions without codecs, where `encode` is not called).
+fn ok_or_pending(s: &TcpSession) -> Result<(), String> {
+    if s.handshake_failed() {
+        return Err("header auth failed".into());
+    }
+    if s.handshake_pending() {
+        return Err("header-custom handshake is not finished".into());
+    }
+    Ok(())
+}
+
 pub fn tcp_read(handle: u64, wire_hex: &str) -> Reply {
     let wire = from_hex(wire_hex, "wire")?;
     SESSIONS.with(handle, |s| -> Reply {
@@ -94,7 +161,11 @@ pub fn tcp_read(handle: u64, wire_hex: &str) -> Reply {
         } else {
             plain = wire;
         }
-        ok(json!({ "plainHex": hex::encode(&plain) }))
+        let mut reply = ok(json!({ "plainHex": hex::encode(&plain) }))?;
+        if let Value::Object(state) = state_json(s) {
+            reply.extend(state);
+        }
+        Ok(reply)
     })?
 }
 

@@ -40,7 +40,9 @@ pub mod api {
     pub use crate::checks::validate;
     pub use crate::obfs::{obfs_free, obfs_new, obfs_open, obfs_seal};
     pub use crate::plan::fragment_plan;
-    pub use crate::session::{pair_script, tcp_free, tcp_new, tcp_preamble, tcp_read, tcp_write};
+    pub use crate::session::{
+        pair_script, tcp_closed, tcp_free, tcp_new, tcp_preamble, tcp_read, tcp_set_addrs, tcp_write,
+    };
     pub use crate::udp::{
         filter_permits, udp_free, udp_new, udp_open, udp_open_once, udp_seal, udp_seal_once,
     };

@@ -82,11 +82,44 @@ pub unsafe extern "C" fn crust_abi_fm_tcp_new(
     run(|| unsafe { session::tcp_new(arg(cfg_json, "cfg_json")?, arg(role, "role")?) })
 }
 
-/// The preamble segments `[{hex,delayMs}]` (empty after the first call or
-/// after a `fm_tcp_write`).
+/// The pending writes `{segments:[{hex,delayMs}], pending, failed,
+/// proxyPending, peerSource, transformsReads}`: the whole preamble (PROXY
+/// header, raw preambles, `header-custom` writes up to its first read) on the
+/// first call, then the handshake writes since the last call. Call it after
+/// every `fm_tcp_read`, also after a failed one.
 #[unsafe(no_mangle)]
 pub extern "C" fn crust_abi_fm_tcp_preamble(handle: u64) -> *mut c_char {
     run(|| session::tcp_preamble(handle))
+}
+
+/// `proxy-protocol` / `header-custom`: sets the connection's addresses
+/// (`ip:port` strings; `source` is the original inbound source or `""`).
+/// Call before the first `fm_tcp_preamble`.
+///
+/// # Safety
+/// All arguments must be valid NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crust_abi_fm_tcp_set_addrs(
+    handle: u64,
+    local: *const c_char,
+    remote: *const c_char,
+    source: *const c_char,
+) -> *mut c_char {
+    run(|| unsafe {
+        session::tcp_set_addrs(
+            handle,
+            arg(local, "local")?,
+            arg(remote, "remote")?,
+            arg(source, "source")?,
+        )
+    })
+}
+
+/// The read side ended while a `header-custom` read was pending: fails the
+/// engine (a server queues its `errors[i]`); same reply as `fm_tcp_preamble`.
+#[unsafe(no_mangle)]
+pub extern "C" fn crust_abi_fm_tcp_closed(handle: u64) -> *mut c_char {
+    run(|| session::tcp_closed(handle))
 }
 
 /// The wire bytes for one plaintext write: `{preambleHex, bodyHex, wireHex}`.

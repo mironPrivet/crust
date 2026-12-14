@@ -47,6 +47,8 @@ extern char *crust_abi_fm_tcp_preamble(uint64_t handle);
 extern char *crust_abi_fm_tcp_write(uint64_t handle, const char *plain_hex);
 extern char *crust_abi_fm_tcp_read(uint64_t handle, const char *wire_hex);
 extern char *crust_abi_fm_tcp_free(uint64_t handle);
+extern char *crust_abi_fm_tcp_set_addrs(uint64_t handle, const char *local, const char *remote, const char *source);
+extern char *crust_abi_fm_tcp_closed(uint64_t handle);
 extern char *crust_abi_fm_tcp_pair_json(const char *cfg_json, const char *steps_json);
 
 extern char *crust_abi_fm_udp_seal(const char *cfg_json, int32_t client, const char *peer, const char *payload_hex);
@@ -175,6 +177,17 @@ func TCPRead(h uint64, wire []byte) Reply {
 	defer free(w)
 	return take(C.crust_abi_fm_tcp_read(C.uint64_t(h), w))
 }
+
+// TCPSetAddrs gives the session the connection's addresses (ip:port;
+// source "" for none); call before the first TCPPreamble.
+func TCPSetAddrs(h uint64, local, remote, source string) Reply {
+	l, r, s := cs(local), cs(remote), cs(source)
+	defer free(l, r, s)
+	return take(C.crust_abi_fm_tcp_set_addrs(C.uint64_t(h), l, r, s))
+}
+
+// TCPClosed reports the end of the read side; the reply is TCPPreamble's.
+func TCPClosed(h uint64) Reply { return take(C.crust_abi_fm_tcp_closed(C.uint64_t(h))) }
 
 func TCPFree(h uint64) Reply { return take(C.crust_abi_fm_tcp_free(C.uint64_t(h))) }
 
