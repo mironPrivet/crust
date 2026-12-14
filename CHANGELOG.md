@@ -8,6 +8,36 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+#### Что нового
+- `finalmask` теперь проверяется при загрузке конфига: форма блока (только `tcp`, `udp`, `quicParams`),
+  типы и настройки масок, порядок (`udphop`/`xicmp` последними, `salamander`, `proxy-protocol`),
+  `quicParams` (диапазоны, единицы, правила `congestion`) и `udphop`. Маска, которая не сможет
+  сработать, больше не молчит: TCP-маски на hysteria2 и UDP-маски или `quicParams` на VLESS без
+  `xhttp` + `alpn: [h3]` дают ошибку с подсказкой. Ошибка ведёт себя как у любого другого
+  неверного ключа прокси: узел остаётся недоступной заглушкой с записью в логе, при `strict: true`
+  конфиг отклоняется.
+- Документация по `finalmask`: полный список масок (TCP и UDP) с примерами, `quicParams`, `udphop`,
+  порядок слоёв, совместимость с Xray и ограничения (`website/guide/proxies.md`, `config.example.yaml`).
+- `docs/crust/xray2mihomo.py` переносит весь `streamSettings.finalmask` Xray (включая `quicParams`)
+  в блок `finalmask:` прокси.
+
+### Added
+
+- `finalmask:` validation for `proxies:` nodes (`crates/meow-config/src/validation/finalmask.rs`):
+  block keys, mask lists (`xcommon::finalmask::params::validate_masks`), `quicParams`, `udphop`
+  settings, `proxy-protocol` position, `salamander` vs top-level `obfs:` on hysteria2, and the
+  per-outbound applicability matrix (TCP masks on UDP-only outbounds and UDP masks / `quicParams`
+  on TCP-only outbounds are errors instead of silent no-ops). Also covers
+  `xhttp-opts.download-settings.finalmask`. Failure policy matches other bad proxy keys.
+- `finalmask` reference in `website/guide/proxies.md`, examples in `config.example.yaml`, notes in
+  `docs/migration-from-go-mihomo.md`, `docs/gap-analysis.md`, `docs/crust/GAPS.md`, `README.md`.
+- `docs/crust/xray2mihomo.py`: translates `streamSettings.finalmask` (`tcp`, `udp`, `quicParams`) and
+  drops, with a warning, what the target outbound cannot use; `docs/crust/test_xray2mihomo.py`.
+
+### Changed
+
+- `meow-config` depends on `xcommon` directly (validation only).
+
 ## [0.32.0] - 2026-12-14 (CRUST)
 
 #### Что нового

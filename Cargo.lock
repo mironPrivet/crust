@@ -2391,6 +2391,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "x25519-dalek",
+ "xcommon",
  "zip",
 ]
 

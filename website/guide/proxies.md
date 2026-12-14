@@ -497,6 +497,303 @@ is no connection to carry it.
 
 ---
 
+## Traffic masks — `finalmask`
+
+`finalmask` is Xray's `streamSettings.finalmask` block: a stack of obfuscation
+layers that sit directly on the socket (TCP) or on every QUIC datagram (UDP).
+The block is copied from an Xray config as is. Keys *inside* `finalmask` keep
+Xray's camelCase spelling (`quicParams`, `packetSize`, `allowedSourceIPs`);
+only the proxy's own keys are kebab-case as in mihomo.
+
+```yaml
+proxies:
+  - name: vless-masked
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000000
+    tls: true
+    finalmask:
+      tcp:
+        - type: fragment
+          settings: { packets: tlshello, lengths: ["10-20"], delays: ["1-2"] }
+        - type: sudoku
+          settings: { password: "change-me" }
+```
+
+`tcp:` and `udp:` are lists of `{type, settings}` entries (`settings` is
+optional). `quicParams:` is a mapping. These three are the only keys.
+`type` is written lower case, exactly as below.
+
+### Which outbounds take it
+
+| Outbound | `finalmask.tcp` | `finalmask.udp` | `quicParams` |
+| --- | --- | --- | --- |
+| `ss`, `http`, `socks5`, `direct` | yes | **error** (TCP only) | **error** |
+| `vless` with `network: tcp`/`ws`/`grpc`/`h2`/`httpupgrade`, or `xhttp` over TCP | yes | **error** | **error** |
+| `vless` with `network: xhttp` + `alpn: [h3]` + `tls: true`, no `reality-opts` (HTTP/3) | **error** | yes | yes |
+| `hysteria2` | **error** (UDP only) | yes | yes |
+| `xhttp-opts.download-settings` | by its own transport, same two rows as `vless` | | |
+
+Every other type (`anytls`, `trusttunnel`, `snell`, `wireguard`, …) has no
+`finalmask`; the key is reported as an unknown key. A mask the connection could
+never use is an error, not a silent no-op: `finalmask.tcp` on Hysteria 2 or
+`finalmask.udp` on a TCP-only VLESS is refused with a message that names the
+fix. For `network: xhttp`, `alpn: [h3]` alone is not enough: without
+`tls: true` or with `reality-opts` the connection stays on TCP and the UDP
+masks would never run. The download connection of `xhttp-opts.download-settings`
+(also inside `extra`) can carry its own `finalmask` and is checked the same way.
+
+### Validation
+
+A `finalmask` is checked when the proxy is loaded, before any adapter is
+built. It follows the policy of every other bad proxy key: the proxy is kept
+out of service (the name stays bound to an unavailable node, so a rule or group
+naming it never silently falls through to `DIRECT`) and the reason is logged
+as `proxies: '<name>' failed to parse (<proxy type>[<name>]: finalmask…)`.
+With `strict: true` the same defect refuses the whole config.
+
+Checked: the block is a mapping with only `tcp`/`udp`/`quicParams`; each list
+holds objects with a string `type` that exists for that list and an object (or
+absent) `settings`; each mask's own settings; the position rules below;
+`quicParams` field by field (ranges, units, congestion rules); `udphop`
+settings; a top-level `obfs:` on Hysteria 2 beside a `salamander` mask
+(the mask would be ignored). Unknown keys *inside* `quicParams` are logged
+and ignored, as Go Xray does.
+
+### TCP masks
+
+`finalmask.tcp` is a list; the **first** entry is innermost (next to the
+payload), the **last** is next to the socket, as in Xray. `fragment` splits
+what finally goes to the socket and is the same layer as the proxy-level
+`tls-fragment:` key (a node may use either). On VLESS the masks sit under TLS
+and REALITY, i.e. they wrap the raw TCP connection.
+
+| `type` | Settings | What it does |
+| --- | --- | --- |
+| `fragment` | `packets` (`tlshello` or a range such as `1-3`), `lengths`/`length`, `delays`/`delay` (ms), `maxSplit` | Splits the first writes into small segments with pauses (anti-DPI). Accepted more than once, but only the first entry is applied. A proxy-level `tls-fragment:`/`fragment:` key wins over it |
+| `header-custom` | `clients`, `servers`, `errors`: lists of item sequences (see below) | A scripted multi-round handshake before the payload: the client writes `clients[i]`, reads `servers[i]`, and so on |
+| `proxy-protocol` | `version`: `1` or `2` (default `2`) | Writes one HAProxy PROXY header before the first payload byte. At most once, and it must be the **last** entry (it goes on the wire first and unmasked); `filter` may follow it |
+| `noise` | `noise`: items `{type, packet, rand, randRange, delay}` | Raw bytes written before everything else, then the stream continues. TCP noise needs a **fixed length** (a `packet`, or `rand: N`) because the peer strips it by length |
+| `header/http` | `host` (default `www.example.com`), `path` (`/`), `method` (`GET`) | A fake HTTP/1.1 request preamble; the server skips up to the blank line |
+| `header/dns` | `domain` | A fake DNS query preamble (2-byte length prefix) |
+| `filter` | `allowedSourceIPs`, `blockedSourceIPs` (lists of IPs/CIDRs) | Allow/deny by peer address. Only acts on inbounds, so it does nothing on a client outbound; accepted and harmless anywhere in the list |
+| `sudoku` | `password`, `ascii` (`entropy` default, `ascii`), `customTable`/`customTables`, `paddingMin`, `paddingMax` | Sudoku-grid byte encoding of the stream |
+| `realm` | `url` (`realm://token@host[:port]/id`, or `realm+http://`), `stunServers`, `ipMode` | Punch-packet preamble derived from the token and id |
+| `xmc` | `hostname`, `password`, `profiles[]` (`username`, `uuid`, `texturesValue`, `texturesSignature`) | Minecraft login handshake, then AES-128-CFB8 framed data |
+
+```yaml
+finalmask:
+  tcp:
+    - type: fragment
+      settings: { packets: tlshello, lengths: ["10-20", "100-200"], delays: ["1-2", "4-8"], maxSplit: 4 }
+    - type: header-custom
+      settings:
+        clients:
+          - - { type: str, packet: "HELLO" }
+        servers:
+          - - { type: str, packet: "WORLD" }
+    - type: sudoku
+      settings: { password: "change-me", ascii: ascii, paddingMin: 10, paddingMax: 30 }
+```
+
+Ordering for `header-custom`: what a `header-custom` at position *k* writes
+goes through the codecs (`sudoku`, `realm`, `xmc`) at positions after *k* only,
+so `[header-custom, sudoku]` sends the header sudoku-encoded and
+`[sudoku, header-custom]` sends it raw. `noise`, `header/http`, `header/dns`
+and `proxy-protocol` are always raw and first on the wire, wherever they are
+listed.
+
+#### `header-custom` items
+
+A sequence is a list of items; each item sets exactly one of:
+
+| Item key | Meaning |
+| --- | --- |
+| `packet` + `type` | Fixed bytes. `type`: `str`, `hex`, `base64`, or `array` (a list of byte values; also the default) |
+| `rand: N` (+ `randRange: "0-255"`) | `N` random bytes, each within the byte range |
+| `reuse: name` | Bytes saved earlier by an item with `capture: name` |
+| `transform: {op, args}` | A computed value: `concat`, `slice`, `be16`/`be32`/`le16`/`le32`/`le64`, `xor16`/`xor32`, `pad`, `truncate`, `add`/`sub`/`and`/`or`/`shl`/`shr`. An argument is `{bytes, type}`, `{u64}`, `{reuse}`, `{metadata}` or a nested `{transform}` |
+| `delay: "ms"` (TCP only) | Pause after the item |
+
+`capture: name` stores the item's bytes (or what the peer sent in that slot)
+for later `reuse`, which is how a DNS-like header echoes a random id. Values
+and variables are bounded (1 MiB; 256 variables) and `transform` nests at
+most 32 deep. UDP uses `client`/`server` item lists and `mode: prefix`
+(default) or `standalone` (see UDP).
+
+### UDP masks
+
+`finalmask.udp` wraps every datagram of the QUIC connection (Hysteria 2, VLESS
+xhttp over HTTP/3). **The last entry is closest to the wire.** Datagrams are
+sealed first entry first and opened last entry first.
+
+| `type` | Settings | What it does |
+| --- | --- | --- |
+| `header-custom` | `mode` (`prefix` default, or `standalone`), `client`, `server`: item lists (see above) | `prefix`: every datagram gets the client/server items in front, matched and stripped on read. `standalone`: one handshake per peer, then raw datagrams |
+| `mkcp-legacy` | `header` (`srtp`, `utp`, `wechat`, `dtls`, `wireguard`, `dns`), `value` | Xray's mKCP header/obfuscation dispatcher: with `header` a fake-protocol header (`value` is the domain for `dns`); with only `value` AES-128-GCM keyed by it; with neither the FNV/XOR "original" scrambler |
+| `mkcp-original` | none | The FNV-1a + length + XOR cascade scrambler (alias of an empty `mkcp-legacy`) |
+| `mkcp-aes128gcm` | `password` | SHA-256 of the password keys AES-128-GCM per datagram (authenticated) |
+| `header-srtp`, `header-utp`, `header-wechat`, `header-dtls`, `header-wireguard` | none | Fake RTP/uTP/WeChat/DTLS/WireGuard header in front of each datagram |
+| `header-dns` | `domain` | Fake DNS message header |
+| `noise` | `noise`: items, `reset` | Extra junk datagrams sent ahead of real ones, see below |
+| `salamander` | `password` (at least 4 bytes), optional `packetSize` | Hysteria 2 Salamander obfuscation; `packetSize` (for example `"512-1200"`, max `2048`) switches to **Gecko** (handshake fragmentation and padding). Only on `hysteria2`; mutually exclusive with the top-level `obfs:` key |
+| `sudoku` | as TCP | Per-datagram Sudoku encoding |
+| `xdns` | `domains[]` (`names`, `lenLimit`, `labelLimit`, `types`, `edns0`), `extraPoll` | Each datagram framed as a DNS message with a base32 subdomain and TXT/A/AAAA/CNAME records |
+| `xicmp` | `ips`, `dgram` | Each datagram framed as an ICMP echo with an RFC 1071 checksum. Must be the last entry |
+| `realm` | as TCP | Punch-packet filter/generator |
+| `xmc` | as TCP | AES-128-CFB8 over Minecraft-style framing |
+| `udphop` | `mode`, `interval`, `remoteIPs`, `remotePorts` | Client-side port/IP hopping, see below. Must be the last entry |
+| `filter` | `allowedSourceIPs`, `blockedSourceIPs` | As TCP |
+
+Ordering rules enforced at load: `udphop` and `xicmp` must be the last entry
+(`xicmp` and `udphop` cannot both be present); at most one `salamander` and one
+`udphop`; after a `salamander` only `filter` and `udphop` may follow, so put
+`salamander` last (or just before `udphop`); a Gecko `salamander` (with
+`packetSize`) can only be combined with `filter` and `udphop`, no other layer.
+`udphop` is client-only.
+
+```yaml
+- name: hy2-masked
+  type: hysteria2
+  server: example.com
+  port: 443
+  password: secret
+  sni: example.com
+  finalmask:
+    udp:
+      - type: noise
+        settings:
+          reset: "30-60"
+          noise:
+            - { type: str, packet: "GET / HTTP/1.1" }
+            - { type: exp, packet: "<b 0d0a0d0a><t><r 24><rc 20-40><rd 8><c><n>" }
+      - type: header-srtp
+      - type: salamander
+        settings: { password: "obfs-pass" }
+    quicParams:
+      congestion: bbr
+      maxIdleTimeout: 60
+```
+
+#### UDP `noise`
+
+`reset` (seconds, a number or `"min-max"`) is an idle timer per peer: the noise
+goes out before the first datagram and again after the peer was quiet for
+`reset`; without it the noise is sent once. Each item is one datagram:
+
+- `{ type: str|hex|base64|array, packet: ... }`: fixed bytes;
+- `{ rand: "50-100", randRange: "0-255" }`: random bytes of a random length;
+- `{ type: exp, packet: "<expression>" }`: a new packet at every send;
+- `delay: "ms"` pauses after the item. An item may not set both `packet` and `rand`.
+
+`exp` expressions are a sequence of tags, whitespace allowed around and inside
+tags, tags in lower case only:
+
+| Tag | Expands to |
+| --- | --- |
+| `<b 0d0a0d0a>` | fixed bytes in hex (at least one byte; a `0x` prefix is allowed) |
+| `<r 24>` / `<r 8-32>` | random bytes (size drawn at every send, `0..=65535`) |
+| `<rc 20-40>` | random ASCII letters |
+| `<rd 8>` | random ASCII digits |
+| `<t>` | Unix time in seconds, 4 bytes big endian |
+| `<c>` | counter, 4 bytes big endian, starts at 1 per mask |
+| `<n>` | 8 random bytes |
+
+Xray's Lua `noise.script` is **not** supported: a non-empty `script` is
+refused at load.
+
+#### `udphop`
+
+```yaml
+- type: udphop
+  settings:
+    mode: intervalLocal            # intervalLocal | intervalRemote | perConnRemote, comma separated
+    interval: "10-30"              # seconds, at least 5, default 30
+    remoteIPs: ["203.0.113.0/28"]  # used by the *Remote modes
+    remotePorts: "20000-30000,443" # used by the *Remote modes
+```
+
+`intervalLocal` opens a new local UDP socket every interval, `intervalRemote`
+also picks a new remote IP/port every interval, `perConnRemote` picks them once
+per connection. The `*Remote` modes make the server see a different port, so
+the server must listen on the whole `remotePorts` set and `remoteIPs`: that is
+the operator's server-side setup, crust only ships the client. `udphop`
+applies to the client only.
+
+### `quicParams`
+
+QUIC tuning for the connection under `hysteria2` and VLESS xhttp over HTTP/3.
+Key names are Xray's. Every key is optional; unset means "the transport's
+default".
+
+| Key | Values and limits |
+| --- | --- |
+| `congestion` | `reno`, `bbr`, `brutal`, `force-brutal`. Default `brutal` on Hysteria 2 (the rate is negotiated with the server; BBR when there is none), `bbr` on xhttp. `brutal` is refused on xhttp/HTTP/3 (use `force-brutal`, `bbr` or `reno`); `force-brutal` needs `brutalUp` |
+| `bbrProfile` | `conservative`, `standard` (default), `aggressive` |
+| `brutalUp`, `brutalDown` | Bandwidth, number of bits per second or a string with a unit (`"100 mbps"`, `"20 mb"`, `"1g"`); units are decimal, `mb` means megabit like `mbps`. At least 65536 bytes/s (about 524 kbps) when set |
+| `brutalDisableLossCompensation` | bool |
+| `initStreamReceiveWindow`, `maxStreamReceiveWindow`, `initConnectionReceiveWindow`, `maxConnectionReceiveWindow` | Bytes, each at least `16384` when set |
+| `maxIdleTimeout` | Seconds, `4`..`120` |
+| `keepAlivePeriod` | Seconds, `2`..`60` |
+| `maxIncomingStreams` | At least `8` |
+| `disablePathMTUDiscovery`, `disableGSO`, `disableStatelessReset`, `disableChromeParrot`, `debug` | bool. The client mimics Chrome's QUIC ClientHello and transport parameters by default (which also pins the idle timeout, initial windows and stream limit to Chrome's values); `disableChromeParrot: true` turns that off |
+| `udpHop` | `ports` (`"20000-50000,443"`), `interval` (seconds, at least 5, default 30). Documented by Xray but ignored by Xray's own loader; checked here for shape only |
+
+```yaml
+finalmask:
+  quicParams:
+    congestion: force-brutal
+    brutalUp: "100 mbps"
+    brutalDown: "200 mbps"
+    maxIdleTimeout: 60
+    keepAlivePeriod: 10
+```
+
+Key names inside `quicParams` match case-insensitively and an unknown key is
+logged and ignored (as in Xray); a wrong *value* is an error.
+
+### Interop with Xray
+
+The masks come from the shared `xcommon` crate that xrust also uses. What was
+checked against real Xray-core (differential tests in `crates/meow-abi`):
+
+| Wire-compatible with Xray | Notes |
+| --- | --- |
+| TCP `fragment`, `sudoku`, single-round `header-custom`, `proxy-protocol` | `[sudoku, header-custom]` order only: in `[header-custom, sudoku]` Xray encodes the header with sudoku but crust writes it raw. `proxy-protocol` must be the last entry here (Xray also accepts it earlier, encoded by later masks) |
+| UDP `mkcp-legacy` (all headers, AES), `header-custom` (prefix mode), `sudoku`, `noise`, `salamander`/Gecko | |
+| `quicParams`, `udphop` settings validation | Same rules and messages as Xray's loader |
+
+| xrust/crust only (Xray has no such mask) | |
+| --- | --- |
+| TCP `noise`, `header/http`, `header/dns`, TCP `realm` | Use them only against xrust or crust servers |
+| UDP aliases `mkcp-original`, `mkcp-aes128gcm`, `header-srtp`/`-utp`/`-wechat`/`-dtls`/`-wireguard`/`-dns` | Same bytes as the matching `mkcp-legacy` form |
+
+| Simplified, **not** wire-compatible with Xray | |
+| --- | --- |
+| `xmc` (TCP and UDP) | No padding presets or real key exchange |
+| `xdns`, `xicmp` | One datagram per DNS/ICMP message, not Xray's full DNS/ICMP tunnel |
+| `realm` | Only the punch packet matches Xray; there is no STUN or rendezvous |
+| UDP `header-custom` `mode: standalone` | crust frames every datagram; Xray does a one-off handshake |
+| Multi-round TCP `header-custom` | Works between crust/xrust; not tested against Xray |
+
+Other differences from Xray: `"servers": null` in a TCP `header-custom` is an
+error here; a `salamander` password under 4 bytes is refused at load (Xray
+refuses it at dial time); an empty UDP `noise` item is not sent.
+
+### Not supported
+
+- Lua `noise.script` in UDP `noise` (refused at load).
+- Server-side roles: `finalmask` is read from `proxies:` only. Listeners and
+  inbounds take no `finalmask`, so `filter` has nothing to act on, and the
+  server parts of `udphop` (`intervalRemote` / `perConnRemote` need a server
+  that listens on the hop ports and addresses) must be provided by the
+  server (xrust/Xray).
+- `finalmask` on `trojan`, `vmess`, `anytls`, `trusttunnel`, `snell` and
+  `wireguard` nodes.
+
+
+
 ## TLS & privacy features
 
 Across the TLS-capable protocols meow-rs supports:

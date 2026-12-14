@@ -635,6 +635,7 @@ pub(crate) fn parse_static_proxy_with_hints(
                 .get("name")
                 .and_then(|v| v.as_str())
                 .ok_or("missing proxy name")?;
+            crate::validation::finalmask::check_node("direct", name, config)?;
             let adapter = parse_direct(name, config, ipv6, Some(slot))?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter))
@@ -1052,6 +1053,9 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_with_hints_typed(
     // wrapper the leaf produces. Provider nodes reach the same fields
     // through this single parse path.
     let node_opts = parse_node_dialer_opts(config, name)?;
+    // Deep `finalmask:` check (shape, mask lists, quicParams, carrier fit) before
+    // any adapter is built, so a bad block fails the node like any bad key.
+    crate::validation::finalmask::check_node(proxy_type, name, config)?;
     // Every consumer arm below is feature-gated; a build with none of the
     // uTLS-aware protocols compiled in would otherwise warn it unused.
     let _ = global_client_fingerprint;
@@ -10049,10 +10053,6 @@ password: secret
 skip-cert-verify: true
 finalmask:
   udp:
-    - type: salamander
-      settings:
-        password: "obfs-password"
-        packetSize: "512-1200"
     - type: noise
       settings:
         noise:
@@ -10081,8 +10081,6 @@ finalmask:
       settings:
         domains:
           - names: ["t.example.com"]
-    - type: xicmp
-      settings: {}
     - type: realm
       settings:
         url: "realm://t@r.example/i"
@@ -10095,6 +10093,8 @@ finalmask:
             uuid: "550e8400-e29b-41d4-a716-446655440000"
             texturesValue: "dg=="
             texturesSignature: "cw=="
+    - type: xicmp
+      settings: {}
 "#,
         );
         let proxy = parse_proxy(&node).expect("Hysteria2 with all finalmask.udp masks parses");
