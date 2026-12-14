@@ -635,6 +635,7 @@ pub(crate) fn parse_static_proxy_with_hints(
                 .get("name")
                 .and_then(|v| v.as_str())
                 .ok_or("missing proxy name")?;
+            crate::validation::finalmask::check_node("direct", name, config)?;
             let adapter = parse_direct(name, config, ipv6, Some(slot))?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter))

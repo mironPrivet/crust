@@ -407,3 +407,31 @@ fn proxy_protocol_must_be_last_and_single() {
         Some("only once"),
     );
 }
+
+#[test]
+fn bad_finalmask_on_direct_with_resolver_slot_is_refused() {
+    // `type: direct` with a resolver slot is parsed by its own arm, which must
+    // run the same check.
+    let cfg: HashMap<String, serde_json::Value> = serde_saphyr::from_str(&format!(
+        "{}finalmask: {{udp: [{{type: noise}}]}}\n",
+        "name: dd\ntype: direct\n"
+    ))
+    .unwrap();
+    let resolver = std::sync::Arc::new(meow_dns::Resolver::new(
+        vec![],
+        vec![],
+        meow_common::DnsMode::Normal,
+        meow_trie::DomainTrie::new(),
+        false,
+        false,
+    ));
+    let slot = meow_dns::new_resolver_slot(resolver);
+    let err = crate::proxy_parser::parse_static_proxy(&cfg, false, Some(&slot), None, None)
+        .err()
+        .expect("must fail");
+    assert!(
+        err.message().contains("finalmask.udp is set but"),
+        "{}",
+        err.message()
+    );
+}
