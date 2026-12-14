@@ -38,8 +38,9 @@
 //! `client-fingerprint`). A field written in `quicParams` is applied *after*
 //! the profile and overrides its value; it is the user's explicit choice.
 
+pub use xcommon::finalmask::udp::UdpLayers;
 pub use xcommon::finalmask::params::{
-    parse_bandwidth, BbrProfile, Congestion, PortList, QuicParams, QuicTransport, QuicUdpHop,
+    parse_bandwidth, parse_int32_range, BbrProfile, Congestion, PortList, QuicParams, QuicTransport, QuicUdpHop,
     UdpHopSettings,
 };
 

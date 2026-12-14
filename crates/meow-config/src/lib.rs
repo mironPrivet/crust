@@ -16,6 +16,8 @@ pub mod ech_dns;
     not(any(target_os = "ios", target_os = "android"))
 ))]
 pub mod external_ui;
+#[cfg(feature = "hysteria2")]
+mod finalmask_quic;
 pub mod geodata;
 pub mod internal_http;
 mod private_file;
