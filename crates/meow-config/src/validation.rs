@@ -9,6 +9,8 @@
 use std::collections::{BTreeMap, HashMap};
 use tracing::warn;
 
+pub(crate) mod finalmask;
+
 /// mihomo keys this build deliberately does not implement, mapped to
 /// (tracking issue, why). Anything else unknown is `Unrecognized`; any
 /// `brutal-*` key is Unsupported without a registry entry (open-ended

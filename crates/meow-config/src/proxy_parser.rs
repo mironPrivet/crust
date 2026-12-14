@@ -1052,6 +1052,9 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_with_hints_typed(
     // wrapper the leaf produces. Provider nodes reach the same fields
     // through this single parse path.
     let node_opts = parse_node_dialer_opts(config, name)?;
+    // Deep `finalmask:` check (shape, mask lists, quicParams, carrier fit) before
+    // any adapter is built, so a bad block fails the node like any bad key.
+    crate::validation::finalmask::check_node(proxy_type, name, config)?;
     // Every consumer arm below is feature-gated; a build with none of the
     // uTLS-aware protocols compiled in would otherwise warn it unused.
     let _ = global_client_fingerprint;
