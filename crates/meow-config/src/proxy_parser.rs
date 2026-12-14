@@ -1138,20 +1138,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_with_hints_typed(
                 plugin
             };
 
-            let mut ss_dialer: Arc<dyn meow_proxy::dialer::TcpDialer> =
-                if let Some(frag_cfg) = parse_fragment_opts(config)? {
-                    Arc::new(meow_proxy::dialer::FragmentDialer::new(
-                        Arc::clone(dialer),
-                        frag_cfg,
-                    ))
-                } else {
-                    Arc::clone(dialer)
-                };
-            if let Some(tcp_masks) = parse_finalmask_tcp_opts(config)? {
-                ss_dialer = Arc::new(meow_proxy::dialer::FinalmaskDialer::new(
-                    ss_dialer, tcp_masks,
-                ));
-            }
+            let ss_dialer = wrap_tcp_dialer(config, dialer)?;
 
             #[cfg_attr(not(feature = "mux"), allow(unused_mut))]
             let mut adapter = ShadowsocksAdapter::new(
@@ -1851,6 +1838,7 @@ fn parse_http(
             None => Vec::new(),
         };
 
+    let dialer = wrap_tcp_dialer(config, dialer)?;
     Ok(HttpAdapter::new(
         name,
         server,
@@ -1859,7 +1847,7 @@ fn parse_http(
         tls,
         skip_cert_verify,
         extra_headers,
-        Arc::clone(dialer),
+        dialer,
     ))
 }
 
@@ -1909,16 +1897,8 @@ fn parse_socks5(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
-    Ok(Socks5Adapter::new(
-        name,
-        server,
-        port,
-        auth,
-        tls,
-        skip_cert_verify,
-        Arc::clone(dialer),
-    )
-    .with_udp(udp))
+    let dialer = wrap_tcp_dialer(config, dialer)?;
+    Ok(Socks5Adapter::new(name, server, port, auth, tls, skip_cert_verify, dialer).with_udp(udp))
 }
 
 /// Parse a `type: direct` proxy block into a [`DirectAdapter`].
@@ -2019,6 +1999,9 @@ fn parse_direct(
 
     if let Some(frag_cfg) = parse_fragment_opts(config)? {
         adapter = adapter.with_fragment(frag_cfg);
+    }
+    if let Some(tcp_masks) = parse_finalmask_tcp_opts(config)? {
+        adapter = adapter.with_finalmask(tcp_masks);
     }
 
     Ok(adapter)
@@ -5010,8 +4993,55 @@ fn parse_fragment_mapping(
     Ok(Some(cfg))
 }
 
+/// Wraps `dialer` for an outbound that dials TCP itself (ss, http, socks5):
+/// `fragment` goes next to the socket, `finalmask.tcp` masks over it.
+fn wrap_tcp_dialer(
+    config: &HashMap<String, serde_json::Value>,
+    dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
+) -> std::result::Result<Arc<dyn meow_proxy::dialer::TcpDialer>, String> {
+    let mut out: Arc<dyn meow_proxy::dialer::TcpDialer> =
+        if let Some(frag_cfg) = parse_fragment_opts(config)? {
+            Arc::new(meow_proxy::dialer::FragmentDialer::new(
+                Arc::clone(dialer),
+                frag_cfg,
+            ))
+        } else {
+            Arc::clone(dialer)
+        };
+    if let Some(tcp_masks) = parse_finalmask_tcp_opts(config)? {
+        out = Arc::new(meow_proxy::dialer::FinalmaskDialer::new(out, tcp_masks));
+    }
+    Ok(out)
+}
+
+/// The `finalmask.tcp` list of `config`: `None` without `finalmask` /
+/// `tcp`; an error when either is not the right shape.
+fn finalmask_tcp_list(
+    config: &HashMap<String, serde_json::Value>,
+) -> std::result::Result<Option<&Vec<serde_json::Value>>, String> {
+    let Some(fm) = config.get("finalmask") else {
+        return Ok(None);
+    };
+    if fm.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = fm.as_object() else {
+        return Err("finalmask must be a map".into());
+    };
+    match obj.get("tcp") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Array(list)) => Ok(Some(list)),
+        Some(_) => Err("finalmask.tcp must be a list".into()),
+    }
+}
+
 /// Parse per-proxy TLS/TCP fragmentation config (`tls-fragment`, `fragment`, or
 /// Xray-style `finalmask.tcp[].type == "fragment"`).
+///
+/// The top-level `tls-fragment` / `fragment` keys win over a `finalmask.tcp`
+/// entry. Two `fragment` entries in `finalmask.tcp` are an error (the
+/// fragment layer is one, not stackable); an entry without a `type` is
+/// left to [`parse_finalmask_tcp_opts`], which reports it.
 fn parse_fragment_opts(
     config: &HashMap<String, serde_json::Value>,
 ) -> std::result::Result<Option<meow_transport::fragment::FragmentConfig>, String> {
@@ -5021,37 +5051,41 @@ fn parse_fragment_opts(
     {
         return parse_fragment_value(v);
     }
-    if let Some(fm) = config.get("finalmask") {
-        let Some(tcp) = fm.get("tcp").and_then(serde_json::Value::as_array) else {
-            return Ok(None);
-        };
-        for mask in tcp {
-            let kind = mask
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            if kind == "fragment" {
-                return parse_fragment_mapping(mask.get("settings").unwrap_or(mask));
+    let Some(tcp) = finalmask_tcp_list(config)? else {
+        return Ok(None);
+    };
+    let mut found = None;
+    for mask in tcp {
+        let kind = mask
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if kind == "fragment" {
+            if found.is_some() {
+                return Err("finalmask.tcp: more than one fragment entry".into());
             }
+            found = Some(mask.get("settings").unwrap_or(mask));
         }
     }
-    Ok(None)
+    match found {
+        Some(settings) => parse_fragment_mapping(settings),
+        None => Ok(None),
+    }
 }
 
 /// Parse Xray-style `finalmask.tcp` entries other than `fragment` (`noise`,
 /// `header-custom`, `header/http`, `header/dns`, `filter`, `sudoku`, `realm`,
-/// `xmc`).
+/// `xmc`, `proxy-protocol`); `fragment` is [`parse_fragment_opts`]'s. An
+/// unknown type, a UDP-only type (`salamander`, `xdns`, `mkcp-*`, `header-srtp`
+/// ...), a `proxy-protocol` that is repeated or not the last entry, and any
+/// invalid settings are errors. `fragment` entries and `filter` do not
+/// count for the `proxy-protocol` order (crust always puts the fragment
+/// layer next to the socket, below the masks).
 fn parse_finalmask_tcp_opts(
     config: &HashMap<String, serde_json::Value>,
 ) -> std::result::Result<Option<meow_transport::finalmask::TcpMasks>, String> {
-    let Some(fm) = config.get("finalmask") else {
+    let Some(list) = finalmask_tcp_list(config)? else {
         return Ok(None);
-    };
-    let Some(tcp) = fm.get("tcp") else {
-        return Ok(None);
-    };
-    let Some(list) = tcp.as_array() else {
-        return Err("finalmask.tcp must be a list".into());
     };
     let masks = meow_transport::finalmask::compile_tcp(list)?;
     if masks.masks().is_empty() {
@@ -9800,6 +9834,83 @@ tls: true
             .fragment_config()
             .expect("direct finalmask wired");
         assert_eq!(frag_fm.packets, FragmentPackets::Range { from: 1, to: 3 });
+    }
+
+    #[test]
+    fn parse_direct_with_finalmask_tcp_wires_masks_and_fragment() {
+        use meow_transport::finalmask::TcpMask;
+
+        let cfg = proxy_config(
+            "finalmask:\n  tcp:\n    - type: fragment\n      settings:\n        packets: tlshello\n        length: 10-30\n        delay: 1-2\n    - type: noise\n      settings:\n        noise:\n          - type: str\n            packet: HELLO\n    - type: proxy-protocol\n      settings:\n        version: 1\n",
+        );
+        let adapter = parse_direct("direct-fm", &cfg, true, None).unwrap();
+        let masks = adapter.finalmask_masks().expect("direct masks wired");
+        // `fragment` stays with the fragment layer.
+        assert_eq!(masks.masks().len(), 2);
+        assert!(matches!(masks.masks()[0], TcpMask::Noise(_)));
+        assert!(matches!(masks.masks()[1], TcpMask::ProxyProtocol(_)));
+        assert!(adapter.fragment_config().is_some());
+
+        // Without `finalmask` (or with only `fragment`) nothing is wired.
+        let plain = parse_direct("d", &proxy_config("udp: true\n"), true, None).unwrap();
+        assert!(plain.finalmask_masks().is_none());
+        let only_frag = proxy_config(
+            "finalmask:\n  tcp:\n    - type: fragment\n      settings:\n        packets: tlshello\n        length: 10-30\n        delay: 1-2\n",
+        );
+        let adapter = parse_direct("d", &only_frag, true, None).unwrap();
+        assert!(adapter.finalmask_masks().is_none() && adapter.fragment_config().is_some());
+    }
+
+    #[test]
+    fn finalmask_tcp_errors_are_reported_for_every_tcp_outbound() {
+        let wrap = |tcp: &str| {
+            let mut m = proxy_config(&format!("finalmask:\n  tcp:\n{tcp}"));
+            m.insert("name".into(), "n".into());
+            m
+        };
+        let order = wrap("    - type: proxy-protocol\n    - type: noise\n      settings:\n        noise:\n          - type: str\n            packet: A\n");
+        let twice = wrap("    - type: proxy-protocol\n    - type: proxy-protocol\n");
+        let badver = wrap("    - type: proxy-protocol\n      settings:\n        version: 7\n");
+        let udp_only = wrap("    - type: salamander\n      settings:\n        password: pw\n");
+        let udp_hdr = wrap("    - type: header-srtp\n");
+        let unknown = wrap("    - type: lua\n");
+        let two_frag = wrap("    - type: fragment\n      settings:\n        packets: tlshello\n        length: 10-30\n        delay: 1-2\n    - type: fragment\n      settings:\n        packets: all\n        length: 10-30\n        delay: 1-2\n");
+        let not_list = proxy_config("finalmask:\n  tcp: {}\n");
+        for (cfg, want) in [
+            (&order, "last"),
+            (&twice, "only once"),
+            (&badver, "version"),
+            (&udp_only, "UDP-only"),
+            (&udp_hdr, "UDP-only"),
+            (&unknown, "unsupported finalmask.tcp type"),
+            (&two_frag, "more than one fragment"),
+            (&not_list, "must be a list"),
+        ] {
+            let e = parse_direct("d", cfg, true, None)
+                .err()
+                .expect("direct refuses");
+            assert!(e.contains(want), "direct: {e} (want {want})");
+            assert!(parse_fragment_opts(cfg).is_err() || parse_finalmask_tcp_opts(cfg).is_err());
+        }
+    }
+
+    #[test]
+    fn parse_http_and_socks5_with_finalmask_tcp_wrap_the_dialer() {
+        let masks = "finalmask:\n  tcp:\n    - type: noise\n      settings:\n        noise:\n          - type: str\n            packet: A\n";
+        for kind in ["http", "socks5"] {
+            let mut cfg = proxy_config(&format!(
+                "name: node-{kind}\ntype: {kind}\nserver: 198.51.100.1\nport: 1080\n{masks}"
+            ));
+            if let Err(e) = parse_proxy(&cfg) {
+                panic!("{kind} with masks parses: {e}");
+            }
+            cfg.insert(
+                "finalmask".into(),
+                serde_json::json!({"tcp": [{"type": "proxy-protocol"}, {"type": "sudoku", "settings": {"password": "pw"}}]}),
+            );
+            let e = parse_proxy(&cfg).err().expect("order error");
+            assert!(e.contains("last"), "{kind}: {e}");
+        }
     }
 
     #[cfg(feature = "vless")]

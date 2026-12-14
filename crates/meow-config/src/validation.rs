@@ -252,6 +252,7 @@ const HTTP_NODE_KEYS: &[&str] = &[
     "username",
     "password",
     "headers",
+    "finalmask",
 ];
 
 const SOCKS5_NODE_KEYS: &[&str] = &[
@@ -262,6 +263,7 @@ const SOCKS5_NODE_KEYS: &[&str] = &[
     "username",
     "password",
     "udp",
+    "finalmask",
 ];
 
 const DIRECT_NODE_KEYS: &[&str] = &[
