@@ -9,6 +9,20 @@ the canonical, in-repo source a release is cut from.
 ## [Unreleased]
 
 #### Что нового
+- `finalmask` по Xray-core (мастер 2026-12-12): новые маски и параметры в блоке `finalmask:` прокси
+  (ключи прокси в стиле mihomo, внутри блока camelCase как в Xray).
+  - TCP: `proxy-protocol` (PROXY v1/v2), `header-custom` с несколькими раундами, `errors`,
+    `capture`/`reuse`/`transform` (порядок слоёв как в Go: `[header-custom, sudoku]` пишет заголовок
+    через sudoku). Для `direct`, `http` и `socks5` TCP-маски теперь действительно применяются.
+  - UDP: `noise` с `type: "exp"`, `header-custom` в режимах `prefix` и `standalone`,
+    `salamander`/Gecko и `udphop` на VLESS XHTTP/H3 (раньше молча отбрасывались).
+  - `quicParams` для hysteria2 и VLESS XHTTP/H3: `congestion`, окна, `maxIdleTimeout`,
+    `keepAlivePeriod`, `disablePathMTUDiscovery`, `brutalUp`/`brutalDown`. Ключи mihomo
+    (`up`, `down`, окна, `ports`, `hop-interval`) приоритетнее `finalmask`.
+  - Тип маски читается без учёта регистра, как в Xray. Два `fragment` в `finalmask.tcp` теперь ошибка.
+  - Не поддержаны: Lua `noise.script` (явная ошибка), серверные части `intervalRemote`/`perConnRemote`,
+    `bbrProfile`, `brutalDisableLossCompensation`; `force-brutal` работает как BBRv2 с потолком скорости.
+  - Проверка против настоящего Xray-core: крейт `meow-abi` и Go-тесты `crates/meow-abi/abi_tests`.
 - `finalmask` теперь проверяется при загрузке конфига: форма блока (только `tcp`, `udp`, `quicParams`),
   типы и настройки масок, порядок (`udphop`/`xicmp` последними, `salamander`, `proxy-protocol`),
   `quicParams` (диапазоны, единицы, правила `congestion`) и `udphop`. Маска, которая не сможет
