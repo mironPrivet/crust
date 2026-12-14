@@ -2400,7 +2400,7 @@ fn reject_unsupported_anytls_options(
 ///
 /// upstream: `adapter/outbound/hysteria2.go`
 #[cfg(feature = "hysteria2")]
-fn parse_hysteria2(
+pub(crate) fn parse_hysteria2(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
     dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
@@ -2440,17 +2440,50 @@ fn parse_hysteria2(
     }
     let finalmask_udp =
         parse_finalmask_udp_opts(config).map_err(|e| format!("hysteria2[{name}]: {e}"))?;
+    // Precedence: explicit mihomo keys > finalmask.* > defaults.
+    let fm = crate::finalmask_quic::parse(
+        name,
+        config,
+        meow_proxy::quic_params::QuicTransport::Hysteria,
+        up_bps,
+    )
+    .map_err(|e| format!("hysteria2[{name}]: {e}"))?;
     if obfs.is_none() {
-        if let Some((fm_obfs, fm_pw)) =
-            parse_finalmask_udp_salamander(config).map_err(|e| format!("hysteria2[{name}]: {e}"))?
-        {
-            obfs = Some(fm_obfs);
-            obfs_password = Some(fm_pw);
+        if let Some(fm_obfs) = &fm.obfs {
+            obfs = Some(match fm_obfs.gecko {
+                Some((min_packet_size, max_packet_size)) => meow_proxy::Hy2Obfs::Gecko {
+                    min_packet_size,
+                    max_packet_size,
+                },
+                None => meow_proxy::Hy2Obfs::Salamander,
+            });
+            obfs_password = Some(fm_obfs.password.clone());
         }
+    } else if fm.obfs.is_some() {
+        tracing::warn!(
+            "hysteria2[{name}]: `obfs` is set, finalmask.udp salamander is ignored"
+        );
     }
 
     let mut hop_interval = parse_hy2_hop_interval(name, config.get("hop-interval"))?;
     let mut ports = ports;
+    let mut fm = fm;
+    // finalmask hopping fills in only what mihomo's `ports` / `hop-interval`
+    // left unset (mihomo keys win).
+    let (fm_ports, fm_interval) = crate::finalmask_quic::hy2_native_hop(&mut fm);
+    if ports.is_none() {
+        if let Some(fm_ports) = fm_ports {
+            ports = Some(fm_ports);
+            if hop_interval.is_none() {
+                hop_interval = fm_interval;
+            }
+        }
+    } else if fm_ports.is_some() {
+        tracing::warn!(
+            "hysteria2[{name}]: `ports` is set, finalmask hop ports (quicParams.udpHop / \
+             udphop remotePorts) are ignored"
+        );
+    }
     // A `dialer-proxy` chain binds the QUIC connection to one front UDP
     // association — a connected endpoint has no second port to hop to.
     // Hopping config is legal beside it, so warn and drop it rather than
@@ -2462,6 +2495,12 @@ fn parse_hysteria2(
         );
         ports = None;
         hop_interval = None;
+    }
+    if dialer.is_proxy() && fm.udphop.take().is_some() {
+        tracing::warn!(
+            "hysteria2[{name}]: finalmask.udp udphop is ignored with `dialer-proxy` \
+             — a front association is bound to one socket and cannot hop"
+        );
     }
     let fingerprint = parse_hy2_fingerprint(name, config.get("fingerprint"))?;
     let fast_open = config
@@ -2481,11 +2520,14 @@ fn parse_hysteria2(
         })?;
         Ok((n > 0).then_some(n))
     };
+    // mihomo window keys > finalmask.quicParams > crust defaults.
     let windows = meow_proxy::Hy2ReceiveWindows {
-        initial_stream: window("initial-stream-receive-window")?,
-        max_stream: window("max-stream-receive-window")?,
-        initial_conn: window("initial-connection-receive-window")?,
-        max_conn: window("max-connection-receive-window")?,
+        initial_stream: window("initial-stream-receive-window")?
+            .or(fm.knobs.init_stream_window),
+        max_stream: window("max-stream-receive-window")?.or(fm.knobs.max_stream_window),
+        initial_conn: window("initial-connection-receive-window")?
+            .or(fm.knobs.init_conn_window),
+        max_conn: window("max-connection-receive-window")?.or(fm.knobs.max_conn_window),
     };
     let quic_connections = parse_hy2_quic_connections(name, config.get("quic-connections"))?;
     let client_fingerprint =
@@ -2512,6 +2554,10 @@ fn parse_hysteria2(
             windows,
             quic_connections,
             finalmask_udp,
+            finalmask_quic: meow_proxy::quic_params::QuicExtras {
+                knobs: fm.knobs,
+                udphop: fm.udphop,
+            },
             client_fingerprint,
         },
         Some(Arc::clone(dialer)),
@@ -3794,9 +3840,8 @@ fn parse_vless(
                 )
                 .with_client_fingerprint(client_fingerprint.as_deref());
                 let finalmask_udp = parse_finalmask_udp_opts(config)?;
-                if !finalmask_udp.is_empty() {
-                    ep = ep.with_finalmask_udp(finalmask_udp);
-                }
+                ep = crate::finalmask_quic::apply_to_xhttp_h3(name, config, finalmask_udp, ep)
+                    .map_err(|e| format!("vless[{name}]: {e}"))?;
                 if let Some(dl) = download_opener {
                     ep = ep.with_download_opener(dl);
                 }
@@ -3840,8 +3885,14 @@ fn parse_vless(
     #[cfg(feature = "vless-encryption")]
     adapter.set_encryption(vless_encryption);
     #[cfg(feature = "hysteria2")]
-    if let Some(h3) = xhttp_h3_endpoint {
-        adapter = adapter.with_xhttp_h3(h3);
+    {
+        if let Some(h3) = xhttp_h3_endpoint {
+            adapter = adapter.with_xhttp_h3(h3);
+        } else {
+            // finalmask.udp / quicParams need a UDP path: only XHTTP over h3
+            // has one here. Say so instead of dropping them silently.
+            crate::finalmask_quic::warn_ignored(name, config, "this vless transport");
+        }
     }
 
     #[cfg(feature = "mux")]
@@ -4738,9 +4789,8 @@ fn parse_vless_xhttp_download_opener(
             Arc::clone(dialer),
         );
         let finalmask_udp = parse_finalmask_udp_opts(&dl_map)?;
-        if !finalmask_udp.is_empty() {
-            ep = ep.with_finalmask_udp(finalmask_udp);
-        }
+        let ep = crate::finalmask_quic::apply_to_xhttp_h3("download-settings", &dl_map, finalmask_udp, ep)
+            .map_err(|e| format!("vless: download-settings: {e}"))?;
         return Ok(Some(Arc::new(ep)));
     }
 
@@ -5097,7 +5147,8 @@ fn parse_finalmask_tcp_opts(
 
 /// Parse Xray-style `finalmask.udp` per-datagram layers (`noise`,
 /// `header-custom`, `header-*`, `mkcp-*`, `filter`, `sudoku`, `xdns`, `xicmp`,
-/// `realm`, `xmc`). `salamander` and `udphop` are skipped here.
+/// `realm`, `xmc`). `salamander` and `udphop` are skipped here: the callers
+/// apply them through `finalmask_quic` (hysteria2, XHTTP/3).
 #[cfg(any(feature = "hysteria2", test))]
 fn parse_finalmask_udp_opts(
     config: &HashMap<String, serde_json::Value>,
@@ -5112,56 +5163,6 @@ fn parse_finalmask_udp_opts(
         return Err("finalmask.udp must be a list".into());
     };
     meow_transport::finalmask::compile_udp(list, true)
-}
-
-/// Extract an Xray-style `salamander` (with optional Gecko `packetSize`) entry
-/// from `finalmask.udp` when mihomo's top-level `obfs:` is not set.
-#[cfg(feature = "hysteria2")]
-fn parse_finalmask_udp_salamander(
-    config: &HashMap<String, serde_json::Value>,
-) -> std::result::Result<Option<(meow_proxy::Hy2Obfs, String)>, String> {
-    let Some(list) = config
-        .get("finalmask")
-        .and_then(|fm| fm.get("udp"))
-        .and_then(serde_json::Value::as_array)
-    else {
-        return Ok(None);
-    };
-    for entry in list {
-        if entry.get("type").and_then(serde_json::Value::as_str) != Some("salamander") {
-            continue;
-        }
-        let settings = entry.get("settings").unwrap_or(entry);
-        let password = settings
-            .get("password")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or("finalmask.udp salamander requires non-empty settings.password")?
-            .to_string();
-        let obfs = if let Some(ps) = settings
-            .get("packetSize")
-            .or_else(|| settings.get("packet-size"))
-            .filter(|v| !v.is_null())
-        {
-            let (lo, hi) = parse_xhttp_range(ps, "finalmask.udp salamander.packetSize")?;
-            let lo = u16::try_from(lo)
-                .map_err(|_| "finalmask.udp salamander.packetSize out of u16 range")?;
-            let hi = u16::try_from(hi)
-                .map_err(|_| "finalmask.udp salamander.packetSize out of u16 range")?;
-            if hi > 0 {
-                meow_proxy::Hy2Obfs::Gecko {
-                    min_packet_size: lo,
-                    max_packet_size: hi,
-                }
-            } else {
-                meow_proxy::Hy2Obfs::Salamander
-            }
-        } else {
-            meow_proxy::Hy2Obfs::Salamander
-        };
-        return Ok(Some((obfs, password)));
-    }
-    Ok(None)
 }
 
 /// Drop `ech-opts` from a REALITY connection. mihomo's `StreamTLSConn` takes

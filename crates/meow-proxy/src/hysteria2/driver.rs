@@ -12,6 +12,7 @@
 
 use super::auth::Auth;
 use super::obfs::{HopState, Obfs};
+use crate::udp_hop::HopSocket;
 use super::proto::{self, UdpMessage};
 use super::tcp::{DuplexStream, WRITE_BUFFER_BYTES};
 use super::udp::note_drop;
@@ -23,7 +24,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::ReadBuf;
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 
@@ -240,7 +240,7 @@ impl Drop for StreamState {
 /// `hop_interval` for an injected dialer; [`spawn`] also skips `HopState`
 /// construction on this arm).
 pub(crate) enum DriverSocket {
-    Raw(UdpSocket),
+    Raw(HopSocket),
     Io {
         io: Box<dyn SocketIo>,
         /// The address quiche sees as this path's peer — the association's
@@ -265,15 +265,26 @@ impl DriverSocket {
         }
     }
 
+    /// When a `udphop` rotation is due (`Raw` only).
+    fn hop_deadline(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Raw(socket) => socket.hop_deadline(),
+            Self::Io { .. } => None,
+        }
+    }
+
+    /// Runs a due `udphop` rotation (`Raw` only).
+    async fn rotate_if_due(&mut self) {
+        if let Self::Raw(socket) = self {
+            socket.rotate_if_due().await;
+        }
+    }
+
     /// Non-blocking companion to [`Self::recv_from`], for the drain pass
     /// after the select arm's awaited read. `Ok(None)` ends the batch.
     fn try_recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
         match self {
-            Self::Raw(socket) => match socket.try_recv_from(buf) {
-                Ok(v) => Ok(Some(v)),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-                Err(e) => Err(e),
-            },
+            Self::Raw(socket) => socket.try_recv_from(buf),
             Self::Io { io, peer } => {
                 // The noop-waker contract this relies on — the enclosing
                 // select re-polls `poll_recv` on its next wakeup — lives
@@ -328,6 +339,8 @@ struct State {
 struct AuthCtx {
     auth: String,
     rx_bps: u64,
+    /// `quicParams.keepAlivePeriod`; [`KEEP_ALIVE_INTERVAL`] when unset.
+    keep_alive: Duration,
 }
 
 /// Spawn a driver for a freshly created (pre-handshake) `quiche::Connection`.
@@ -382,6 +395,10 @@ pub(crate) async fn spawn(
     let auth = AuthCtx {
         auth: cfg.auth.clone(),
         rx_bps: cfg.rx_bps,
+        keep_alive: cfg
+            .quic
+            .keep_alive_secs
+            .map_or(KEEP_ALIVE_INTERVAL, Duration::from_secs),
     };
     let closed_task = Arc::clone(&closed);
     let task = DriverTask(tokio::spawn(async move {
@@ -419,8 +436,8 @@ async fn run(
     // of it and the advertised max_udp_payload_size), so the cap suffices.
     let mut send_buf = vec![0u8; super::tls::MAX_SEND_UDP_PAYLOAD];
     let mut keep_alive = tokio::time::interval_at(
-        tokio::time::Instant::now() + KEEP_ALIVE_INTERVAL,
-        KEEP_ALIVE_INTERVAL,
+        tokio::time::Instant::now() + auth.keep_alive,
+        auth.keep_alive,
     );
     keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // quiche's timer, re-armed only when its deadline moves rather than
@@ -458,6 +475,7 @@ async fn run(
             }
             armed = deadline;
         }
+        let hop_deadline = st.socket.hop_deadline();
         let mut received = 0u32;
         let mut woke_on_cmd = false;
         let mut woke_on_notify = false;
@@ -502,7 +520,15 @@ async fn run(
             _ = keep_alive.tick(), if auth_done => {
                 let _ = conn.send_ack_eliciting();
             }
+            () = async {
+                match hop_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
+        // A `udphop` rotation that came due while we slept (or any wakeup).
+        st.socket.rotate_if_due().await;
 
         if conn.is_established() && handshake.is_none() && !auth_done {
             match Auth::new(&auth.auth, auth.rx_bps) {

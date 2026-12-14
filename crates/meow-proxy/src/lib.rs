@@ -39,8 +39,18 @@ pub mod shadowsocks_fast;
 mod hysteria2;
 #[cfg(feature = "hysteria2")]
 pub mod hysteria2_adapter;
+/// Xray `finalmask.quicParams` and `udphop` mapped onto the quiche transports.
+#[cfg(feature = "hysteria2")]
+pub mod quic_params;
+/// Xray `finalmask.udp[udphop]`: local/remote UDP hopping.
+#[cfg(feature = "hysteria2")]
+pub mod udp_hop;
 #[cfg(feature = "hysteria2")]
 pub use hysteria2::ReceiveWindows as Hy2ReceiveWindows;
+/// Parser tests read the resolved obfuscation back from the adapter config.
+#[cfg(feature = "hysteria2")]
+#[doc(hidden)]
+pub use hysteria2::ObfsConfig as ObfsConfigForTest;
 /// Test seam for `meow-abi` (the real Salamander/Gecko codecs).
 #[cfg(feature = "hysteria2")]
 #[doc(hidden)]

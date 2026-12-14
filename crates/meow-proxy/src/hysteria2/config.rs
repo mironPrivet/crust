@@ -19,6 +19,13 @@ pub struct Config {
     /// `filter`, `sudoku`, `xdns`, `xicmp`, `realm`, `xmc`), applied inside
     /// `obfs` (`salamander` / `gecko`) just as xrust does.
     pub finalmask_udp: xcommon::finalmask::udp::UdpLayers,
+    /// Xray `finalmask.quicParams` knobs (idle timeout, keep-alive, congestion,
+    /// PMTUD, rate ceiling); windows are merged into [`Self::windows`] by the
+    /// parser. See [`crate::quic_params`] for the mapping and precedence.
+    pub quic: crate::quic_params::QuicKnobs,
+    /// Xray `finalmask.udp[udphop]`: local socket rotation and remote
+    /// hopping (mihomo `ports` / `hop-interval` win over its remote part).
+    pub udphop: Option<xcommon::finalmask::params::UdpHopSettings>,
     /// Optional browser QUIC / HTTP/3 transport-parameter fingerprint profile.
     pub quic_profile: Option<xcommon::quic_fingerprint::QuicProfile>,
 }

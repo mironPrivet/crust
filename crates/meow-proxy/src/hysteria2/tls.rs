@@ -194,6 +194,10 @@ pub fn build_quiche_config(config: &Config) -> Result<quiche::Config> {
     // smaller path MTU (PPPoE + IPv6) is found rather than black-holed.
     quic.set_max_send_udp_payload_size(MAX_SEND_UDP_PAYLOAD);
     quic.discover_pmtu(true);
+    // `finalmask.quicParams` last: what the user wrote beats crust's
+    // defaults and the browser profile. Windows were merged earlier
+    // (mihomo keys > quicParams > defaults), so they are not reapplied.
+    config.quic.apply(&mut quic, false);
 
     Ok(quic)
 }

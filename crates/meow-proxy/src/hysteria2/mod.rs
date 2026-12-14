@@ -3,7 +3,8 @@ mod client;
 mod config;
 mod driver;
 mod error;
-mod obfs;
+/// Salamander / Gecko and port hopping; shared with `xhttp_h3`.
+pub(crate) mod obfs;
 mod proto;
 mod tcp;
 pub(crate) mod tls;
