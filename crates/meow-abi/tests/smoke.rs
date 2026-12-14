@@ -25,8 +25,14 @@ fn validate_accepts_and_refuses() {
         (json!({"udp": [{"type": "bogus"}]}), "unknown udp"),
         (json!({"quicParams": {"congestion": "cubic"}}), "congestion"),
         (json!({"quicParams": {"maxIdleTimeout": 3}}), "idle"),
-        (json!({"tcp": [{"type": "fragment", "settings": {"packets": "0-3"}}]}), "fragment packets"),
-        (json!({"udp": [{"type": "salamander", "settings": {}}]}), "salamander pw"),
+        (
+            json!({"tcp": [{"type": "fragment", "settings": {"packets": "0-3"}}]}),
+            "fragment packets",
+        ),
+        (
+            json!({"udp": [{"type": "salamander", "settings": {}}]}),
+            "salamander pw",
+        ),
     ] {
         assert!(api::validate(&bad.to_string(), "client").is_err(), "{why}");
     }
@@ -78,7 +84,10 @@ fn fragment_plan_splits_a_hello() {
     assert!(r["fragmented"].as_bool().unwrap());
     let writes = r["writes"].as_array().unwrap();
     assert_eq!(writes.len(), 7); // 64 bytes in 10-byte records
-    let total: usize = writes.iter().map(|w| w["bytes_hex"].as_str().unwrap().len() / 2 - 5).sum();
+    let total: usize = writes
+        .iter()
+        .map(|w| w["bytes_hex"].as_str().unwrap().len() / 2 - 5)
+        .sum();
     assert_eq!(total, 0x40);
     assert_eq!(writes[0]["delay_ms"], 5);
 }
@@ -86,8 +95,12 @@ fn fragment_plan_splits_a_hello() {
 #[cfg(feature = "hy2-obfs")]
 #[test]
 fn obfs_round_trips() {
-    let tx = body(api::obfs_new("gecko", "secret", 0, 0))["handle"].as_u64().unwrap();
-    let rx = body(api::obfs_new("gecko", "secret", 0, 0))["handle"].as_u64().unwrap();
+    let tx = body(api::obfs_new("gecko", "secret", 0, 0))["handle"]
+        .as_u64()
+        .unwrap();
+    let rx = body(api::obfs_new("gecko", "secret", 0, 0))["handle"]
+        .as_u64()
+        .unwrap();
     let mut pkt = vec![0xc3u8];
     pkt.extend((0..1231).map(|i| (i * 7) as u8));
     let sealed = body(api::obfs_seal(tx, &hex::encode(&pkt)));

@@ -19,7 +19,9 @@ impl<T> Registry<T> {
     }
 
     fn table(&self) -> MutexGuard<'_, HashMap<u64, Arc<Mutex<T>>>> {
-        self.items.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn insert(&self, item: T) -> u64 {
@@ -39,7 +41,9 @@ impl<T> Registry<T> {
             .get(&id)
             .cloned()
             .ok_or_else(|| format!("unknown handle {id}"))?;
-        let mut guard = item.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = item
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(f(&mut guard))
     }
 }

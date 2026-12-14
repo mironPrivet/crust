@@ -27,7 +27,9 @@ fn is_server(role: &str) -> Result<bool, String> {
     match role {
         "client" => Ok(false),
         "server" => Ok(true),
-        other => Err(format!("role must be \"client\" or \"server\", got {other:?}")),
+        other => Err(format!(
+            "role must be \"client\" or \"server\", got {other:?}"
+        )),
     }
 }
 
@@ -123,7 +125,11 @@ pub fn pair_script(cfg_json: &str, steps_json: &str) -> Reply {
         let (writer, reader) = match from {
             "client" => (&mut client, &mut server),
             "server" => (&mut server, &mut client),
-            other => return Err(format!("step {i}: from must be client or server, got {other:?}")),
+            other => {
+                return Err(format!(
+                    "step {i}: from must be client or server, got {other:?}"
+                ))
+            }
         };
         let mut wire: Vec<u8> = writer
             .take_preamble()
@@ -131,7 +137,11 @@ pub fn pair_script(cfg_json: &str, steps_json: &str) -> Reply {
             .flat_map(|(bytes, _)| bytes)
             .collect();
         if writer.has_codecs() {
-            wire.extend(writer.encode(&plain).map_err(|e| format!("step {i}: {e}"))?);
+            wire.extend(
+                writer
+                    .encode(&plain)
+                    .map_err(|e| format!("step {i}: {e}"))?,
+            );
         } else {
             wire.extend_from_slice(&plain);
         }

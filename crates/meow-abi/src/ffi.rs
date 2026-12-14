@@ -26,7 +26,7 @@ pub unsafe extern "C" fn crust_abi_free_string(ptr: *mut c_char) {
     }
 }
 
-fn into_c_string(text: String) -> *mut c_char {
+fn into_c_string(text: &str) -> *mut c_char {
     CString::new(text.replace('\0', ""))
         .expect("NUL bytes stripped")
         .into_raw()
@@ -49,7 +49,7 @@ unsafe fn arg<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, String> {
 fn run(body: impl FnOnce() -> Reply) -> *mut c_char {
     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
         .unwrap_or_else(|_| Err("internal panic".into()));
-    into_c_string(render(reply))
+    into_c_string(&render(reply))
 }
 
 // --- validate ---------------------------------------------------------------
@@ -128,7 +128,9 @@ pub unsafe extern "C" fn crust_abi_fm_tcp_pair_json(
     cfg_json: *const c_char,
     steps_json: *const c_char,
 ) -> *mut c_char {
-    run(|| unsafe { session::pair_script(arg(cfg_json, "cfg_json")?, arg(steps_json, "steps_json")?) })
+    run(|| unsafe {
+        session::pair_script(arg(cfg_json, "cfg_json")?, arg(steps_json, "steps_json")?)
+    })
 }
 
 // --- UDP layers -------------------------------------------------------------
@@ -209,7 +211,13 @@ pub unsafe extern "C" fn crust_abi_fm_udp_pipe_open(
     peer: *const c_char,
     datagram_hex: *const c_char,
 ) -> *mut c_char {
-    run(|| unsafe { udp::udp_open(handle, arg(peer, "peer")?, arg(datagram_hex, "datagram_hex")?) })
+    run(|| unsafe {
+        udp::udp_open(
+            handle,
+            arg(peer, "peer")?,
+            arg(datagram_hex, "datagram_hex")?,
+        )
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -273,7 +281,13 @@ pub unsafe extern "C" fn crust_abi_obfs_open(
     peer: *const c_char,
     datagram_hex: *const c_char,
 ) -> *mut c_char {
-    run(|| unsafe { obfs::obfs_open(handle, arg(peer, "peer")?, arg(datagram_hex, "datagram_hex")?) })
+    run(|| unsafe {
+        obfs::obfs_open(
+            handle,
+            arg(peer, "peer")?,
+            arg(datagram_hex, "datagram_hex")?,
+        )
+    })
 }
 
 // --- fragment ---------------------------------------------------------------
@@ -291,6 +305,9 @@ pub unsafe extern "C" fn crust_abi_fragment_plan_json(
     tls_hello_hex: *const c_char,
 ) -> *mut c_char {
     run(|| unsafe {
-        plan::fragment_plan(arg(cfg_json, "cfg_json")?, arg(tls_hello_hex, "tls_hello_hex")?)
+        plan::fragment_plan(
+            arg(cfg_json, "cfg_json")?,
+            arg(tls_hello_hex, "tls_hello_hex")?,
+        )
     })
 }

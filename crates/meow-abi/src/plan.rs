@@ -2,33 +2,55 @@
 //!
 //! crust's `meow-config` parses `fragment` settings in a `pub(crate)`
 //! function this crate cannot reach without depending on the whole config
-//! crate, so [`parse_fragment`] re-reads the Xray keys (`packets`, `length`,
-//! `delay`, `lengths`, `delays`, `maxSplit`) into the same
-//! [`FragmentConfig`] and the plan itself is `FragmentConfig::plan_write`,
-//! the code `FragmentStream` runs.
+//! crate, so [`parse_fragment`] mirrors it (same keys, same defaults:
+//! `packets` = `tlshello`, `length` = 10-50, `delay` = 1-5, `maxSplit` =
+//! none) and builds the same [`FragmentConfig`]; the plan itself is
+//! `FragmentConfig::plan_write`, the code `FragmentStream` runs. Xray's
+//! `fragment` defaults differ (no `packets` means every write, no `length` is
+//! an error): `abi_tests/block4_fragment_test.go` pins that down.
 
 use meow_transport::fragment::{FragmentConfig, FragmentPackets, FragmentRange};
 use serde_json::{json, Value};
-use xcommon::finalmask::Range;
 
 use crate::json::{from_hex, ok, parse, Reply};
 
+/// As crust's parser: an integer, or `"min-max"` text (a reversed range is an
+/// error here; Xray orders it).
 fn range(value: &Value, key: &str) -> Result<FragmentRange, String> {
-    let r: Range = serde_json::from_value(value.clone())
-        .map_err(|e| format!("fragment.{key}: {e}"))?;
-    Ok(FragmentRange::new(r.from, r.to))
+    match value {
+        Value::Number(n) => {
+            let v = n
+                .as_u64()
+                .and_then(|u| u32::try_from(u).ok())
+                .ok_or_else(|| format!("fragment.{key}: invalid integer"))?;
+            Ok(FragmentRange::new(v, v))
+        }
+        Value::String(text) => {
+            FragmentRange::parse(text).map_err(|e| format!("fragment.{key}: {e}"))
+        }
+        _ => Err(format!("fragment.{key} must be a string or integer")),
+    }
 }
 
-fn ranges(settings: &Value, list_key: &str, one_key: &str) -> Result<Vec<FragmentRange>, String> {
-    if let Some(list) = settings.get(list_key).and_then(Value::as_array) {
-        if !list.is_empty() {
-            return list.iter().map(|v| range(v, list_key)).collect();
+fn ranges(
+    settings: &Value,
+    list_keys: &[&str],
+    one_keys: &[&str],
+    default: FragmentRange,
+) -> Result<Vec<FragmentRange>, String> {
+    for key in list_keys {
+        if let Some(list) = settings.get(*key).and_then(Value::as_array) {
+            if !list.is_empty() {
+                return list.iter().map(|v| range(v, key)).collect();
+            }
         }
     }
-    match settings.get(one_key) {
-        None | Some(Value::Null) => Ok(vec![FragmentRange::default()]),
-        Some(v) => Ok(vec![range(v, one_key)?]),
+    for key in one_keys {
+        if let Some(v) = settings.get(*key).filter(|v| !v.is_null()) {
+            return Ok(vec![range(v, key)?]);
+        }
     }
+    Ok(vec![default])
 }
 
 /// `{ "type":"fragment", "settings":{...} }` or the bare settings object.
@@ -44,21 +66,34 @@ pub fn parse_fragment(cfg: &Value) -> Result<FragmentConfig, String> {
         return Err("fragment settings must be an object".into());
     }
     let packets = match settings.get("packets") {
-        None | Some(Value::Null) => FragmentPackets::All,
+        None | Some(Value::Null) => FragmentPackets::TlsHello,
         Some(Value::String(text)) => FragmentPackets::parse(text).map_err(|e| e.to_string())?,
         Some(Value::Number(n)) => {
             FragmentPackets::parse(&n.to_string()).map_err(|e| e.to_string())?
         }
         Some(_) => return Err("fragment.packets must be a string or integer".into()),
     };
-    let max_split = match settings.get("maxSplit") {
+    let max_split = match settings
+        .get("max-split")
+        .or_else(|| settings.get("maxSplit"))
+    {
         None | Some(Value::Null) => FragmentRange::default(),
         Some(v) => range(v, "maxSplit")?,
     };
     let config = FragmentConfig {
         packets,
-        lengths: ranges(settings, "lengths", "length")?,
-        delays: ranges(settings, "delays", "delay")?,
+        lengths: ranges(
+            settings,
+            &["lengths"],
+            &["length"],
+            FragmentRange::new(10, 50),
+        )?,
+        delays: ranges(
+            settings,
+            &["delays", "intervals"],
+            &["interval", "delay"],
+            FragmentRange::new(1, 5),
+        )?,
         max_split,
     };
     config.validate().map_err(|e| e.to_string())?;
@@ -71,10 +106,7 @@ pub fn parse_fragment(cfg: &Value) -> Result<FragmentConfig, String> {
 pub fn fragment_plan(cfg_json: &str, write_hex: &str) -> Reply {
     let cfg = parse(cfg_json, "fragment config")?;
     let write = from_hex(write_hex, "write")?;
-    let write_index = cfg
-        .get("writeIndex")
-        .and_then(Value::as_u64)
-        .unwrap_or(1);
+    let write_index = cfg.get("writeIndex").and_then(Value::as_u64).unwrap_or(1);
     let config = parse_fragment(&cfg)?;
     let Some(plan) = config.plan_write(write_index, &write) else {
         return ok(json!({

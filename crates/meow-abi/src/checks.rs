@@ -24,7 +24,11 @@ pub fn validate(cfg_json: &str, role: &str) -> Reply {
     let role = match role {
         "client" => Role::Client,
         "server" => Role::Server,
-        other => return Err(format!("role must be \"client\" or \"server\", got {other:?}")),
+        other => {
+            return Err(format!(
+                "role must be \"client\" or \"server\", got {other:?}"
+            ))
+        }
     };
     let cfg = parse(cfg_json, "finalmask")?;
     if !cfg.is_object() {
@@ -51,7 +55,8 @@ fn tcp_masks(cfg: &Value, _: Role, _: &mut Vec<String>) -> Result<(), String> {
 fn fragment_masks(cfg: &Value, _: Role, _: &mut Vec<String>) -> Result<(), String> {
     for entry in mask_list(cfg, "tcp")? {
         if entry.get("type").and_then(Value::as_str) == Some("fragment") {
-            crate::plan::parse_fragment(&entry).map_err(|e| format!("finalmask.tcp fragment: {e}"))?;
+            crate::plan::parse_fragment(&entry)
+                .map_err(|e| format!("finalmask.tcp fragment: {e}"))?;
         }
     }
     Ok(())
@@ -66,27 +71,27 @@ fn udp_layers(cfg: &Value, role: Role, _: &mut Vec<String>) -> Result<(), String
 fn udp_obfs(cfg: &Value, _: Role, warnings: &mut Vec<String>) -> Result<(), String> {
     for entry in mask_list(cfg, "udp")? {
         let settings = entry.get("settings").unwrap_or(&Value::Null);
-        match entry.get("type").and_then(Value::as_str) {
-            Some("salamander") => {
-                let password = settings.get("password").and_then(Value::as_str).unwrap_or("");
-                if password.is_empty() {
-                    return Err("finalmask.udp salamander requires a non-empty password".into());
-                }
-                if password.len() < 4 {
-                    // Go's `NewSalamanderObfuscator` refuses a PSK under 4
-                    // bytes; crust's own parser only refuses an empty one.
-                    warnings.push("salamander password under 4 bytes: Go Xray rejects it".into());
-                }
-                if let Some(size) = settings.get("packetSize").filter(|v| !v.is_null()) {
-                    let r: xcommon::finalmask::Range = serde_json::from_value(size.clone())
-                        .map_err(|e| format!("salamander packetSize: {e}"))?;
-                    if r.to > 0 && (r.from == 0 || r.to > 2048) {
-                        return Err("gecko: invalid min/max packet size".into());
-                    }
-                }
+        if entry.get("type").and_then(Value::as_str) != Some("salamander") {
+            continue; // `udphop` and the per-datagram layers are `compile_udp`'s
+        }
+        let password = settings
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if password.is_empty() {
+            return Err("finalmask.udp salamander requires a non-empty password".into());
+        }
+        if password.len() < 4 {
+            // Go's `NewSalamanderObfuscator` refuses a PSK under 4 bytes;
+            // crust's own parser only refuses an empty one.
+            warnings.push("salamander password under 4 bytes: Go Xray rejects it".into());
+        }
+        if let Some(size) = settings.get("packetSize").filter(|v| !v.is_null()) {
+            let r: xcommon::finalmask::Range = serde_json::from_value(size.clone())
+                .map_err(|e| format!("salamander packetSize: {e}"))?;
+            if r.to > 0 && (r.from == 0 || r.to > 2048) {
+                return Err("gecko: invalid min/max packet size".into());
             }
-            Some("udphop") => {}
-            _ => {}
         }
     }
     Ok(())

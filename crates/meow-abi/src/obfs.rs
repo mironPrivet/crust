@@ -24,7 +24,11 @@ mod real {
         let obfs = match kind {
             "salamander" => AbiObfs::salamander(password),
             "gecko" => AbiObfs::gecko(password, min, max)?,
-            other => return Err(format!("obfs kind must be salamander or gecko, got {other:?}")),
+            other => {
+                return Err(format!(
+                    "obfs kind must be salamander or gecko, got {other:?}"
+                ))
+            }
         };
         ok(json!({ "handle": OBFS.insert(obfs) }))
     }
