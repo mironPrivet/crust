@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// Go-wire-compatible TCP masks: `header-custom` (single round, no variables)
+// Go-wire-compatible TCP masks: `header-custom` (basic; the full feature set is in tcp_hc_test.go)
 // and `sudoku`. The Go end is Xray's own stack over a net.Pipe; the Rust end
 // is a session driven through the ABI, its wire bytes written to / read from
 // the other end of the pipe.
@@ -59,10 +59,8 @@ func goCompatTCPCases() []tcpCase {
 		{"sudoku-padding", ms(sudokuTCP(map[string]any{"paddingMin": 5, "paddingMax": 40}))},
 		{"sudoku-customtable", ms(sudokuTCP(map[string]any{"customTable": "xvpvvxpv"}))},
 		{"sudoku-customtables", ms(sudokuTCP(map[string]any{"customTables": []any{"xpxvvpvv", "vxpvxvvp"}}))},
-		// Go wraps the list back to front: the first entry is the layer
-		// nearest the application, the last the one on the socket. Rust writes
-		// the preamble raw and codes only the payload, which is Go's layout
-		// for [codec..., header]; the other order is TestTCPStackOrderGap.
+		// Go wraps the list back to front; the order matrix (both orders,
+		// header on the wire raw or sudoku-encoded) is in tcp_hc_test.go.
 		{"stack-sudoku+header-custom", ms(
 			sudokuTCP(nil),
 			hdrCustomTCP([][]any{{map[string]any{"type": "str", "packet": "HELLO"}}}, [][]any{{map[string]any{"type": "str", "packet": "WORLD"}}}))},
@@ -125,7 +123,7 @@ func TestTCPRustClientGoServer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rnd := rand.New(rand.NewSource(int64(len(tc.name))))
 			rig := newTCPRig(t, tc.list, false)
-			rc := newRustEnd(t, rig, tc.list, "client", tcpAddrs()...)
+			rc := newRustEnd(t, rig, tc.list, "client")
 			var sentUp, sentDown int
 			for _, size := range tcpPayloadSizes(rnd) {
 				up := randBytes(rnd, size)
@@ -148,10 +146,6 @@ func TestTCPRustClientGoServer(t *testing.T) {
 	}
 }
 
-// tcpAddrs are the fixed socket addresses both ends use (local, remote,
-// source) so header-custom variables and state keys are reproducible.
-func tcpAddrs() []string { return []string{"192.0.2.10:40000", "192.0.2.1:443", ""} }
-
 // (b) Go client -> Rust server, then Rust server -> Go client.
 func TestTCPGoClientRustServer(t *testing.T) {
 	for _, tc := range goCompatTCPCases() {
@@ -159,7 +153,7 @@ func TestTCPGoClientRustServer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rnd := rand.New(rand.NewSource(int64(len(tc.name)) + 1))
 			rig := newTCPRig(t, tc.list, true)
-			rs := newRustEnd(t, rig, tc.list, "server", "192.0.2.1:443", "192.0.2.10:40000", "")
+			rs := newRustEnd(t, rig, tc.list, "server")
 			for i, size := range tcpPayloadSizes(rnd) {
 				up := randBytes(rnd, size)
 				down := randBytes(rnd, 1+rnd.Intn(size))
@@ -433,7 +427,7 @@ func TestTCPHeaderCustomNullList(t *testing.T) {
 	// and the full wire exchange with a Go server
 	list := ms(spec)
 	rig := newTCPRig(t, list, false)
-	rc := newRustEnd(t, rig, list, "client", tcpAddrs()...)
+	rc := newRustEnd(t, rig, list, "client")
 	got := goReadAsync(rig.goC, 4)
 	rc.Write([]byte("ping"))
 	if g := recv(t, got, "go server read"); string(g) != "ping" {

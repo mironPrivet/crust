@@ -1,6 +1,7 @@
 package abi_tests
 
 import (
+	"bytes"
 	"encoding/hex"
 	"testing"
 	"time"
@@ -22,16 +23,24 @@ type rustEnd struct {
 	failed  bool
 	readErr string // last decode error ("" none)
 	peerSrc string // PROXY source the server read
+	sent    bytes.Buffer // everything this end put on the wire
 }
 
+// newRustEnd opens a Rust session for `role` with the rig's canonical socket
+// addresses (the Go peer sees the mirror image), unless `addrs` (local,
+// remote, source) overrides them.
 func newRustEnd(t testing.TB, rig *tcpRig, list []maskSpec, role string, addrs ...string) *rustEnd {
 	t.Helper()
 	r := must(t, TCPNew(mustJSON(t, list), role))
 	e := &rustEnd{t: t, rig: rig, h: r.Num("handle")}
 	t.Cleanup(func() { TCPFree(e.h) })
-	if len(addrs) == 3 {
-		must(t, TCPSetAddrs(e.h, addrs[0], addrs[1], addrs[2]))
+	if len(addrs) != 3 {
+		addrs = []string{tcpClientAddr, tcpServerAddr, ""}
+		if role == "server" {
+			addrs = []string{tcpServerAddr, tcpClientAddr, ""}
+		}
 	}
+	must(t, TCPSetAddrs(e.h, addrs[0], addrs[1], addrs[2]))
 	e.apply(must(t, TCPPreamble(e.h)))
 	return e
 }
@@ -46,6 +55,7 @@ func (e *rustEnd) apply(r Reply) {
 			e.t.Fatalf("bad segment hex: %v", err)
 		}
 		e.rig.write(b)
+		e.sent.Write(b)
 		if d, _ := seg["delayMs"].(float64); d > 0 {
 			time.Sleep(time.Duration(d) * time.Millisecond)
 		}
@@ -96,6 +106,7 @@ func (e *rustEnd) Write(p []byte) {
 	}
 	w := must(e.t, TCPWrite(e.h, p))
 	e.rig.write(w.Bytes("wireHex"))
+	e.sent.Write(w.Bytes("wireHex"))
 }
 
 // Read returns n plaintext bytes (failing the test on timeout or failure).

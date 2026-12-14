@@ -306,9 +306,38 @@ type chunk struct {
 	at   time.Time
 }
 
+// The socket addresses of every TCP rig: what Go's masks see as
+// LocalAddr/RemoteAddr (header-custom metadata, PROXY headers) and what the
+// Rust end is told through TCPSetAddrs.
+const (
+	tcpClientAddr = "192.0.2.10:40000"
+	tcpServerAddr = "192.0.2.1:443"
+)
+
+// addrConn gives a net.Pipe end chosen socket addresses.
+type addrConn struct {
+	net.Conn
+	local, remote net.Addr
+}
+
+func (c *addrConn) LocalAddr() net.Addr  { return c.local }
+func (c *addrConn) RemoteAddr() net.Addr { return c.remote }
+
+func tcpAddr(s string) *net.TCPAddr {
+	a, err := gonet.ResolveTCPAddr("tcp", s)
+	if err != nil {
+		panic(err)
+	}
+	return a
+}
+
 func newTCPRig(t testing.TB, list []maskSpec, client bool) *tcpRig {
 	t.Helper()
-	a, b := gonet.Pipe()
+	pa, b := gonet.Pipe()
+	var a net.Conn = &addrConn{Conn: pa, local: tcpAddr(tcpServerAddr), remote: tcpAddr(tcpClientAddr)}
+	if client {
+		a = &addrConn{Conn: pa, local: tcpAddr(tcpClientAddr), remote: tcpAddr(tcpServerAddr)}
+	}
 	masks := goTCPMasks(t, list)
 	fm := finalmask.NewFinalMask(masks, nil,
 		func(context.Context, net.Destination) (net.Conn, error) { return a, nil },
@@ -335,7 +364,7 @@ func newTCPRig(t testing.TB, list []maskSpec, client bool) *tcpRig {
 	_ = r.raw.SetDeadline(deadline)
 	go r.pump()
 	go r.writer()
-	t.Cleanup(func() { _ = a.Close(); _ = b.Close(); close(r.wq) })
+	t.Cleanup(func() { _ = pa.Close(); _ = b.Close(); close(r.wq) })
 	return r
 }
 
@@ -376,6 +405,18 @@ func (r *tcpRig) pump() {
 			return
 		}
 	}
+}
+
+// goWrote is every byte the Go end has written to the wire so far.
+func (r *tcpRig) goWrote() []byte {
+	time.Sleep(50 * time.Millisecond) // let the pump drain the pipe
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []byte
+	for _, c := range r.chunks {
+		out = append(out, c.data...)
+	}
+	return out
 }
 
 // takeRx returns (and clears) what Go has written to the wire so far; it
