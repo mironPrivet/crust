@@ -40,7 +40,7 @@
 ### Транспорт и протоколы
 
 - Добавлены режимы XHTTP `stream-up` и `packet-up`.
-- `finalmask` из Xray у прокси: TCP-маски (`fragment`, `sudoku`, `header-custom`, `noise` и др.), UDP/QUIC-маски (`mkcp-*`, `header-*`, `noise`, `salamander`/Gecko, `udphop`, …) и `quicParams`; конфиг проверяется при загрузке, ошибочная маска не молчит. Подробно: `website/guide/proxies.md`, раздел «Traffic masks — finalmask».
+- [`finalmask`](website/guide/proxies.md#traffic-masks--finalmask) из Xray у прокси: TCP-маски (`fragment`, `sudoku`, `header-custom`, `noise` и др.), UDP/QUIC-маски (`mkcp-*`, `header-*`, `noise`, `salamander`/Gecko, `udphop`, …) и `quicParams`; конфиг проверяется при загрузке, ошибочная маска не молчит. Подробно: `website/guide/proxies.md`, раздел «Traffic masks — finalmask».
 - WireGuard включён в сборку по умолчанию.
 - Убраны VMess, Trojan и лишние протоколы; неподдерживаемые узлы в подписках пропускаются без падения парсера.
 
