@@ -8,6 +8,21 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+#### Что нового
+- Исходники приведены к одному стилю `rustfmt` по всему репозиторию (`cargo fmt --all --check` чистый),
+  исправлены замечания `clippy` в коде `finalmask`, `meow-abi` и ещё в нескольких местах. Внешнее
+  поведение не менялось. Отдельно по кодовой базе `clippy --fix` заменил несколько оборотов
+  (`map(..).unwrap_or(..)` на `map_or`, поиск размера в TUN через итераторы, порядок веток `if`/`else`
+  в `meow-cli doctor`), тесты затронутых крейтов проходят.
+- Бинарники этого релиза собраны из того же коммита, что и тег (в `v0.33.0` форматирование и правки
+  `clippy` в сборку не вошли).
+
+### Changed
+
+- `cargo fmt --all` over the whole workspace; clippy fixes in `meow-transport`, `meow-proxy`,
+  `meow-config`, `meow-abi`, `meow-listener`, `meow-api`, `meow-cli`, `meow-common`.
+- `meow-abi` is listed among the unpublished workspace members in `crate_publish_metadata_test`.
+
 ## [0.33.0] - 2026-12-15 (CRUST)
 
 #### Что нового
