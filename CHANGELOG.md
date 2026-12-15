@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.33.1] - 2026-12-15 (CRUST)
+
 #### Что нового
 - Исходники приведены к одному стилю `rustfmt` по всему репозиторию (`cargo fmt --all --check` чистый),
   исправлены замечания `clippy` в коде `finalmask`, `meow-abi` и ещё в нескольких местах. Внешнее
