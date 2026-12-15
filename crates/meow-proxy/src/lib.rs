@@ -45,16 +45,16 @@ pub mod quic_params;
 /// Xray `finalmask.udp[udphop]`: local/remote UDP hopping.
 #[cfg(feature = "hysteria2")]
 pub mod udp_hop;
-#[cfg(feature = "hysteria2")]
-pub use hysteria2::ReceiveWindows as Hy2ReceiveWindows;
-/// Parser tests read the resolved obfuscation back from the adapter config.
-#[cfg(feature = "hysteria2")]
-#[doc(hidden)]
-pub use hysteria2::ObfsConfig as ObfsConfigForTest;
 /// Test seam for `meow-abi` (the real Salamander/Gecko codecs).
 #[cfg(feature = "hysteria2")]
 #[doc(hidden)]
 pub use hysteria2::obfs_abi_hook;
+/// Parser tests read the resolved obfuscation back from the adapter config.
+#[cfg(feature = "hysteria2")]
+#[doc(hidden)]
+pub use hysteria2::ObfsConfig as ObfsConfigForTest;
+#[cfg(feature = "hysteria2")]
+pub use hysteria2::ReceiveWindows as Hy2ReceiveWindows;
 #[cfg(feature = "hysteria2")]
 pub use hysteria2::{DEFAULT_QUIC_CONNECTIONS, MAX_QUIC_CONNECTIONS};
 #[cfg(feature = "hysteria2")]

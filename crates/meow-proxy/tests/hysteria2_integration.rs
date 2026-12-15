@@ -336,7 +336,7 @@ fn adapter(port: u16, obfs: Option<Hy2Obfs>) -> Hy2Adapter {
             windows: Default::default(),
             quic_connections: None,
             finalmask_udp: Default::default(),
-                finalmask_quic: Default::default(),
+            finalmask_quic: Default::default(),
         },
         None,
     )

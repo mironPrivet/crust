@@ -302,7 +302,11 @@ pub unsafe extern "C" fn crust_abi_params_json(
     compat: *const c_char,
 ) -> *mut c_char {
     run(|| unsafe {
-        params::params_json(arg(cfg_json, "cfg_json")?, arg(role, "role")?, arg(compat, "compat")?)
+        params::params_json(
+            arg(cfg_json, "cfg_json")?,
+            arg(role, "role")?,
+            arg(compat, "compat")?,
+        )
     })
 }
 

@@ -119,8 +119,15 @@ fn obfs_round_trips() {
 #[test]
 fn tcp_session_addrs_and_proxy_header() {
     let cfg = json!([{"type": "proxy-protocol", "settings": {"version": 1}}]).to_string();
-    let h = body(api::tcp_new(&cfg, "client"))["handle"].as_u64().unwrap();
-    body(api::tcp_set_addrs(h, "192.0.2.10:40000", "198.51.100.1:443", ""));
+    let h = body(api::tcp_new(&cfg, "client"))["handle"]
+        .as_u64()
+        .unwrap();
+    body(api::tcp_set_addrs(
+        h,
+        "192.0.2.10:40000",
+        "198.51.100.1:443",
+        "",
+    ));
     let pre = body(api::tcp_preamble(h));
     let first = pre["segments"][0]["hex"].as_str().unwrap();
     assert_eq!(
@@ -138,17 +145,24 @@ fn tcp_header_custom_handshake_state() {
     let cfg = json!([{"type": "header-custom", "settings": {
         "clients": [item("HELLO")], "servers": [item("WORLD")]}}])
     .to_string();
-    let c = body(api::tcp_new(&cfg, "client"))["handle"].as_u64().unwrap();
+    let c = body(api::tcp_new(&cfg, "client"))["handle"]
+        .as_u64()
+        .unwrap();
     let pre = body(api::tcp_preamble(c));
     assert_eq!(pre["segments"][0]["hex"], hex::encode("HELLO"));
     assert_eq!(pre["pending"], true, "client waits for the server header");
-    assert!(api::tcp_write(c, "00").is_err(), "payload held while pending");
+    assert!(
+        api::tcp_write(c, "00").is_err(),
+        "payload held while pending"
+    );
     let read = body(api::tcp_read(c, &hex::encode("WORLD")));
     assert_eq!(read["pending"], false);
     assert_eq!(read["plainHex"], "");
     body(api::tcp_write(c, "00"));
     // a wrong reply fails the handshake
-    let c2 = body(api::tcp_new(&cfg, "client"))["handle"].as_u64().unwrap();
+    let c2 = body(api::tcp_new(&cfg, "client"))["handle"]
+        .as_u64()
+        .unwrap();
     body(api::tcp_preamble(c2));
     assert!(api::tcp_read(c2, &hex::encode("WORLX")).is_err());
     assert_eq!(body(api::tcp_closed(c2))["failed"], true);
@@ -186,6 +200,9 @@ fn noise_exp_and_params() {
     assert_eq!(p["quic"]["brutalUp"], 12_500_000);
     assert_eq!(p["udphop"][0]["intervalMin"], 10);
     assert_eq!(p["udphop"][0]["remotePorts"], json!([11, 13, 15, 16, 17]));
-    assert!(api::params_json(&cfg, "server", "xray").is_err(), "udphop is client only");
+    assert!(
+        api::params_json(&cfg, "server", "xray").is_err(),
+        "udphop is client only"
+    );
     assert!(api::validate(&cfg, "server").is_err());
 }

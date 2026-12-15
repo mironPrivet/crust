@@ -1359,7 +1359,10 @@ mod tests {
             gecko: None,
         }));
         let res = tokio::time::timeout(Duration::from_secs(12), endpoint.open_stream()).await;
-        assert!(matches!(res, Ok(Err(_)) | Err(_)), "plain server must not answer");
+        assert!(
+            matches!(res, Ok(Err(_)) | Err(_)),
+            "plain server must not answer"
+        );
     }
 
     #[tokio::test]

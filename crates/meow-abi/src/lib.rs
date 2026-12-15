@@ -39,15 +39,17 @@ pub const ABI_VERSION: u32 = 1;
 
 /// The safe entry points behind the C functions, for Rust-side tests.
 pub mod api {
-    pub use crate::params::params_json;
-    pub use crate::noise::noise_exp;
     pub use crate::checks::validate;
+    pub use crate::noise::noise_exp;
     pub use crate::obfs::{obfs_free, obfs_new, obfs_open, obfs_seal};
+    pub use crate::params::params_json;
     pub use crate::plan::fragment_plan;
     pub use crate::session::{
-        pair_script, tcp_closed, tcp_free, tcp_new, tcp_preamble, tcp_read, tcp_set_addrs, tcp_write,
+        pair_script, tcp_closed, tcp_free, tcp_new, tcp_preamble, tcp_read, tcp_set_addrs,
+        tcp_write,
     };
     pub use crate::udp::{
-        filter_permits, udp_free, udp_new, udp_open, udp_open_once, udp_seal, udp_seal_once, udp_set_local,
+        filter_permits, udp_free, udp_new, udp_open, udp_open_once, udp_seal, udp_seal_once,
+        udp_set_local,
     };
 }

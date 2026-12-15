@@ -27,8 +27,12 @@ pub fn check_params(cfg: &Value, role: CheckRole) -> Result<(), String> {
     if let Some(q) = cfg.get("quicParams").filter(|v| !v.is_null()) {
         QuicParams::from_value(q)?;
     }
-    validate_masks(&mask_list(cfg, "tcp")?, &mask_list(cfg, "udp")?, self::role(role))
-        .map_err(String::from)
+    validate_masks(
+        &mask_list(cfg, "tcp")?,
+        &mask_list(cfg, "udp")?,
+        self::role(role),
+    )
+    .map_err(String::from)
 }
 
 /// Go-rule list check only (no xrust-only masks, no xrust ordering limits).
@@ -48,7 +52,11 @@ pub fn params_json(cfg_json: &str, role_name: &str, compat: &str) -> Reply {
     let role_v = match role_name {
         "client" => CheckRole::Client,
         "server" => CheckRole::Server,
-        other => return Err(format!("role must be \"client\" or \"server\", got {other:?}")),
+        other => {
+            return Err(format!(
+                "role must be \"client\" or \"server\", got {other:?}"
+            ))
+        }
     };
     let cfg = parse(cfg_json, "finalmask")?;
     let compat = match compat {
@@ -69,7 +77,13 @@ pub fn params_json(cfg_json: &str, role_name: &str, compat: &str) -> Reply {
     };
     let mut hops = Vec::new();
     for entry in mask_list(&cfg, "udp")? {
-        if entry.get("type").and_then(Value::as_str).map(str::to_lowercase).as_deref() == Some("udphop") {
+        if entry
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_lowercase)
+            .as_deref()
+            == Some("udphop")
+        {
             let settings = entry.get("settings").unwrap_or(&Value::Null);
             hops.push(hop_json(&UdpHopSettings::from_value(settings)?));
         }

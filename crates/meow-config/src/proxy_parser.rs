@@ -2464,9 +2464,7 @@ pub(crate) fn parse_hysteria2(
             obfs_password = Some(fm_obfs.password.clone());
         }
     } else if fm.obfs.is_some() {
-        tracing::warn!(
-            "hysteria2[{name}]: `obfs` is set, finalmask.udp salamander is ignored"
-        );
+        tracing::warn!("hysteria2[{name}]: `obfs` is set, finalmask.udp salamander is ignored");
     }
 
     let mut hop_interval = parse_hy2_hop_interval(name, config.get("hop-interval"))?;
@@ -2526,11 +2524,9 @@ pub(crate) fn parse_hysteria2(
     };
     // mihomo window keys > finalmask.quicParams > crust defaults.
     let windows = meow_proxy::Hy2ReceiveWindows {
-        initial_stream: window("initial-stream-receive-window")?
-            .or(fm.knobs.init_stream_window),
+        initial_stream: window("initial-stream-receive-window")?.or(fm.knobs.init_stream_window),
         max_stream: window("max-stream-receive-window")?.or(fm.knobs.max_stream_window),
-        initial_conn: window("initial-connection-receive-window")?
-            .or(fm.knobs.init_conn_window),
+        initial_conn: window("initial-connection-receive-window")?.or(fm.knobs.init_conn_window),
         max_conn: window("max-connection-receive-window")?.or(fm.knobs.max_conn_window),
     };
     let quic_connections = parse_hy2_quic_connections(name, config.get("quic-connections"))?;
@@ -4793,8 +4789,13 @@ fn parse_vless_xhttp_download_opener(
             Arc::clone(dialer),
         );
         let finalmask_udp = parse_finalmask_udp_opts(&dl_map)?;
-        let ep = crate::finalmask_quic::apply_to_xhttp_h3("download-settings", &dl_map, finalmask_udp, ep)
-            .map_err(|e| format!("vless: download-settings: {e}"))?;
+        let ep = crate::finalmask_quic::apply_to_xhttp_h3(
+            "download-settings",
+            &dl_map,
+            finalmask_udp,
+            ep,
+        )
+        .map_err(|e| format!("vless: download-settings: {e}"))?;
         return Ok(Some(Arc::new(ep)));
     }
 

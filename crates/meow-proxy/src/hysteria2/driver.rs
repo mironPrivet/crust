@@ -12,11 +12,11 @@
 
 use super::auth::Auth;
 use super::obfs::{HopState, Obfs};
-use crate::udp_hop::HopSocket;
 use super::proto::{self, UdpMessage};
 use super::tcp::{DuplexStream, WRITE_BUFFER_BYTES};
 use super::udp::note_drop;
 use super::{Config, Error, Result};
+use crate::udp_hop::HopSocket;
 use meow_transport::datagram::{try_poll_recv_once, SocketIo};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
