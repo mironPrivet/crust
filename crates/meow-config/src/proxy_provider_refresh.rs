@@ -654,15 +654,25 @@ mod tests {
             ..raw_provider(None)
         };
         let provider = Arc::new(
-            ProxyProvider::new("inl", &raw, Some(dir.path()), true, false, Default::default())
-                .expect("inline provider must build"),
+            ProxyProvider::new(
+                "inl",
+                &raw,
+                Some(dir.path()),
+                true,
+                false,
+                Default::default(),
+            )
+            .expect("inline provider must build"),
         );
         provider.refresh().await.expect("inline payload loads");
         assert_eq!(provider.proxies().len(), 1);
         let reg = Arc::new(DashMap::new());
         reg.insert("inl".to_string(), provider);
         let sup = ProxyProviderRefreshSupervisor::default();
-        sup.reconcile(&reg, Some(&HashMap::from([("inl".to_string(), raw_provider(None))])));
+        sup.reconcile(
+            &reg,
+            Some(&HashMap::from([("inl".to_string(), raw_provider(None))])),
+        );
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let member = Arc::clone(&reg.get("inl").unwrap().proxies()[0]);
         assert_eq!(member.delay_history().len(), 1, "one load-time sweep");

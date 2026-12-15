@@ -264,6 +264,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "test helper takes the json! literal"
+    )]
     fn settings(v: serde_json::Value) -> UdpHopSettings {
         UdpHopSettings::from_value(&v).unwrap()
     }

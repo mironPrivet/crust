@@ -1102,19 +1102,16 @@ fn domain_regex_case_insensitive() {
 /// Ported from upstream `rules/logic_test/logic_test.go`.
 #[test]
 fn logic_upstream_mihomo_cases() {
-    let and = parse_rule(
-        "AND,((DOMAIN,baidu.com),(NETWORK,TCP),(DST-PORT,10001-65535)),DIRECT",
-    )
-    .unwrap();
+    let and =
+        parse_rule("AND,((DOMAIN,baidu.com),(NETWORK,TCP),(DST-PORT,10001-65535)),DIRECT").unwrap();
     assert_eq!(and.adapter(), "DIRECT");
     assert!(and.match_metadata(&meta("baidu.com", 20000), &helper()));
     assert!(!and.match_metadata(&meta("baidu.com", 80), &helper()));
 
     // Missing opening paren errors.
-    assert!(parse_rule(
-        "AND,(DOMAIN,baidu.com),(NETWORK,TCP),(DST-PORT,10001-65535)),DIRECT"
-    )
-    .is_err());
+    assert!(
+        parse_rule("AND,(DOMAIN,baidu.com),(NETWORK,TCP),(DST-PORT,10001-65535)),DIRECT").is_err()
+    );
 
     // Nested AND parses.
     assert!(parse_rule(
@@ -1132,10 +1129,8 @@ fn logic_upstream_mihomo_cases() {
     assert!(parse_rule("NOT,(()),DIRECT").is_err());
 
     // OR
-    let or = parse_rule(
-        "OR,((DOMAIN,baidu.com),(NETWORK,TCP),(DST-PORT,10001-65535)),DIRECT",
-    )
-    .unwrap();
+    let or =
+        parse_rule("OR,((DOMAIN,baidu.com),(NETWORK,TCP),(DST-PORT,10001-65535)),DIRECT").unwrap();
     assert!(or.match_metadata(&meta("other.com", 80), &helper()));
 }
 

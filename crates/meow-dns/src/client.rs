@@ -2891,20 +2891,12 @@ fn relevant_ip_answers(message: &Message) -> Relevant {
     if let Some(extra_min) = extras.as_ref().and_then(|e| e.min_ttl()) {
         overall = Some(overall.map_or(extra_min, |ttl| ttl.min(extra_min)));
     }
-    let shape = if !addrs.is_empty()
-        && (has_chain || min_ttl != max_ttl || extras.is_some() || !ra)
+    let shape = if !addrs.is_empty() && (has_chain || min_ttl != max_ttl || extras.is_some() || !ra)
     {
         let answer_min = min_ttl.unwrap_or(0);
         let lift = answer_min.saturating_sub(overall.unwrap_or(0));
         build_shape(
-            message,
-            question,
-            &qname,
-            &reachable,
-            answer_min,
-            ra,
-            lift,
-            extras,
+            message, question, &qname, &reachable, answer_min, ra, lift, extras,
         )
     } else {
         None

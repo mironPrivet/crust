@@ -36,6 +36,7 @@ pub(crate) struct FinalmaskQuic {
 }
 
 impl FinalmaskQuic {
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.knobs.is_empty()
             && self.native_hop.is_none()
@@ -462,7 +463,7 @@ mod tests {
         assert_eq!(c.hop_interval_min_secs, 11);
         match c.obfs.as_ref().unwrap() {
             meow_proxy::ObfsConfigForTest::Salamander { password } => {
-                assert_eq!(password, "mihomo-pw")
+                assert_eq!(password, "mihomo-pw");
             }
             other => panic!("unexpected obfs {other:?}"),
         }

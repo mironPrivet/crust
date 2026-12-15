@@ -438,7 +438,10 @@ mod tests {
             disable_udp: true,
             ..GroupDisplay::default()
         });
-        assert!(!g.support_udp(), "disable-udp wins over a UDP-capable member");
+        assert!(
+            !g.support_udp(),
+            "disable-udp wins over a UDP-capable member"
+        );
     }
 
     #[test]

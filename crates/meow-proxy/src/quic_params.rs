@@ -235,6 +235,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "test helper takes the json! literal"
+    )]
     fn params(v: serde_json::Value) -> Result<QuicParams, String> {
         QuicParams::from_value(&v)
     }

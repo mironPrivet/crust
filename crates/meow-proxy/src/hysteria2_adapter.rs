@@ -143,7 +143,7 @@ impl Hy2Options {
         let addr = hy2_server_addr(&self.server, self.port);
         let quic_profile = match self.client_fingerprint.as_deref() {
             Some(fp) if !fp.trim().is_empty() => Some(
-                xcommon::quic_fingerprint::QuicProfile::resolve(fp, || rand::random::<u8>())
+                xcommon::quic_fingerprint::QuicProfile::resolve(fp, rand::random::<u8>)
                     .ok_or_else(|| {
                         format!(
                             "hysteria2[{}]: unsupported client-fingerprint '{fp}'",

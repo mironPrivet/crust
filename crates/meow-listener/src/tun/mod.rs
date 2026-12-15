@@ -171,12 +171,10 @@ fn apply_largest_sockbuf(
     candidates: &[usize],
     mut apply: impl FnMut(usize) -> io::Result<()>,
 ) -> Option<usize> {
-    for &size in candidates {
-        if apply(size).is_ok() {
-            return Some(size);
-        }
-    }
-    None
+    candidates
+        .iter()
+        .find(|&&size| apply(size).is_ok())
+        .copied()
 }
 
 #[cfg(target_os = "macos")]

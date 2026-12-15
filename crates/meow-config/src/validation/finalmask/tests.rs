@@ -262,7 +262,8 @@ fn applicability_matrix() {
     let udp_err = Some("finalmask.udp is set but");
     let quic_err = Some("quicParams applies to QUIC only");
     // (proxy, tcp masks, udp masks, quicParams)
-    let rows: &[(&str, Option<&str>, Option<&str>, Option<&str>)] = &[
+    type Row<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>);
+    let rows: &[Row<'_>] = &[
         (SS, None, udp_err, quic_err),
         (http, None, udp_err, quic_err),
         (socks, None, udp_err, quic_err),

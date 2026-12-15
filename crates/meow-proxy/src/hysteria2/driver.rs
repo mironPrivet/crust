@@ -1067,7 +1067,9 @@ async fn flush_send(
         );
         let packet = &out[..write];
         let masked_buf;
-        let packet = if !st.finalmask_udp.is_empty() {
+        let packet = if st.finalmask_udp.is_empty() {
+            packet
+        } else {
             let (noise_out, sealed) = st
                 .finalmask_udp
                 .seal(dest, packet)
@@ -1077,8 +1079,6 @@ async fn flush_send(
             }
             masked_buf = sealed;
             masked_buf.as_slice()
-        } else {
-            packet
         };
         match st.obfs.as_mut() {
             Some(obfs) => {

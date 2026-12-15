@@ -878,8 +878,15 @@ mod tests {
     async fn pick_is_served_from_the_ranking_until_the_ttl_or_a_reset() {
         let a = MockProxy::new("a");
         let b = MockProxy::new("b");
-        let g = UrlTestGroup::new("ut", vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>], 0)
-            .with_pick_ttl(MIHOMO_PICK_TTL);
+        let g = UrlTestGroup::new(
+            "ut",
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
+            0,
+        )
+        .with_pick_ttl(MIHOMO_PICK_TTL);
         // Nothing probed yet: the first member, and the ranking is kept.
         assert_eq!(pick(&g), "a");
         a.set_delay(100);
@@ -900,8 +907,15 @@ mod tests {
 
         // And the TTL itself.
         b.set_alive(true);
-        let h = UrlTestGroup::new("ut2", vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>], 0)
-            .with_pick_ttl(Duration::from_millis(50));
+        let h = UrlTestGroup::new(
+            "ut2",
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
+            0,
+        )
+        .with_pick_ttl(Duration::from_millis(50));
         assert_eq!(pick(&h), "b");
         b.set_alive(false);
         assert_eq!(pick(&h), "b");

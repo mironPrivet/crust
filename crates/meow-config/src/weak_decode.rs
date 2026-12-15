@@ -204,7 +204,10 @@ fn parse_go_int(s: &str) -> Option<i128> {
     } else {
         (10, lower.as_str())
     };
-    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') || digits.contains("__")
+    if digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || digits.contains("__")
     {
         return None;
     }
@@ -333,7 +336,11 @@ mod tests {
         assert_eq!(m["alterId"], 0);
         assert_eq!(node("{port: 8388.7}")["port"], 8388);
         assert_eq!(node("{port: '1_000'}")["port"], 1000);
-        assert_eq!(node("{port: '010'}")["port"], 8, "bare leading 0 is octal in base 0");
+        assert_eq!(
+            node("{port: '010'}")["port"],
+            8,
+            "bare leading 0 is octal in base 0"
+        );
         // Unparseable text is left for the adapter's own error.
         assert_eq!(node("{port: 'abc'}")["port"], "abc");
     }

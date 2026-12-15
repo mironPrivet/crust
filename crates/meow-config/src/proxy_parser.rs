@@ -4780,7 +4780,7 @@ fn parse_vless_xhttp_download_opener(
 
     #[cfg(feature = "hysteria2")]
     if dl_xhttp_cfg.h3 && dl_tls && dl_reality.is_none() {
-        let mut ep = meow_proxy::XhttpH3Endpoint::new(
+        let ep = meow_proxy::XhttpH3Endpoint::new(
             dl_server.to_string(),
             dl_port,
             dl_servername.to_string(),

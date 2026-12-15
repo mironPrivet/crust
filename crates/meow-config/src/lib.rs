@@ -28,9 +28,9 @@ pub mod proxy_provider_refresh;
 pub mod raw;
 pub mod repair;
 pub mod rule_parser;
-mod rule_repair;
 pub mod rule_provider;
 pub mod rule_provider_refresh;
+mod rule_repair;
 mod safe_path;
 pub use safe_path::resolve_home_contained;
 pub mod sub_rules_parser;
@@ -4498,7 +4498,7 @@ fn build_proxy_layer(
         let mut rest: Vec<String> = proxies
             .keys()
             .filter(|name| member_allowed(name) && !seen.contains(name.as_str()))
-            .map(|name| name.to_string())
+            .map(std::string::ToString::to_string)
             .collect();
         rest.sort();
         all_proxy_names.extend(rest);
@@ -4941,15 +4941,13 @@ fn rebuild_from_raw_impl(
     // Parse sub-rules before top-level rules so that SUB-RULE entries in
     // `rules:` can resolve against already-built blocks.
     let sub_rules = match raw.sub_rules.as_ref() {
-        Some(map) if !map.is_empty() => {
-            sub_rules_parser::parse_sub_rules_with_targets(
-                map,
-                &ruleset_map,
-                ctx,
-                strict,
-                Some(&proxies),
-            )?
-        }
+        Some(map) if !map.is_empty() => sub_rules_parser::parse_sub_rules_with_targets(
+            map,
+            &ruleset_map,
+            ctx,
+            strict,
+            Some(&proxies),
+        )?,
         _ => HashMap::new(),
     };
 
@@ -9582,7 +9580,10 @@ fn tunnel_listener_forwards(
                 )),
             })
             .collect::<Result<_, _>>()?,
-        _ => anyhow::bail!("listeners[{}].network: 'network' is not a slice", raw_l.name),
+        _ => anyhow::bail!(
+            "listeners[{}].network: 'network' is not a slice",
+            raw_l.name
+        ),
     };
     let (mut tcp, mut udp) = (false, false);
     for n in &networks {
@@ -11036,7 +11037,10 @@ mod missing_plugin_placeholder_tests {
                 .expect("offline validate must accept (repair) the terminal node failure");
             let repairs = crate::repair::take_repairs().join("\n");
             assert!(repairs.contains("s-gost"), "{repairs}");
-            assert!(repairs.contains("not compiled into this build"), "{repairs}");
+            assert!(
+                repairs.contains("not compiled into this build"),
+                "{repairs}"
+            );
             assert!(!repairs.contains("password: p"), "{repairs}");
             return;
         }
@@ -14341,10 +14345,9 @@ rules:
         )
         .expect("rebuild ok");
         *live.write() = result.rule_providers;
-        let raw_bad: raw::RawConfig = serde_saphyr::from_str(
-            "strict: true\nrules:\n  - SUB-RULE,(MATCH,DIRECT),missing\n",
-        )
-        .unwrap();
+        let raw_bad: raw::RawConfig =
+            serde_saphyr::from_str("strict: true\nrules:\n  - SUB-RULE,(MATCH,DIRECT),missing\n")
+                .unwrap();
         assert!(rebuild_from_raw_with_resolver(
             &raw_bad,
             None,
@@ -16283,7 +16286,10 @@ mod default_geo_path_tests {
         // Files mihomo does not consider (`geoip.dat` is the geodata-mode DAT).
         let other = tempfile::tempdir().unwrap();
         touch(other.path(), "geoip.dat");
-        assert_eq!(geoip_path_in(other.path()), other.path().join("Country.mmdb"));
+        assert_eq!(
+            geoip_path_in(other.path()),
+            other.path().join("Country.mmdb")
+        );
     }
 
     /// GEO-01 end to end: a `Meta-geoip0` `geoip.metadb` alone in the home

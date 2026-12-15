@@ -353,7 +353,14 @@ rules:
     let members = global.members().expect("GLOBAL selector members");
     assert_eq!(
         members,
-        ["DIRECT", "REJECT", "137.15 G | 500.00 G", "HK 01", "AutoSelect", "Proxies"]
+        [
+            "DIRECT",
+            "REJECT",
+            "137.15 G | 500.00 G",
+            "HK 01",
+            "AutoSelect",
+            "Proxies"
+        ]
     );
     assert!(members.contains(&"137.15 G | 500.00 G".to_string()));
     assert!(members.contains(&"AutoSelect".to_string()));

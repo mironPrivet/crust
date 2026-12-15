@@ -64,8 +64,8 @@ fn state_json(s: &TcpSession) -> Value {
     })
 }
 
-fn reply_segments(s: &mut TcpSession, segments: Vec<(Vec<u8>, std::time::Duration)>) -> Reply {
-    let mut out = ok(json!({ "segments": segments_json(&segments) }))?;
+fn reply_segments(s: &mut TcpSession, segments: &[(Vec<u8>, std::time::Duration)]) -> Reply {
+    let mut out = ok(json!({ "segments": segments_json(segments) }))?;
     if let Value::Object(state) = state_json(s) {
         out.extend(state);
     }
@@ -79,7 +79,7 @@ fn reply_segments(s: &mut TcpSession, segments: Vec<(Vec<u8>, std::time::Duratio
 pub fn tcp_preamble(handle: u64) -> Reply {
     SESSIONS.with(handle, |s| -> Reply {
         let segments = s.take_handshake_writes();
-        reply_segments(s, segments)
+        reply_segments(s, &segments)
     })?
 }
 
@@ -105,7 +105,7 @@ pub fn tcp_closed(handle: u64) -> Reply {
     SESSIONS.with(handle, |s| -> Reply {
         s.on_read_closed();
         let segments = s.take_handshake_writes();
-        reply_segments(s, segments)
+        reply_segments(s, &segments)
     })?
 }
 

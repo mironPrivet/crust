@@ -134,9 +134,14 @@ async fn socks4a_domain_after_userid_is_resolved_and_relayed() {
     let echo = spawn_echo_server().await;
     let mut c = start_socks4(None).await;
     // DSTIP 0.0.0.1 marks 4a; the reply still echoes 0.0.0.1.
-    c.write_all(&v4_request(echo.port(), [0, 0, 0, 1], b"me", Some(b"echo.test")))
-        .await
-        .unwrap();
+    c.write_all(&v4_request(
+        echo.port(),
+        [0, 0, 0, 1],
+        b"me",
+        Some(b"echo.test"),
+    ))
+    .await
+    .unwrap();
     let reply = read_reply(&mut c).await;
     assert_eq!(reply[..2], [0x00, 0x5A]);
     assert_eq!(reply[4..8], [0, 0, 0, 1]);
@@ -149,9 +154,14 @@ async fn socks4a_ip_literal_name_is_treated_as_address() {
     // 4a name becomes an IP destination.
     let echo = spawn_echo_server().await;
     let mut c = start_socks4(None).await;
-    c.write_all(&v4_request(echo.port(), [0, 0, 0, 7], b"", Some(b"127.0.0.1")))
-        .await
-        .unwrap();
+    c.write_all(&v4_request(
+        echo.port(),
+        [0, 0, 0, 7],
+        b"",
+        Some(b"127.0.0.1"),
+    ))
+    .await
+    .unwrap();
     assert_eq!(read_reply(&mut c).await[..2], [0x00, 0x5A]);
     assert_echo(&mut c).await;
 }
@@ -210,7 +220,9 @@ async fn socks4_auth_userid_checked_with_empty_password() {
 async fn socks4_bind_and_bad_version_close_without_reply() {
     // CMD BIND: upstream returns errCommandNotSupported before any write.
     let mut c = start_socks4(None).await;
-    c.write_all(&[0x04, 0x02, 0, 80, 127, 0, 0, 1, 0]).await.unwrap();
+    c.write_all(&[0x04, 0x02, 0, 80, 127, 0, 0, 1, 0])
+        .await
+        .unwrap();
     assert_closed_silently(&mut c).await;
 
     // Overlong USERID (> 256 bytes): readUntilNull errors, silent close.

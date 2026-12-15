@@ -622,8 +622,8 @@ mod tests {
         assert!(compile_udp(&[serde_json::json!({"settings": {}})], true).is_err());
     }
 
-    fn masks_of(list: serde_json::Value) -> TcpMasks {
-        compile_tcp(list.as_array().unwrap()).unwrap()
+    fn masks_of(list: impl std::borrow::Borrow<serde_json::Value>) -> TcpMasks {
+        compile_tcp(list.borrow().as_array().unwrap()).unwrap()
     }
 
     fn addr(s: &str) -> SocketAddr {
@@ -823,9 +823,9 @@ mod tests {
         let flt =
             serde_json::json!({"type": "filter", "settings": {"allowedSourceIPs": ["1.1.1.1"]}});
         assert!(compile_tcp(&[hc.clone(), pp.clone(), flt, frag]).is_ok());
-        let e = compile_tcp(&[pp.clone(), sk.clone()]).unwrap_err();
+        let e = compile_tcp(&[pp.clone(), sk]).unwrap_err();
         assert!(e.contains("proxy-protocol") && e.contains("last"), "{e}");
-        let e = compile_tcp(&[pp.clone(), pp.clone()]).unwrap_err();
+        let e = compile_tcp(&[pp.clone(), pp]).unwrap_err();
         assert!(e.contains("only once"), "{e}");
         let e = compile_tcp(&[
             serde_json::json!({"type": "proxy-protocol", "settings": {"version": 3}}),

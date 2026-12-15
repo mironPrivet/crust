@@ -78,8 +78,8 @@ fn yaml_11_bool_spelling_is_accepted_on_bool_field() {
 /// that inbound off.
 #[test]
 fn out_of_range_and_float_ports_load_like_go() {
-    let raw = meow_config::parse_raw_yaml("mixed-port: 7890.5\nport: -1\nsocks-port: 65536\n")
-        .unwrap();
+    let raw =
+        meow_config::parse_raw_yaml("mixed-port: 7890.5\nport: -1\nsocks-port: 65536\n").unwrap();
     assert_eq!(raw.mixed_port, Some(7890));
     assert_eq!(raw.port, None);
     assert_eq!(raw.socks_port, None);
@@ -703,7 +703,11 @@ fn scalar_coercions_match_the_direct_path() {
     // Out-of-range inbound ports (`-5`, `70000`) load as unset like Go
     // (CF-04); only text that is not a number at all still errors.
     for doc in ["port: -5\n", "port: 70000\n"] {
-        assert_eq!(meow_config::parse_raw_yaml(doc).unwrap().port, None, "{doc:?}");
+        assert_eq!(
+            meow_config::parse_raw_yaml(doc).unwrap().port,
+            None,
+            "{doc:?}"
+        );
     }
     assert!(
         meow_config::parse_raw_yaml("port: 1_0_0_x\n").is_err(),

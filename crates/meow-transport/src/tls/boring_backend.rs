@@ -1319,6 +1319,99 @@ fn verify_leaf_under_pinned_cert(
     }
 }
 
+// ── Chain verification for the native browser-hello path ────────────────────
+
+/// Process-wide trust stores for [`verify_server_chain`], one per distinct
+/// (extra roots, system roots) pair — built once, shared by every connection.
+#[cfg(feature = "reality")]
+type CachedStore = std::sync::Arc<boring::x509::store::X509Store>;
+#[cfg(feature = "reality")]
+type ChainStoreKey = (Vec<Vec<u8>>, bool);
+#[cfg(feature = "reality")]
+static CHAIN_STORES: Mutex<Vec<(ChainStoreKey, CachedStore)>> = Mutex::new(Vec::new());
+
+#[cfg(feature = "reality")]
+fn chain_store(additional_roots: &[Vec<u8>], system: bool) -> Result<CachedStore> {
+    let mut stores = CHAIN_STORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, s)) = stores
+        .iter()
+        .find(|((r, sys), _)| *sys == system && r.as_slice() == additional_roots)
+    {
+        return Ok(std::sync::Arc::clone(s));
+    }
+    let store = std::sync::Arc::new(build_root_store_with(additional_roots, system)?.build());
+    stores.push((
+        (additional_roots.to_vec(), system),
+        std::sync::Arc::clone(&store),
+    ));
+    Ok(store)
+}
+
+/// Verify the server's certificate chain for `name` the way the BoringSSL
+/// client path does: server-auth purpose, no partial wildcards, the
+/// distrust list over every chain certificate. Returns the leaf.
+#[cfg(feature = "reality")]
+pub(crate) fn verify_server_chain(
+    leaf_der: &[u8],
+    intermediates_der: &[&[u8]],
+    name: &str,
+    additional_roots: &[Vec<u8>],
+    include_system_roots: bool,
+) -> Result<boring::x509::X509> {
+    use boring::{
+        stack::Stack,
+        x509::{verify::X509CheckFlags, X509StoreContext, X509},
+    };
+    use foreign_types::ForeignTypeRef;
+    let err = |what: &str, e: boring::error::ErrorStack| {
+        TransportError::Tls(format!("certificate verification: {what}: {e}"))
+    };
+    let leaf = X509::from_der(leaf_der).map_err(|e| err("leaf", e))?;
+    let mut untrusted = Stack::new().map_err(|e| err("stack", e))?;
+    for der in intermediates_der {
+        untrusted
+            .push(X509::from_der(der).map_err(|e| err("intermediate", e))?)
+            .map_err(|e| err("stack", e))?;
+    }
+    let store = chain_store(additional_roots, include_system_roots)?;
+    let mut ctx = X509StoreContext::new().map_err(|e| err("context", e))?;
+    let outcome = ctx
+        .init(&store, &leaf, &untrusted, |ctx| {
+            let param = ctx.verify_param_mut();
+            // SAFETY: live `X509_VERIFY_PARAM` owned by this context; scalar writes.
+            unsafe {
+                boring_sys::X509_VERIFY_PARAM_set_purpose(
+                    param.as_ptr(),
+                    boring_sys::X509_PURPOSE_SSL_SERVER,
+                );
+                boring_sys::X509_VERIFY_PARAM_set_trust(
+                    param.as_ptr(),
+                    boring_sys::X509_TRUST_SSL_SERVER,
+                );
+            }
+            param.set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
+            match name.parse::<std::net::IpAddr>() {
+                Ok(ip) => param.set_ip(ip)?,
+                Err(_) => param.set_host(name)?,
+            }
+            if !ctx.verify_cert()? {
+                return Ok(ctx.verify_result());
+            }
+            if ctx
+                .chain()
+                .is_some_and(super::distrust::chain_is_distrusted)
+            {
+                return Ok(Err(boring::x509::X509VerifyError::CERT_REVOKED));
+            }
+            Ok(Ok(()))
+        })
+        .map_err(|e| err("verify", e))?;
+    outcome.map_err(|e| TransportError::Tls(format!("certificate verification failed: {e}")))?;
+    Ok(leaf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2570,90 +2663,4 @@ mod tests {
             us(ts.iter().sum::<std::time::Duration>()) / N as u128
         );
     }
-}
-
-// ── Chain verification for the native browser-hello path ────────────────────
-
-/// Process-wide trust stores for [`verify_server_chain`], one per distinct
-/// (extra roots, system roots) pair — built once, shared by every connection.
-#[cfg(feature = "reality")]
-type CachedStore = std::sync::Arc<boring::x509::store::X509Store>;
-#[cfg(feature = "reality")]
-static CHAIN_STORES: Mutex<Vec<((Vec<Vec<u8>>, bool), CachedStore)>> = Mutex::new(Vec::new());
-
-#[cfg(feature = "reality")]
-fn chain_store(additional_roots: &[Vec<u8>], system: bool) -> Result<CachedStore> {
-    let mut stores = CHAIN_STORES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = stores
-        .iter()
-        .find(|((r, sys), _)| *sys == system && r.as_slice() == additional_roots)
-    {
-        return Ok(s.clone());
-    }
-    let store = std::sync::Arc::new(build_root_store_with(additional_roots, system)?.build());
-    stores.push(((additional_roots.to_vec(), system), store.clone()));
-    Ok(store)
-}
-
-/// Verify the server's certificate chain for `name` the way the BoringSSL
-/// client path does: server-auth purpose, no partial wildcards, the
-/// distrust list over every chain certificate. Returns the leaf.
-#[cfg(feature = "reality")]
-pub(crate) fn verify_server_chain(
-    leaf_der: &[u8],
-    intermediates_der: &[&[u8]],
-    name: &str,
-    additional_roots: &[Vec<u8>],
-    include_system_roots: bool,
-) -> Result<boring::x509::X509> {
-    use boring::{
-        stack::Stack,
-        x509::{verify::X509CheckFlags, X509StoreContext, X509},
-    };
-    use foreign_types::ForeignTypeRef;
-    let err = |what: &str, e: boring::error::ErrorStack| {
-        TransportError::Tls(format!("certificate verification: {what}: {e}"))
-    };
-    let leaf = X509::from_der(leaf_der).map_err(|e| err("leaf", e))?;
-    let mut untrusted = Stack::new().map_err(|e| err("stack", e))?;
-    for der in intermediates_der {
-        untrusted
-            .push(X509::from_der(der).map_err(|e| err("intermediate", e))?)
-            .map_err(|e| err("stack", e))?;
-    }
-    let store = chain_store(additional_roots, include_system_roots)?;
-    let mut ctx = X509StoreContext::new().map_err(|e| err("context", e))?;
-    let outcome = ctx
-        .init(&store, &leaf, &untrusted, |ctx| {
-            let param = ctx.verify_param_mut();
-            // SAFETY: live `X509_VERIFY_PARAM` owned by this context; scalar writes.
-            unsafe {
-                boring_sys::X509_VERIFY_PARAM_set_purpose(
-                    param.as_ptr(),
-                    boring_sys::X509_PURPOSE_SSL_SERVER,
-                );
-                boring_sys::X509_VERIFY_PARAM_set_trust(
-                    param.as_ptr(),
-                    boring_sys::X509_TRUST_SSL_SERVER,
-                );
-            }
-            param.set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
-            match name.parse::<std::net::IpAddr>() {
-                Ok(ip) => param.set_ip(ip)?,
-                Err(_) => param.set_host(name)?,
-            }
-            if !ctx.verify_cert()? {
-                return Ok(ctx.verify_result());
-            }
-            if ctx
-                .chain()
-                .is_some_and(super::distrust::chain_is_distrusted)
-            {
-                return Ok(Err(boring::x509::X509VerifyError::CERT_REVOKED));
-            }
-            Ok(Ok(()))
-        })
-        .map_err(|e| err("verify", e))?;
-    outcome.map_err(|e| TransportError::Tls(format!("certificate verification failed: {e}")))?;
-    Ok(leaf)
 }

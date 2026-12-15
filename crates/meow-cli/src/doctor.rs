@@ -417,7 +417,9 @@ fn render_report(report: &DoctorReport, authority: &str) -> anyhow::Result<Strin
             "scanned={}, errors={}, warnings={}",
             report.logbook.entries_scanned, report.logbook.errors, report.logbook.warnings,
         )?;
-        if !report.logbook.top_domains.is_empty() {
+        if report.logbook.top_domains.is_empty() {
+            writeln!(out, "no error/retry domains recorded")?;
+        } else {
             let mut table = Table::new(&["ERRORS", "RETRIES", "WARNINGS", "KINDS", "DOMAIN"]);
             for d in &report.logbook.top_domains {
                 table.row(vec![
@@ -429,8 +431,6 @@ fn render_report(report: &DoctorReport, authority: &str) -> anyhow::Result<Strin
                 ]);
             }
             out.push_str(&table.render());
-        } else {
-            writeln!(out, "no error/retry domains recorded")?;
         }
         if !report.logbook.recent_errors.is_empty() {
             writeln!(out, "recent issues:")?;

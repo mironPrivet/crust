@@ -882,7 +882,7 @@ pub(crate) fn build_client_hello(
             Ext::ApplicationSettingsNew => (0x44cd, vec![0, 3, 2, b'h', b'2']),
             Ext::CompressCertificates(algs) => {
                 let mut data = vec![(algs.len() * 2) as u8];
-                for alg in algs.iter() {
+                for alg in algs {
                     data.extend_from_slice(&alg.to_be_bytes());
                 }
                 (27, data)

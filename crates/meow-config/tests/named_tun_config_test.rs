@@ -224,7 +224,11 @@ async fn nt7_proxy_and_rule_land_as_route_override() {
 #[tokio::test]
 async fn nt7_undefined_sub_rules_reference_is_a_hard_error() {
     // Default mode repairs it (rule cleared); `strict` keeps the hard error.
-    let err = err_of(&format!("strict: true\n{}", tun_yaml("    rule: missing\n"))).await;
+    let err = err_of(&format!(
+        "strict: true\n{}",
+        tun_yaml("    rule: missing\n")
+    ))
+    .await;
     assert!(
         err.contains("undefined sub-rules"),
         "unexpected error: {err}"

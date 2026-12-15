@@ -3265,8 +3265,7 @@ async fn dns_query_get(
         params
             .iter()
             .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("")
+            .map_or("", |(_, v)| v.as_str())
     };
     let name = first("name");
     let qtype_text = Some(first("type")).filter(|t| !t.is_empty()).unwrap_or("A");

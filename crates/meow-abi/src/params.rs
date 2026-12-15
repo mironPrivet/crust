@@ -36,6 +36,10 @@ pub fn check_params(cfg: &Value, role: CheckRole) -> Result<(), String> {
 }
 
 /// Go-rule list check only (no xrust-only masks, no xrust ordering limits).
+#[allow(
+    dead_code,
+    reason = "kept for the Go harness; the validate table uses the xrust rules"
+)]
 pub fn check_masks_xray(cfg: &Value, role: CheckRole) -> Result<(), String> {
     validate_masks_for(
         &mask_list(cfg, "tcp")?,
@@ -94,7 +98,7 @@ pub fn params_json(cfg_json: &str, role_name: &str, compat: &str) -> Reply {
 fn quic_json(q: &QuicParams) -> Result<Value, String> {
     let r = q.resolve(QuicTransport::Hysteria, Role::Client)?;
     Ok(json!({
-        "congestion": q.congestion.map(|c| c.as_str()),
+        "congestion": q.congestion.map(meow_proxy::quic_params::Congestion::as_str),
         "bbrProfile": q.bbr_profile.as_str(),
         "brutalUp": q.brutal_up,
         "brutalDown": q.brutal_down,

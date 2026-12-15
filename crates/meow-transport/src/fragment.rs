@@ -398,7 +398,7 @@ impl<S> FragmentStream<S> {
             && self
                 .sleep
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_none()
     }
 }
@@ -407,7 +407,10 @@ impl<S: AsyncWrite + Unpin> FragmentStream<S> {
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             {
-                let mut sleep_guard = self.sleep.lock().unwrap_or_else(|e| e.into_inner());
+                let mut sleep_guard = self
+                    .sleep
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(sleep) = sleep_guard.as_mut() {
                     ready!(sleep.as_mut().poll(cx));
                     *sleep_guard = None;
@@ -437,7 +440,10 @@ impl<S: AsyncWrite + Unpin> FragmentStream<S> {
                 self.need_flush = false;
                 let delay = std::mem::replace(&mut self.pending_delay, Duration::ZERO);
                 if !delay.is_zero() && !self.pending.is_empty() {
-                    let mut sleep_guard = self.sleep.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut sleep_guard = self
+                        .sleep
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     *sleep_guard = Some(Box::pin(tokio::time::sleep(delay)));
                     continue;
                 }
@@ -523,8 +529,7 @@ fn next_random_u64() -> u64 {
     if cur == 0 {
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+            .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64);
         let _ = STATE.compare_exchange(0, seed | 1, Ordering::Relaxed, Ordering::Relaxed);
         cur = STATE.load(Ordering::Relaxed);
     }

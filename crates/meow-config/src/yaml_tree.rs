@@ -1295,8 +1295,9 @@ impl<'de> de::Deserializer<'de> for NodeDe<'de> {
             _ => {
                 self.check_core_tag(NodeTag::Bool, "boolean")?;
                 let text = self.scalar_text().unwrap_or_default();
-                let b = parse_strict_bool(&text)
-                    .ok_or_else(|| self.err("invalid boolean (expects true/false, or yes/no/on/off)"))?;
+                let b = parse_strict_bool(&text).ok_or_else(|| {
+                    self.err("invalid boolean (expects true/false, or yes/no/on/off)")
+                })?;
                 visitor
                     .visit_bool(b)
                     .map_err(|e: TreeError| e.at(self.loc()))

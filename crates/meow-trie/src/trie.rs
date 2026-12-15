@@ -592,7 +592,11 @@ impl<T: Clone + 'static> DomainTrie<T> {
 
     /// Search with a pre-lowercased domain. Skips the case-folding check.
     pub fn search_normalized(&self, domain_lower: &str) -> Option<&T> {
-        if self.len == 0 || matches!(validate_and_classify(domain_lower, false), DomainClass::Invalid)
+        if self.len == 0
+            || matches!(
+                validate_and_classify(domain_lower, false),
+                DomainClass::Invalid
+            )
         {
             return None;
         }
@@ -611,7 +615,11 @@ impl<T: Clone + 'static> DomainTrie<T> {
     where
         T: Ord,
     {
-        if self.len == 0 || matches!(validate_and_classify(domain_lower, false), DomainClass::Invalid)
+        if self.len == 0
+            || matches!(
+                validate_and_classify(domain_lower, false),
+                DomainClass::Invalid
+            )
         {
             return None;
         }

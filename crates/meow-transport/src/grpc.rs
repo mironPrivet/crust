@@ -594,6 +594,8 @@ impl AsyncWrite for GunStream {
     }
 }
 
+impl Unpin for GunStream {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,5 +626,3 @@ mod tests {
         );
     }
 }
-
-impl Unpin for GunStream {}

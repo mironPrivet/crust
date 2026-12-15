@@ -96,7 +96,7 @@ impl XhttpH3Endpoint {
     pub fn with_client_fingerprint(mut self, fingerprint: Option<&str>) -> Self {
         if let Some(fp) = fingerprint {
             if let Some(profile) =
-                xcommon::quic_fingerprint::QuicProfile::resolve(fp, || rand::random::<u8>())
+                xcommon::quic_fingerprint::QuicProfile::resolve(fp, rand::random::<u8>)
             {
                 self.quic_profile = Some(profile);
             }
@@ -398,8 +398,7 @@ fn http_request_to_h3_headers(req: &http::Request<()>) -> Vec<h3::Header> {
     let scheme = uri.scheme_str().unwrap_or("https");
     let authority = uri
         .authority()
-        .map(http::uri::Authority::as_str)
-        .unwrap_or("localhost");
+        .map_or("localhost", http::uri::Authority::as_str);
     let path = uri
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str);
@@ -585,10 +584,11 @@ async fn run_h3_driver(
                         }
                     }
                 }
-                if st.write_fin && st.write_queue.is_empty() {
-                    if h3.send_body(&mut conn, sid, b"", true).is_ok() {
-                        st.write_fin = false;
-                    }
+                if st.write_fin
+                    && st.write_queue.is_empty()
+                    && h3.send_body(&mut conn, sid, b"", true).is_ok()
+                {
+                    st.write_fin = false;
                 }
             }
 

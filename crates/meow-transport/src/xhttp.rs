@@ -313,7 +313,7 @@ impl XmuxPool {
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.entries.lock().map(|e| e.len()).unwrap_or(0)
+        self.entries.lock().map_or(0, |e| e.len())
     }
 
     fn forget(&self, target: &SharedH2) {

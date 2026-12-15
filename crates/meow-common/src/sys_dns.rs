@@ -520,8 +520,8 @@ pub fn parse_dhcpv4_ack_dns(packet: &[u8], expected_xid: u32) -> Option<Vec<Sock
                 // DHCPACK
                 is_ack = true;
             }
-            6 if len >= 4 && len % 4 == 0 => {
-                for chunk in val.chunks_exact(4) {
+            6 if len >= 4 && len.is_multiple_of(4) => {
+                for chunk in val.as_chunks::<4>().0 {
                     let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
                     if !ip.is_unspecified() {
                         let addr = SocketAddr::new(IpAddr::V4(ip), 53);

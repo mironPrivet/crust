@@ -6633,7 +6633,12 @@ async fn tunnel_listener_becomes_a_forward() {
 async fn unserved_go_listener_types_load_and_are_skipped() {
     let yaml = "listeners:\n  - {name: v, type: vmess, port: 0, users: [{username: a, uuid: 11111111-1111-1111-1111-111111111111, alterId: 0}]}\n  - {name: t, type: trojan, port: 0, users: [{username: a, password: b}]}\n  - {name: h, type: hysteria2, port: 0, certificate: c, private-key: k, users: {a: b}}\n  - {name: s, type: snell, port: 0, psk: x}\n  - {name: m, type: mixed, port: 0}\n";
     let config = load_config_from_str(yaml).await.expect("loads");
-    let names: Vec<&str> = config.listeners.named.iter().map(|l| l.name.as_str()).collect();
+    let names: Vec<&str> = config
+        .listeners
+        .named
+        .iter()
+        .map(|l| l.name.as_str())
+        .collect();
     assert_eq!(names, ["m"], "only the served type is started");
     let missing = "listeners:\n  - {name: v, type: vmess, port: 0}\n";
     let err = load_config_from_str(missing).await.err().unwrap();
@@ -6641,7 +6646,13 @@ async fn unserved_go_listener_types_load_and_are_skipped() {
     // A duplicate listener name is repaired (`v-2`) by default; `strict`
     // keeps the original hard error.
     let dup = "listeners:\n  - {name: v, type: vmess, port: 0, users: []}\n  - {name: v, type: mixed, port: 0}\n";
-    assert!(load_config_from_str(dup).await.is_ok(), "duplicate name is repaired");
+    assert!(
+        load_config_from_str(dup).await.is_ok(),
+        "duplicate name is repaired"
+    );
     let strict_dup = format!("strict: true\n{dup}");
-    assert!(load_config_from_str(&strict_dup).await.is_err(), "duplicate name");
+    assert!(
+        load_config_from_str(&strict_dup).await.is_err(),
+        "duplicate name"
+    );
 }
